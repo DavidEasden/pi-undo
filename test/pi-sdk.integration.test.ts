@@ -402,6 +402,54 @@ describe("真实 pi 1.2.0 SDK", () => {
 		}
 	}, 30_000);
 
+	it("连续 Esc 后立即 /undo 仍撤回刚中断的 run", async () => {
+		const { temp, harness } = await createFreshHarness(undefined, { tokensPerSecond: 2_000, mode: "tui" });
+		const { session } = harness;
+		const originalDiscover = RootDiscovery.prototype.discover;
+		let secondRunStarted = false;
+		let releaseGate: () => void = () => {};
+		let markGated: () => void = () => {};
+		const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+		const gated = new Promise<void>((resolve) => { markGated = resolve; });
+		RootDiscovery.prototype.discover = async function (...args: Parameters<typeof originalDiscover>) {
+			if (secondRunStarted && args[1] === "settled-capture") {
+				markGated();
+				await gate;
+			}
+			return originalDiscover.apply(this, args);
+		};
+		try {
+			setUpRun(harness.faux, "value.txt", "after\n", "第一轮完成");
+			await session.prompt("完成第一轮");
+			await vi.waitFor(() => expect(harness.runtime().controller.history()).toEqual({
+				undoCount: 1, redoCount: 0, locked: false,
+			}));
+
+			harness.faux.setResponses([
+				fauxAssistantMessage(fauxToolCall("write", { path: "value.txt", content: "intermediate\n" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("慢速输出".repeat(2_000)),
+			]);
+			secondRunStarted = true;
+			const runPromise = session.prompt("中断第二轮");
+			await vi.waitFor(async () => expect(await readValue(temp.workspace)).toBe("intermediate\n"), { timeout: 5_000 });
+
+			await session.abort();
+			await gated;
+			await session.abort();
+			const undoPromise = session.prompt("/undo");
+			expect(await readValue(temp.workspace)).toBe("intermediate\n");
+
+			releaseGate();
+			await Promise.all([runPromise, undoPromise]);
+			expect(await readValue(temp.workspace)).toBe("after\n");
+			expect(harness.runtime().controller.history()).toEqual({ undoCount: 1, redoCount: 1, locked: false });
+		} finally {
+			releaseGate();
+			RootDiscovery.prototype.discover = originalDiscover;
+			await closeHarness(harness, temp.sessionDir);
+		}
+	}, 30_000);
+
 	it("原生 tree 导航到用户目标时按逻辑叶恢复工作区（物理父节点是 pi-undo:start）", async () => {
 		const { temp, harness } = await createFreshHarness();
 		const { session } = harness;
