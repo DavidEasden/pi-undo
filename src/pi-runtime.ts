@@ -511,7 +511,18 @@ function rebuildControllerState(
 	});
 	const lastBarrier = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:barrier");
 	const lastCheckpoint = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:checkpoint");
-	return { undoStack, redoStack, historyPaused: lastBarrier > lastCheckpoint };
+	// Esc 后输入已落盘但后台基线尚未完成就退出时，不能恢复成可撤回上一轮。
+	// 只检查最后可信边界之后的输入：redo 的 checkpoint 可能不在物理 branch 上，
+	// 后续成功 run 的 checkpoint 也已经重新建立了安全基线。
+	const lastCursor = cursor === null ? -1 : findLastIndex(branch, (entry) => entry.type === "custom" &&
+		entry.customType === "pi-undo:cursor" && isRecord(entry.data) && entry.data.opId === cursor.opId);
+	const lastBoundary = Math.max(lastCheckpoint, lastCursor);
+	const incompleteInput = branch.some((entry, index) => index > lastBoundary &&
+		entry.type === "custom" && entry.customType === "pi-undo:start" &&
+		isRecord(entry.data) && entry.data.inputCapturePending === true && typeof entry.id === "string" &&
+		branch.some((child) => child.parentId === entry.id && child.type === "message" &&
+			isRecord(child.message) && child.message.role === "user"));
+	return { undoStack, redoStack, historyPaused: lastBarrier > lastCheckpoint || incompleteInput };
 }
 
 /**

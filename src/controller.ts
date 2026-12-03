@@ -245,6 +245,8 @@ export interface UndoController {
 
 interface RunCompletion {
 	started: boolean;
+	/** Esc 提前放行用户消息时固定的物理边界，后台快照完成后仍归属本轮。 */
+	inputBoundary?: { readonly startEntryId: string; readonly sourceLogicalLeaf: string | null };
 	settlement?: SettlementDiagnostic;
 	readonly promise: Promise<void>;
 	readonly resolve: () => void;
@@ -320,7 +322,6 @@ export class UndoControllerImpl implements UndoController {
 	private pendingInputCapture: {
 		readonly token: symbol;
 		readonly promise: Promise<void>;
-		readonly cancel: () => void;
 	} | undefined;
 	private keepAliveTimer: ReturnType<typeof setInterval> | undefined;
 	private deferAgentStartUntilMessageEnd = false;
@@ -517,9 +518,8 @@ export class UndoControllerImpl implements UndoController {
 		this.lastCaptureFailureMessage = undefined;
 		this.deferAgentStartUntilMessageEnd = true;
 		const token = Symbol("input-capture");
-		const cancellation = new AbortController();
-		const promise = this.runBackground(() => this.captureInputForToken(text, token), true, cancellation.signal);
-		this.pendingInputCapture = { token, promise, cancel: () => cancellation.abort() };
+		const promise = this.runBackground(() => this.captureInputForToken(text, token), true);
+		this.pendingInputCapture = { token, promise };
 		void promise.then(() => {
 			if (this.pendingInputCapture?.token === token) this.pendingInputCapture = undefined;
 		});
@@ -541,12 +541,8 @@ export class UndoControllerImpl implements UndoController {
 		if (pending !== undefined) {
 			let cancel!: () => void;
 			const aborted = new Promise<void>((resolve) => {
-				cancel = () => {
-					// 先废弃归属，再取消扫描：迟到结果不能写入下一轮，也不能误报捕获失败。
-					if (this.pendingInputCapture === pending) this.pendingInputCapture = undefined;
-					pending.cancel();
-					resolve();
-				};
+				// Esc 只结束前台等待；快照仍服务于已接受的输入，由 settled 等待并结算。
+				cancel = resolve;
 			});
 			if (signal?.aborted) cancel();
 			else signal?.addEventListener("abort", cancel, { once: true });
@@ -558,11 +554,26 @@ export class UndoControllerImpl implements UndoController {
 			}
 		}
 		if (this.disposed || this.runCompletion !== run) return;
-		this.pendingInputCapture = undefined;
 		this.deferAgentStartUntilMessageEnd = false;
-		if (signal?.aborted) {
-			this.staged = undefined;
-			this.finishRun(run);
+		if (signal?.aborted && this.staged === undefined && run !== undefined) {
+			// message_end 钩子返回后 Pi 才追加用户消息；现在固定其直接父节点，
+			// 不等待磁盘扫描，也不在后台把 start 追加到 assistant 后面。
+			const sourceLogicalLeaf = this.dependencies.getLogicalLeafId();
+			try {
+				const startEntryId = await this.dependencies.appendControl("pi-undo:start", {
+					schemaVersion: 1, sourceLogicalLeaf, inputCapturePending: true,
+				});
+				if (startEntryId === null) this.lock("start_entry_missing");
+				else run.inputBoundary = { startEntryId, sourceLogicalLeaf };
+			} catch {
+				this.lock("start_entry_append_failed");
+			}
+			if (this.locked) {
+				await this.dependencies.appendControl("pi-undo:barrier", {
+					reason: this.recoveryReason(),
+				}).catch(() => {});
+			}
+			this.redoStack.length = 0;
 			return;
 		}
 		await this.startAgentRun();
@@ -732,6 +743,19 @@ export class UndoControllerImpl implements UndoController {
 	}
 
 	private async settleRun(run?: RunCompletion): Promise<void> {
+		if (run?.inputBoundary !== undefined) {
+			await this.pendingInputCapture?.promise;
+			if (this.disposed || this.runCompletion !== run || this.locked) return;
+			if (this.staged === undefined) {
+				// 输入已落盘但没有可靠基线，不能跳过本轮去撤回上一轮。
+				this.historyPaused = true;
+				this.undoStack.length = 0;
+				this.redoStack.length = 0;
+				await this.dependencies.appendControl("pi-undo:barrier", { reason: "input_capture_failed" }).catch(() => {});
+				return;
+			}
+			this.staged = { ...this.staged, ...run.inputBoundary };
+		}
 		const staged = this.staged;
 		const appliedTargetManifest = this.lastAppliedTargetManifest;
 		const appliedTargetAt = this.lastAppliedTargetAt;

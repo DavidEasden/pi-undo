@@ -51,6 +51,22 @@ describe("Pi runtime restart", () => {
 		expect(await runtime.controller.undo()).toEqual({ code: "history_paused", changedFiles: 0 });
 	});
 
+	it("取消输入的后台基线未完成就退出，重启后不得误撤上一轮", async () => {
+		const fixture = await runtimeFixture("pending-input");
+		const runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
+
+		expect(await runtime.controller.undo()).toEqual({ code: "history_paused", changedFiles: 0 });
+	});
+
+	it("未结算的取消输入之后已有新检查点，重启不再暂停历史", async () => {
+		const fixture = await runtimeFixture("pending-input-then-run");
+		const runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
+
+		expect(runtime.controller.history().undoCount).toBe(2);
+		// 夹具没有真实 manifest，已解除暂停后会在捕获安全快照时失败，而不是 history_paused。
+		expect((await runtime.controller.undo()).code).toBe("capture_failed");
+	});
+
 	it("从连续 undo cursor 前缀恢复完整 redo frontier", async () => {
 		const fixture = await runtimeFixture("two-cursors");
 		const runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
@@ -466,7 +482,7 @@ async function liveOperationFixture() {
 }
 
 async function runtimeFixture(
-	scenario: "checkpoint" | "cursor" | "barrier" | "two-cursors" | "foreign-cursor" | "redo-cursor" | "redo-cursor-then-run",
+	scenario: "checkpoint" | "cursor" | "barrier" | "pending-input" | "pending-input-then-run" | "two-cursors" | "foreign-cursor" | "redo-cursor" | "redo-cursor-then-run",
 ) {
 	const root = await mkdtemp(join(tmpdir(), "pi-undo-runtime-"));
 	temporaryRoots.push(root);
@@ -507,6 +523,25 @@ async function runtimeFixture(
 			data: { reason: "settled_capture_failed" },
 		});
 		leafId = "barrier-entry";
+	} else if (scenario === "pending-input" || scenario === "pending-input-then-run") {
+		entries.push(
+			{
+				type: "custom", id: "start-pending", parentId: "checkpoint-entry", customType: "pi-undo:start",
+				data: { schemaVersion: 1, sourceLogicalLeaf: "assistant-1", inputCapturePending: true },
+			},
+			{ type: "message", id: "user-pending", parentId: "start-pending", message: { role: "user", content: "取消输入" } },
+			{ type: "message", id: "assistant-pending", parentId: "user-pending", message: { role: "assistant", content: [], stopReason: "aborted" } },
+		);
+		leafId = "assistant-pending";
+		if (scenario === "pending-input-then-run") {
+			entries.push(
+				{ type: "custom", id: "start-2", parentId: leafId, customType: "pi-undo:start", data: {} },
+				{ type: "message", id: "user-2", parentId: "start-2", message: { role: "user", content: "后续输入" } },
+				{ type: "message", id: "assistant-2", parentId: "user-2", message: { role: "assistant", content: [] } },
+				{ type: "custom", id: "checkpoint-2-entry", parentId: "assistant-2", customType: "pi-undo:checkpoint", data: checkpointRecord(identity, 2) },
+			);
+			leafId = "checkpoint-2-entry";
+		}
 	} else if (scenario === "two-cursors") {
 		const secondCheckpoint = checkpointRecord(identity, 2);
 		entries.push(

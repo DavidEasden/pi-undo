@@ -927,7 +927,7 @@ describe("UndoController", () => {
 		expect(captureStarted).toBe(true);
 	});
 
-	it.each([false, true])("取消输入后立即返回，迟到快照不污染下一轮（失败=%s）", async (failLateCapture) => {
+	it.each([false, true])("取消输入后立即返回，后台结算保留本轮归属（失败=%s）", async (failLateCapture) => {
 		let release!: () => void;
 		let entered!: () => void;
 		const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -965,30 +965,44 @@ describe("UndoController", () => {
 			abort.abort();
 			await vi.waitFor(() => expect(committed).toBe(true));
 			await commit;
-			expect(captureSignal?.aborted).toBe(true);
+			expect(captureSignal?.aborted).toBe(false);
 			expect(released).not.toHaveBeenCalled();
-			await controller.agentSettled();
-			expect(controller.history()).toEqual({ undoCount: 1, redoCount: 1, locked: false });
-			expect(deps.calls).not.toContain("entry:pi-undo:start");
+			expect(deps.calls).toContain("entry:pi-undo:start");
+			expect(controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
+			const settled = controller.agentSettled();
+			expect(controller.beginInput("下一轮", { streaming: false })).toEqual({ action: "defer" });
+			let undone = false;
+			const undo = controller.undo().then((result) => { undone = true; return result; });
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(undone).toBe(false);
+			expect(deps.calls).not.toContain("navigate");
+			release();
+			await settled;
+			const result = await undo;
+			if (failLateCapture) {
+				expect(controller.captureFailed()).toBe(true);
+				expect(result.code).toBe("history_paused");
+				expect(deps.calls).toContain("entry:pi-undo:barrier");
+				expect(deps.calls).not.toContain("navigate");
+			} else {
+				expect(result).toMatchObject({ code: "ok", refillPrompt: "取消的输入" });
+				expect(controller.history()).toEqual({ undoCount: 1, redoCount: 1, locked: false });
+			}
 
-			// 新一轮已经完成输入快照后，旧任务才退出，不能覆盖新一轮 staged 或失败状态。
+			// 结算完成才接受下一轮，不能把取消输入的快照或失败状态带过去。
 			expect(controller.beginInput("下一轮", { streaming: false })).toEqual({ action: "continue" });
 			await controller.commitInput(new AbortController().signal);
-			release();
-			await vi.waitFor(() => expect(released).toHaveBeenCalledTimes(2));
 			expect(controller.captureFailed()).toBe(false);
 			await controller.agentSettled();
-			expect(controller.listCheckpoints().at(-1)).toMatchObject({
-				rawPrompt: "下一轮", beforeManifestId: manifest("b").manifestId,
-			});
-			expect(controller.history()).toEqual({ undoCount: 2, redoCount: 0, locked: false });
+			expect(controller.listCheckpoints().at(-1)?.rawPrompt).toBe("下一轮");
+			expect(controller.history()).toEqual({ undoCount: failLateCapture ? 1 : 2, redoCount: 0, locked: false });
 		} finally {
 			release();
 			await controller.dispose();
 		}
 	});
 
-	it("已取消的输入不启动延迟扫描，也不写入 start 或 checkpoint", async () => {
+	it("message_end 前已取消的输入仍记录边界并在后台生成检查点", async () => {
 		const capture = vi.fn(async () => manifest("a"));
 		const deps = dependencies({ capture });
 		const controller = new UndoControllerImpl(deps);
@@ -997,17 +1011,65 @@ describe("UndoController", () => {
 		try {
 			controller.beginInput("已按 Esc", { streaming: false });
 			await controller.commitInput(abort.signal);
-			await controller.agentSettled();
 			expect(capture).not.toHaveBeenCalled();
-			expect(deps.calls).toEqual([]);
+			expect(deps.calls).toEqual(["entry:pi-undo:start"]);
+			await controller.agentSettled();
+			expect(capture).toHaveBeenCalled();
+			expect(controller.listCheckpoints().at(-1)?.rawPrompt).toBe("已按 Esc");
 			expect(controller.captureFailed()).toBe(false);
-			expect(controller.history()).toEqual({ undoCount: 0, redoCount: 0, locked: false });
+			expect(controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
 		} finally {
 			await controller.dispose();
 		}
 	});
 
-	it("等待共享预热时取消输入，下一轮仍可复用预热基线", async () => {
+	it("输入基线已就绪时 Esc 仍提交正常检查点而不丢弃 staged", async () => {
+		const released = vi.fn(async () => {});
+		const controller = new UndoControllerImpl(dependencies({
+			acquireWorkspaceLock: async () => ({ release: released }),
+		}));
+		const abort = new AbortController();
+		abort.abort();
+		try {
+			controller.beginInput("基线已就绪", { streaming: false });
+			// 等到捕获释放锁、其微任务完成，基线已就绪但尚未提交用户消息。
+			await vi.waitFor(() => expect(released).toHaveBeenCalledOnce());
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			await controller.commitInput(abort.signal);
+			await controller.agentSettled();
+			expect(controller.listCheckpoints().at(-1)?.rawPrompt).toBe("基线已就绪");
+			expect((await controller.undo()).refillPrompt).toBe("基线已就绪");
+		} finally {
+			await controller.dispose();
+		}
+	});
+
+	it.each(["missing", "throw"] as const)("取消输入的 start 写入失败时锁定并留下持久化屏障（%s）", async (failure) => {
+		const base = dependencies();
+		const append = vi.fn(async (type: string, data?: unknown) => {
+			if (type === "pi-undo:start") {
+				if (failure === "throw") throw new Error("写入 start 失败");
+				return null;
+			}
+			return base.appendControl(type, data);
+		});
+		const controller = new UndoControllerImpl(dependencies({ appendControl: append }), { undoStack: [restoredCheckpoint()] });
+		const abort = new AbortController();
+		abort.abort();
+		try {
+			controller.beginInput("取消输入", { streaming: false });
+			await controller.commitInput(abort.signal);
+			await controller.agentSettled();
+			expect((await controller.undo()).code).toBe("recovery_required");
+			expect(append).toHaveBeenCalledWith("pi-undo:barrier", {
+				reason: failure === "throw" ? "start_entry_append_failed" : "start_entry_missing",
+			});
+		} finally {
+			await controller.dispose();
+		}
+	});
+
+	it("等待共享预热时取消输入，后台仍复用预热基线结算本轮", async () => {
 		let release!: () => void;
 		let entered!: () => void;
 		const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -1026,17 +1088,14 @@ describe("UndoController", () => {
 			abort.abort();
 			await vi.waitFor(() => expect(committed).toBe(true));
 			await commit;
-			await controller.agentSettled();
-
-			controller.beginInput("复用基线", { streaming: false });
-			const next = controller.commitInput(new AbortController().signal);
+			const settled = controller.agentSettled();
+			expect(controller.beginInput("后续输入", { streaming: false })).toEqual({ action: "defer" });
 			release();
-			await next;
+			await settled;
 			expect(capture).toHaveBeenCalledOnce();
-			expect(captureBaseline).toHaveBeenCalledOnce();
+			expect(captureBaseline).toHaveBeenCalledTimes(2);
 			expect(controller.captureFailed()).toBe(false);
-			await controller.agentSettled();
-			expect(controller.listCheckpoints().at(-1)?.rawPrompt).toBe("复用基线");
+			expect(controller.listCheckpoints().at(-1)?.rawPrompt).toBe("取消预热等待");
 			expect(controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
 		} finally {
 			release();

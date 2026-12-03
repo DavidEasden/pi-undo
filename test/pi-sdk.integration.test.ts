@@ -211,8 +211,19 @@ describe("真实 pi 1.2.0 SDK", () => {
 		}
 	});
 
-	it.each(["tui", "rpc"] as const)("输入快照挂起时 Esc 中断不等待扫描完成（%s）", async (mode) => {
+	it.each([
+		{ mode: "tui", previousRun: false }, { mode: "rpc", previousRun: false },
+		{ mode: "tui", previousRun: true }, { mode: "rpc", previousRun: true },
+	] as const)("输入快照挂起时 Esc 后立即 undo 只撤回本轮（$mode，已有历史=$previousRun）", async ({ mode, previousRun }) => {
 		const { temp, harness } = await createFreshHarness(undefined, { mode });
+		if (previousRun) {
+			setUpRun(harness.faux, "value.txt", "上一轮\n", "上一轮完成");
+			await harness.session.prompt("上一轮修改文件");
+			await harness.runtime().controller.agentSettled();
+		}
+		const originalValue = previousRun ? "上一轮\n" : "before\n";
+		const originalCalls = harness.faux.state.callCount;
+		const originalCount = previousRun ? 1 : 0;
 		let release!: () => void;
 		let entered!: () => void;
 		const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -225,6 +236,8 @@ describe("真实 pi 1.2.0 SDK", () => {
 		});
 		let run: Promise<void> | undefined;
 		let abort: Promise<void> | undefined;
+		let undo: Promise<void> | undefined;
+		let restarted: Awaited<ReturnType<typeof createHarness>> | undefined;
 		try {
 			harness.faux.setResponses([fauxAssistantMessage("不应在取消后开始输出")]);
 			run = harness.session.prompt("取消输入快照");
@@ -233,29 +246,60 @@ describe("真实 pi 1.2.0 SDK", () => {
 			abort = harness.session.abort();
 			const stopped = await Promise.race([abort.then(() => true), delay(500).then(() => false)]);
 			expect(stopped, "快照仍被 gate 阻塞时，Pi 必须响应 Esc 并结束 run").toBe(true);
-			expect(harness.faux.state.callCount).toBe(0);
+			expect(harness.faux.state.callCount).toBe(originalCalls);
 			await run;
 			expect(harness.session.isIdle).toBe(true);
 			expect(harness.runtime().controller.captureFailed()).toBe(false);
+			let undone = false;
+			undo = harness.session.prompt("/undo").then(() => { undone = true; });
+			await delay(50);
+			expect(undone, "快照未完成时不能返回 noop 或误撤上一轮").toBe(false);
+			expect(await readValue(temp.workspace)).toBe(originalValue);
 			release();
-			await harness.runtime().controller.agentSettled();
-
-			// 取消后的旧扫描退出时，不得影响下一轮真实工具调用及其撤销记录。
-			setUpRun(harness.faux, "value.txt", "after\n", "取消后的下一轮完成");
-			await harness.session.prompt("取消后修改文件");
-			await vi.waitFor(() => expect(harness.runtime().controller.history()).toEqual({
-				undoCount: 1, redoCount: 0, locked: false,
-			}));
-			expect(await readValue(temp.workspace)).toBe("after\n");
-			await harness.session.prompt("/undo");
-			expect(await readValue(temp.workspace)).toBe("before\n");
-			expect(harness.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
+			await undo;
+			expect(await readValue(temp.workspace)).toBe(originalValue);
+			expect(harness.runtime().controller.history()).toEqual({ undoCount: originalCount, redoCount: 1, locked: false });
+			expect(harness.notices.some(({ text }) => text.startsWith("ok files:0"))).toBe(true);
+			expect(harness.session.messages.filter((message) => message.role === "user")).toHaveLength(originalCount);
 			expect(harness.notices.filter(({ type }) => type === "extension_error")).toEqual([]);
+
+			// 重启后仍可重做被取消的输入，证明检查点拥有正确的持久化会话边界。
+			const sessionFile = harness.session.sessionFile!;
+			await closeHarness(harness, temp.sessionDir);
+			restarted = await createHarness({
+				workspace: temp.workspace, agentDir: temp.agentDir,
+				sessionManager: SessionManager.open(sessionFile), mode,
+			});
+			expect(restarted.runtime().controller.history()).toEqual({ undoCount: originalCount, redoCount: 1, locked: false });
+			await restarted.session.prompt("/redo");
+			expect(restarted.runtime().controller.history()).toEqual({ undoCount: originalCount + 1, redoCount: 0, locked: false });
+			expect(restarted.session.messages.filter((message) => message.role === "user")).toHaveLength(originalCount + 1);
+			expect(await readValue(temp.workspace)).toBe(originalValue);
+			// redo cursor 与原 checkpoint 是兄弟节点，重启不能因此误判为输入未结算。
+			await closeHarness(restarted, temp.sessionDir);
+			restarted = await createHarness({
+				workspace: temp.workspace, agentDir: temp.agentDir,
+				sessionManager: SessionManager.open(sessionFile), mode,
+			});
+			await restarted.session.prompt("/undo");
+			expect(restarted.runtime().controller.history()).toEqual({ undoCount: originalCount, redoCount: 1, locked: false });
+
+			// 取消后的旧扫描不得影响下一轮工具调用及其撤销记录。
+			setUpRun(restarted.faux, "value.txt", "after\n", "取消后的下一轮完成");
+			await restarted.session.prompt("取消后修改文件");
+			await restarted.runtime().controller.agentSettled();
+			expect(restarted.runtime().controller.history()).toEqual({ undoCount: originalCount + 1, redoCount: 0, locked: false });
+			expect(await readValue(temp.workspace)).toBe("after\n");
+			await restarted.session.prompt("/undo");
+			expect(await readValue(temp.workspace)).toBe(originalValue);
+			expect(restarted.runtime().controller.history()).toEqual({ undoCount: originalCount, redoCount: 1, locked: false });
+			expect(restarted.notices.filter(({ type }) => type === "extension_error")).toEqual([]);
 		} finally {
 			release();
-			await Promise.allSettled([run, abort]);
+			await Promise.allSettled([run, abort, undo]);
 			scan.mockRestore();
 			await closeHarness(harness, temp.sessionDir);
+			if (restarted !== undefined) await closeHarness(restarted, temp.sessionDir);
 		}
 	});
 
