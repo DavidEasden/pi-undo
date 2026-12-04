@@ -78,7 +78,13 @@ If an operation fails mid-flight (for example, the process is killed while files
 /undo-recover
 ```
 
-to re-run recovery in place: it re-verifies pending journals, settles provably-safe transactions, rebuilds the undo/redo stacks, and refreshes the status line — the in-process equivalent of restarting the session window. If the workspace is still locked afterwards, the blocking transaction belongs to another session in the same workspace; open (or restart) that session and run `/undo-recover` there.
+运行一次即可在当前窗口重新核验事务并重建 undo/redo 历史，不需要寻找或重启旧会话。对于同一工作区内其他会话遗留的事务，显式恢复会：
+
+- 已无文件清理义务的事务：保留当前文件状态，将完整事务和可读取的原 session 备份到 `<sessionDir>/.pi-undo/recovery-backup/` 后解除阻塞；不重放旧快照，也不清空当前会话历史。原 session 已删除时仍可隔离这类事务。
+- 尚有文件操作的事务：核验原 session 的身份、分支和 cursor，再按 mutation 日志安全回滚或补完；不会把当前会话切换到原会话。
+- 原 session 证据不可用、文件存在真实冲突或备份失败：保留日志及恢复材料，并显示具体原因和 `opId`，不会为了显示“恢复成功”而强行删除锁或覆盖文件。
+
+普通启动仍采用保守恢复；跨会话接管和旧事务隔离只由显式 `/undo-recover` 触发。
 
 如果提示中包含 `workspace_identity_changed`，说明当前 runtime 绑定的工作区 canonical root 已变化，本次输入会继续执行但不会被纳入撤回历史。先停止导致目录切换或替换的操作，再运行 `/undo-recover` 重新发现工作区；不要手动删除 `.pi-undo`。
 
@@ -301,7 +307,7 @@ A transaction directory may contain `descriptor.json`, `restore-plan.json`, `sta
 
 ### Troubleshooting `recovery_required`
 
-First stop other Pi instances, editors, formatters, and watchers that may write to the same workspace. Then completely quit and restart Pi once. Startup recovery is idempotent and normally finishes an interrupted transaction automatically. Deleting `.pi-undo` while Pi is still running does not clear the in-memory recovery lock, and the active process may recreate the directory.
+先运行 `/undo-recover`。它会等待旧 runtime 安全结束，在 workspace 独占锁内处理可恢复的遗留事务，并重新建立当前 runtime。若仍报告真实冲突，再停止可能写入同一工作区的其他 Pi 实例、编辑器、formatter 和 watcher，保留诊断及恢复材料。不要直接删除 `.pi-undo`：这既不能清除现有内存锁，也可能丢失唯一的文件恢复副本。
 
 If the footer includes an `opId`, locate that exact transaction first. Recovery data is stored under the session directory for each workspace. Inspecting `.pi-undo` for a different workspace can therefore produce a misleading result that no pending journal exists:
 
@@ -329,15 +335,11 @@ jq -s 'group_by(.ordinal) | map(.[-1]) | group_by(.state) | map({state: .[0].sta
 jq -s 'group_by(.ordinal) | map(.[-1]) | map(select(.state != "CLEANED")) | .[] | {ordinal,path,kind,state}' "$TX/mutations.jsonl"
 ```
 
-- If the second command prints any records, artifacts or file mutations are still active. Do not delete or move the transaction. Preserve the workspace, session JSONL, transaction directory, and same-directory `.pi-undo-*` artifacts for manual recovery.
-- If the second command prints nothing, every WAL mutation is already `CLEANED`. A footer such as `recovery_required files:1 op:...` may still appear because the conflict path count has a minimum fallback of one. `files:1` alone does not prove that one active file remains.
-- Only when every mutation is `CLEANED`, the transaction phase is still `RECOVERY_REQUIRED`, and you have independently verified that the current workspace and Pi session are the result you want to keep, back up and isolate that transaction:
+- 有非 `CLEANED` 记录时，仍有文件恢复义务；不要手工删除或移动事务。`/undo-recover` 会根据可信的原会话证据尝试恢复，遇到冲突会保留所有版本。
+- 第二条命令没有输出并不一定代表安全：native durable pack 可能尚未物化为 WAL。显式恢复会核验 pack 和 WAL 的完整对应关系，并检查隔离 artifact 是否已清理。
+- 对于确认无文件义务的旧会话事务，`/undo-recover` 自动备份并隔离，完成通知会显示备份目录。目录内的 `transaction/` 保留原事务，`session.jsonl.backup` 保存可读取的原会话，`recovery.json` 记录处理原因及会话是否成功备份；原会话文件缺失时不会伪造该备份。
 
-```bash
-SESSION="$(jq -r '.sessionIdentity.path' "$TX/descriptor.json")"; STAMP="$(date '+%Y%m%d-%H%M%S')"; BACKUP="$ROOT/recovery-backup/$STAMP"; mkdir -p "$BACKUP"; cp -p "$SESSION" "$BACKUP/$(basename "$SESSION").backup"; mv "$TX" "$BACKUP/"
-```
-
-After isolating a fully cleaned transaction, completely quit every Pi process for that workspace and start Pi again. Reloading the session alone may retain the in-memory recovery lock. Do not edit `state.json` by hand because journal states and descriptors are checksum-bound. Do not remove the entire `.pi-undo` directory because it may still contain committed history, snapshots, packs, or the only recoverable copy of a file.
+无需手工修改 `state.json`、移动事务或重启窗口。不要删除整个 `.pi-undo`，其中仍可能保存有效历史、快照、pack 或唯一的可恢复文件版本。
 
 ## Limitations
 

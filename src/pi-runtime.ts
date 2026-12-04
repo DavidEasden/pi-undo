@@ -27,7 +27,8 @@ import {
 	materializePackedMutationJournal,
 	recoverPackedMutations,
 } from "./packed-recovery.ts";
-import { JournalRecovery } from "./recovery.ts";
+import { JournalRecovery, type JournalRecoveryDependencies } from "./recovery.ts";
+import { recoverForeignJournal } from "./foreign-recovery.ts";
 import { QuarantineManager } from "./quarantine.ts";
 import { RestoreEngine } from "./restore-engine.ts";
 import { RootDiscovery, type RootTopology } from "./root-discovery.ts";
@@ -39,11 +40,15 @@ import { allCompleted, checkOperation, configuredTimeout, currentOperationContex
 
 type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
-export function createPiUndoRuntime(context: ExtensionContext, pi: ExtensionAPI) {
-	return withRecoveryBudget(() => initializePiUndoRuntime(context, pi));
+export interface PiUndoRecoveryOptions {
+	readonly recoverForeignSessions?: boolean;
 }
 
-async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionAPI) {
+export function createPiUndoRuntime(context: ExtensionContext, pi: ExtensionAPI, options: PiUndoRecoveryOptions = {}) {
+	return withRecoveryBudget(() => initializePiUndoRuntime(context, pi, options));
+}
+
+async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionAPI, options: PiUndoRecoveryOptions) {
 	const manager = context.sessionManager;
 	const reporter = new StatusReporter(context);
 	const sessionState = sessionStateFor(manager);
@@ -119,7 +124,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			onTiming,
 		});
 	};
-	const recovery = new JournalRecovery({
+	const recoveryBackups: string[] = [];
+	const recoveryDependencies: JournalRecoveryDependencies = {
 		sessionIdentity,
 		workspaceIdentity: initialTopology.workspaceIdentity,
 		getLogicalLeafId: () => sessionStateFor(manager).getLogicalLeafId(),
@@ -197,6 +203,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			workspaceLockHeld: true,
 		}),
 		settle: (opId, phase) => journal.settleRecovery(opId, phase),
+	};
+	const recovery = new JournalRecovery({
+		...recoveryDependencies,
+		...(options.recoverForeignSessions === true ? {
+			recoverForeignTransaction: (pending) => recoverForeignJournal(
+				pending, recoveryDependencies, journal, (path) => recoveryBackups.push(path),
+			),
+		} : {}),
 	});
 
 	let finalizationQueue: Promise<void> = Promise.resolve();
@@ -448,6 +462,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		controller: activeController,
 		reporter,
 		diffSource: store,
+		recoveryBackups,
 		recovery: startupRecovery.kind === "locked"
 			? { reason: startupRecovery.reason, files: startupRecovery.files, opId: startupRecovery.opId }
 			: undefined,

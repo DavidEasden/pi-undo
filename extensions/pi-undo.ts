@@ -13,7 +13,7 @@ import type {
 import { isCheckpointAfterPending, type OperationResult, type SessionTreeEvent, type UndoController } from "../src/controller.ts";
 import { browseDiff } from "../src/diff-ui.ts";
 import { prepareCheckpointDiff, type DiffSource, sanitizeDisplayText } from "../src/diff-view.ts";
-import { createPiUndoRuntime } from "../src/pi-runtime.ts";
+import { createPiUndoRuntime, type PiUndoRecoveryOptions } from "../src/pi-runtime.ts";
 import { StatusReporter } from "../src/status-reporter.ts";
 
 export interface PiUndoRuntime {
@@ -21,6 +21,7 @@ export interface PiUndoRuntime {
 	readonly reporter: StatusReporter;
 	readonly diffSource?: DiffSource;
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
+	readonly recoveryBackups?: readonly string[];
 	setCommandContext?(context: ExtensionCommandContext | undefined): void;
 	isInternalNavigation?(): boolean;
 	normalizeTreeEvent?(event: PiSessionTreeEvent): SessionTreeEvent;
@@ -30,6 +31,7 @@ export interface PiUndoRuntime {
 export type PiUndoRuntimeFactory = (
 	context: ExtensionContext,
 	pi: ExtensionAPI,
+	options?: PiUndoRecoveryOptions,
 ) => Promise<PiUndoRuntime>;
 
 type DeferredImage = NonNullable<InputEvent["images"]>[number];
@@ -61,8 +63,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		let clearTreeWatch: (() => void) | undefined;
 		let initializing = false;
 
-		const initialize = async (context: ExtensionContext): Promise<void> => {
-			if (initializing) return;
+		const initialize = async (context: ExtensionContext, options: PiUndoRecoveryOptions = {}): Promise<boolean> => {
+			if (initializing) return false;
 			initializing = true;
 			try {
 				clearTreeWatch?.();
@@ -72,7 +74,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				initializing = false;
 				runtime?.reporter.setRecoveryRequired(errorMessage(error));
 				context.ui.notify(`旧任务尚未安全结束：${errorMessage(error)}`, "error");
-				return;
+				return false;
 			}
 			const currentGeneration = ++generation;
 			restoreDeferredPrompts(context);
@@ -85,8 +87,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			captureFailureNotified = false;
 			recoveryHintNotified = false;
 			try {
-				const next = await runtimeFactory(context, pi);
-				if (currentGeneration !== generation) return;
+				const next = await runtimeFactory(context, pi, options);
+				if (currentGeneration !== generation) return false;
 				runtime = next;
 				await next.controller.recover();
 				const history = next.controller.history();
@@ -107,10 +109,12 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 					// 有历史的 resumed session 已经有持久化叶子缓存，不再额外扫描。
 					if (history.undoCount === 0 && history.redoCount === 0) next.controller.warmUp();
 				}
+				return true;
 			} catch (error) {
-				if (currentGeneration !== generation) return;
+				if (currentGeneration !== generation) return false;
 				runtime = undefined;
 				new StatusReporter(context).setRecoveryRequired(errorMessage(error));
+				return false;
 			} finally {
 				initializing = false;
 			}
@@ -296,30 +300,36 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		pi.registerCommand("undo-recover", {
 			description: "Re-run pi-undo recovery and refresh undo history",
 			handler: async (_args: string, context: ExtensionCommandContext) => {
-				if (activeCommands.size > 0) {
-					context.ui.notify("pi-undo: wait for the current operation to finish before recovering", "warning");
+				if (initializing || activeCommands.size > 0) {
+					context.ui.notify("pi-undo：请等待当前恢复或撤回操作结束", "warning");
 					return;
 				}
-				// 原地重建 runtime：等价于重启窗口，复用启动 recovery 语义。
-				await initialize(context);
+				// 显式恢复不仅重建 runtime，还在独占锁内处理其他会话的遗留事务。
+				if (!await initialize(context, { recoverForeignSessions: true })) return;
 				const active = runtime;
 				if (active === undefined) return;
 				const history = active.controller.history();
+				const backups = active.recoveryBackups ?? [];
+				const backupDetail = backups.length === 0 ? "" : `；旧事务备份：${backups.join("、")}`;
 				if (history.locked) {
 					const reason = active.controller.recoveryReason?.() ?? "pending journal";
-					context.ui.notify(
-						reason === "mutation_conflict"
-						? "pi-undo 仍检测到外部文件冲突：请备份工作区和 session，停止其他写入程序，检查事务后再运行 /undo-recover"
-						: `pi-undo: still locked (${reason}); resolve the blocking session, then run /undo-recover again`,
-						"warning",
-					);
+					const detail = active.recovery?.opId === undefined ? "" : `（op:${active.recovery.opId}）`;
+					const hint = reason === "foreign_session_unavailable" || reason === "foreign_session_invalid" || reason === "foreign_session_changed"
+						? "原会话文件缺失、损坏或已被替换，且仍有未完成的文件操作；已保留全部恢复材料，请恢复原 session JSONL 后重试"
+						: reason === "foreign_recovery_failed"
+							? "旧事务恢复或备份失败；请检查 .pi-undo 目录的访问权限、磁盘空间及事务记录后重试"
+							: "仍有无法安全恢复的文件或会话冲突；请保留工作区和恢复材料，停止其他写入程序后检查该事务";
+					context.ui.notify(`pi-undo：恢复未完成 ${reason}${detail}；${hint}${backupDetail}`, "warning");
 					return;
 				}
-				context.ui.notify(`pi-undo: recovery complete (undo:${history.undoCount} redo:${history.redoCount})`, "info");
+				context.ui.notify(
+					`pi-undo: recovery complete (undo:${history.undoCount} redo:${history.redoCount})${backupDetail}`,
+					"info",
+				);
 			},
 		});
 
-		pi.on("session_start", async (_event: unknown, context: ExtensionContext) => initialize(context));
+		pi.on("session_start", async (_event: unknown, context: ExtensionContext) => { await initialize(context); });
 		pi.on("input", async (event: InputEvent, context: ExtensionContext) => {
 			const active = runtime;
 			if (initializing) {

@@ -106,6 +106,57 @@ describe("真实 pi 1.2.0 SDK", () => {
 		}
 	});
 
+	it.each([false, true])("另一会话一次 /undo-recover 处理遗留事务并保留原 redo 历史，清理后失败=%s", async (afterCleanup) => {
+		const { temp, harness: owner } = await createFreshHarness();
+		const original = JournalStore.prototype.setPhases;
+		const injected = afterCleanup
+			? vi.spyOn(JournalStore.prototype, "markCommitted").mockRejectedValue(new Error("注入清理后终结失败"))
+			: vi.spyOn(JournalStore.prototype, "setPhases").mockImplementation(async function (this: JournalStore, opId, transitions) {
+				if (transitions.some((transition) => transition.phase === "FILES_VERIFIED")) {
+					throw new Error("注入 cursor 后相位提交失败");
+				}
+				await original.call(this, opId, transitions);
+			});
+		let current: Awaited<ReturnType<typeof createHarness>> | undefined;
+		let resumed: Awaited<ReturnType<typeof createHarness>> | undefined;
+		try {
+			setUpRun(owner.faux, "value.txt", "after\n", "完成");
+			await owner.session.prompt("修改文件");
+			await owner.session.prompt("/undo");
+			await vi.waitFor(() => expect(owner.runtime().controller.history().locked).toBe(true));
+			const ownerFile = owner.session.sessionFile!;
+			injected.mockRestore();
+			await closeHarness(owner, temp.sessionDir);
+			current = await createHarness({
+				workspace: temp.workspace, agentDir: temp.agentDir,
+				sessionManager: SessionManager.create(temp.workspace, temp.sessionDir),
+			});
+			expect(current.runtime().controller.recoveryReason?.()).toBe("session_identity_mismatch");
+			const currentId = current.session.sessionId;
+			await current.session.prompt("/undo-recover");
+			expect(current.runtime().controller.history().locked).toBe(false);
+			expect(current.session.sessionId).toBe(currentId);
+			expect(await readValue(temp.workspace)).toBe("before\n");
+			expect(current.notices.some((notice) => notice.text.includes("recovery complete"))).toBe(true);
+			setUpRun(current.faux, "value.txt", "new\n", "新一轮完成");
+			await current.session.prompt("继续编辑");
+			await current.session.prompt("/undo");
+			expect(await readValue(temp.workspace)).toBe("before\n");
+			await closeHarness(current, temp.sessionDir);
+			resumed = await createHarness({
+				workspace: temp.workspace, agentDir: temp.agentDir, sessionManager: SessionManager.open(ownerFile),
+			});
+			expect(resumed.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
+			await resumed.session.prompt("/redo");
+			expect(await readValue(temp.workspace)).toBe("after\n");
+		} finally {
+			injected.mockRestore();
+			await closeHarness(owner, temp.sessionDir);
+			if (current !== undefined) await closeHarness(current, temp.sessionDir);
+			if (resumed !== undefined) await closeHarness(resumed, temp.sessionDir);
+		}
+	});
+
 	it.each([
 		{ label: "合并相位写入前", writeBeforeFailure: false, phase: "APPLYING" },
 		{ label: "合并相位写入后", writeBeforeFailure: true, phase: "CURSOR_COMMITTED" },

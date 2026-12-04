@@ -1,8 +1,8 @@
-import { appendFile, lstat, readFile, readdir, rm } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { fsyncDirectory, fsyncFile, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
-import { hasDurablePack } from "./durable-pack.ts";
+import { fsyncDirectory, fsyncFile, writeBytesExclusive, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
+import { hasDurablePack, loadDurablePack } from "./durable-pack.ts";
 import {
 	assertCursor,
 	assertJournalState,
@@ -19,6 +19,8 @@ import type {
 } from "./model.ts";
 import { MutationJournal } from "./mutation-journal.ts";
 import { allCompleted } from "./operation-context.ts";
+import { assertNoSymlinkEscape } from "./path-safety.ts";
+import { fingerprintAbsent } from "./quarantine.ts";
 
 export interface PendingJournal {
 	readonly descriptor: OperationDescriptor;
@@ -184,6 +186,78 @@ export class JournalStore {
 		} catch {
 			return false;
 		}
+	}
+
+	/**
+	 * 显式恢复时隔离已无文件义务的旧会话事务，不猜测其最终提交方向。
+	 * 必须在 workspace lock 内调用；保留完整事务和可读的原 session，不修改工作区。
+	 */
+	async retireCleanedTransaction(pending: PendingJournal): Promise<string | undefined> {
+		const opId = pending.descriptor.opId;
+		const directory = this.operationDirectory(opId);
+		const metadata = await lstat(directory);
+		if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error("事务目录类型无效");
+		const current = await this.load(opId);
+		if (!samePendingJournal(current, pending)) throw new Error("隔离前事务已变化");
+		if (current.state.phase === "COMMITTED" || current.state.phase === "ABORTED") return undefined;
+		const mutations = this.mutationJournal(opId);
+		const records = await mutations.load();
+		if (records.some((record) => record.state !== "CLEANED")) return undefined;
+		if (await hasDurablePack(mutations)) {
+			// 空 WAL 不代表 native pack 中没有尚未物化的 mutation。
+			const pack = await loadDurablePack(mutations, pending.descriptor.planDigest, true);
+			if (pack.paths().length !== records.length || !pack.paths().every((path, index) => {
+				const record = records[index]!;
+				const artifacts = pack.artifacts(path);
+				return record.path === path && record.sourceArtifact === artifacts?.source &&
+					record.targetArtifact === artifacts?.target && record.sourceFingerprint === pack.sourceFingerprint(path) &&
+					record.targetFingerprint === (pack.targetFingerprint(path) ?? fingerprintAbsent(path));
+			})) return undefined;
+		}
+		const artifactsAbsent = async (): Promise<boolean> => {
+			for (const record of records) {
+				for (const artifact of [record.sourceArtifact, record.targetArtifact]) {
+					if (artifact === null) continue;
+					await assertNoSymlinkEscape(pending.descriptor.workspaceIdentity, artifact);
+					try {
+						await lstat(join(pending.descriptor.workspaceIdentity, artifact));
+						return false;
+					} catch (error) {
+						if (!hasErrorCode(error, "ENOENT")) throw error;
+					}
+				}
+			}
+			return true;
+		};
+		if (!await artifactsAbsent()) return undefined;
+
+		const backupRoot = join(dirname(this.transactionsRoot), "recovery-backup");
+		await mkdir(backupRoot, { recursive: true });
+		const backup = await mkdtemp(join(backupRoot, `${opId}-`));
+		let sessionBackedUp = false;
+		try {
+			const sessionFile = pending.descriptor.sessionIdentity.path;
+			const sessionMetadata = await lstat(sessionFile);
+			if (sessionMetadata.isFile() && !sessionMetadata.isSymbolicLink()) {
+				await writeBytesExclusive(join(backup, "session.jsonl.backup"), await readFile(sessionFile), 0o600);
+				sessionBackedUp = true;
+			}
+		} catch (error) {
+			if (!hasErrorCode(error, "ENOENT")) throw error;
+		}
+		await writeJsonAtomic(join(backup, "recovery.json"), {
+			schemaVersion: 1, opId, reason: "cleaned_foreign_transaction", sessionBackedUp,
+			sessionIdentity: pending.descriptor.sessionIdentity,
+		});
+		if (!samePendingJournal(await this.load(opId), current) ||
+			canonicalJson(await mutations.load()) !== canonicalJson(records) || !await artifactsAbsent()) {
+			throw new Error("隔离期间事务已变化");
+		}
+		await rename(directory, join(backup, "transaction"));
+		await fsyncDirectory(backup);
+		await fsyncDirectory(backupRoot);
+		await fsyncDirectory(this.transactionsRoot);
+		return backup;
 	}
 
 	async assertLogicalCommitReady(opId: string, allowPendingMutations = false): Promise<void> {

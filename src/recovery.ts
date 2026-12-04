@@ -13,6 +13,10 @@ export interface JournalRecoveryDependencies {
 	readonly assessForeignTransaction?: (journal: PendingJournal) => Promise<boolean>;
 	/** 判断 transaction 是否已被完全补偿（mutation 全部 CLEANED 且净效果回到操作前状态），可直接 settle。 */
 	readonly assessCompensatedTransaction?: (journal: PendingJournal) => Promise<boolean>;
+	/** 仅显式恢复时处理其他会话的遗留事务；调用方始终持有 workspace lock。 */
+	readonly recoverForeignTransaction?: (journal: PendingJournal) => Promise<JournalRecoveryResult>;
+	/** 跨会话恢复只核验 mutation 收敛后的 scope，不重放可能覆盖后续编辑的旧快照。 */
+	readonly verifyOnlyAfterMutations?: boolean;
 	readonly inspectCursor: (journal: PendingJournal) => Promise<CursorMarkerInspection>;
 	readonly finalizeCursor: (journal: PendingJournal, inspection: Extract<CursorMarkerInspection, { kind: "match" }>) => Promise<void>;
 	readonly recoverMutations: (
@@ -75,8 +79,21 @@ export class JournalRecovery {
 						continue;
 					}
 					if (await this.canIgnoreForeignTransaction(journal)) continue;
+					if (this.dependencies.recoverForeignTransaction !== undefined) {
+						let result: JournalRecoveryResult;
+						try {
+							result = await this.dependencies.recoverForeignTransaction(journal);
+						} catch {
+							result = { kind: "locked", reason: "foreign_recovery_failed", operations: 0 };
+						}
+						if (result.kind === "locked") {
+							return { ...result, operations: recovered + result.operations, opId: journal.descriptor.opId };
+						}
+						recovered += result.operations;
+						continue;
+					}
 				}
-				return { kind: "locked", reason: identityError, operations: recovered };
+				return { kind: "locked", reason: identityError, operations: recovered, opId: journal.descriptor.opId };
 			}
 			// 同一会话（重启或第二窗口）内，完全补偿的事务同样可直接 settle：
 			// 工作区义务已全部履行且无 cursor 提交证据，session leaf 位置对
@@ -125,13 +142,19 @@ export class JournalRecovery {
 						: journal.descriptor.rollbackManifestId;
 					const target = await this.dependencies.loadManifest(targetId);
 					const plan = await this.dependencies.planRestore(current, target, journal.descriptor.scopePaths);
-					const applied = await this.dependencies.applyRestore(
-						plan,
-						target,
-						{ opId: journal.descriptor.opId },
-					);
-					if (applied.code !== "ok") {
-						return { kind: "locked", reason: "restore_failed", operations: recovered };
+					if (this.dependencies.verifyOnlyAfterMutations === true) {
+						if (plan.deletePaths.length > 0 || plan.writePaths.length > 0) {
+							return { kind: "locked", reason: "workspace_changed", operations: recovered, opId: journal.descriptor.opId };
+						}
+					} else {
+						const applied = await this.dependencies.applyRestore(
+							plan,
+							target,
+							{ opId: journal.descriptor.opId },
+						);
+						if (applied.code !== "ok") {
+							return { kind: "locked", reason: "restore_failed", operations: recovered };
+						}
 					}
 				}
 				if (inspection.kind === "match") {

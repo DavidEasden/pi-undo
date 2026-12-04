@@ -152,9 +152,9 @@ describe("pi-undo extension", () => {
 			on(name: string, handler: (event: any, eventContext: any) => any) { handlers.set(name, handler); },
 			sendUserMessage(): void {},
 		} as unknown as ExtensionAPI;
-		const bind = createPiUndoExtension(async (context) => {
+		const bind = createPiUndoExtension(async (context, _pi, options) => {
 			factoryCalls += 1;
-			const locked = factoryCalls === 1;
+			const locked = options?.recoverForeignSessions !== true;
 			return {
 				controller: {
 					history: () => ({ undoCount: 1, redoCount: 0, locked }),
@@ -193,7 +193,7 @@ describe("pi-undo extension", () => {
 		await commands.get("undo")!("", context);
 		expect(notifications.some((message) => message.includes("run /undo-recover to retry recovery"))).toBe(true);
 
-		// /undo-recover 原地重建 runtime：第二次 factory 调用返回未锁定状态。
+		// /undo-recover 必须显式开启跨会话恢复，而不是假设重建 runtime 就会自行解锁。
 		await commands.get("undo-recover")!("", context);
 		expect(factoryCalls).toBe(2);
 		expect(notifications.some((message) => message.includes("recovery complete (undo:1 redo:0)"))).toBe(true);

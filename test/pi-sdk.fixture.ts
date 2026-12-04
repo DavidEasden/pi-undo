@@ -119,8 +119,8 @@ async function bindHarness(options: SdkHarnessOptions): Promise<SdkHarness> {
 	});
 
 	let captured: PiUndoRuntime | undefined;
-	const extension = createPiUndoExtension(async (context: ExtensionContext, pi: ExtensionAPI) => {
-		captured = await createPiUndoRuntime(context, pi);
+	const extension = createPiUndoExtension(async (context: ExtensionContext, pi: ExtensionAPI, recoveryOptions) => {
+		captured = await createPiUndoRuntime(context, pi, recoveryOptions);
 		return captured;
 	});
 	const loader = new DefaultResourceLoader({
