@@ -26,6 +26,8 @@ export interface PendingJournal {
 	readonly descriptor: OperationDescriptor;
 	readonly plan: unknown;
 	readonly state: JournalState;
+	/** 已选择保留当前文件；崩溃重启后只能继续备份隔离，禁止重放旧操作。 */
+	readonly preserveCurrent?: true;
 }
 
 export interface JournalStoreOptions {
@@ -319,7 +321,20 @@ export class JournalStore {
 		if (state.opId !== descriptor.opId || state.descriptorChecksum !== descriptor.checksum) {
 			throw new Error("journal state 与 descriptor 不匹配");
 		}
-		return { descriptor, plan, state };
+		let preserveCurrent: true | undefined;
+		try {
+			const markerPath = join(directory, "preserve-current.json");
+			const metadata = await lstat(markerPath);
+			if (!metadata.isFile() || metadata.isSymbolicLink()) throw new Error("保留现场标记类型无效");
+			const marker = JSON.parse(await readFile(markerPath, "utf8"));
+			if (canonicalJson(marker) !== canonicalJson({ schemaVersion: 1, opId, descriptorChecksum: descriptor.checksum })) {
+				throw new Error("保留现场标记与事务不匹配");
+			}
+			preserveCurrent = true;
+		} catch (error) {
+			if (!hasErrorCode(error, "ENOENT")) throw error;
+		}
+		return { descriptor, plan, state, ...(preserveCurrent === undefined ? {} : { preserveCurrent }) };
 	}
 
 	private operationDirectory(opId: string): string {

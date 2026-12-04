@@ -10,6 +10,7 @@ import { prepareCheckpointDiff } from "../src/diff-view.ts";
 import { GitRunner } from "../src/git-runner.ts";
 import type { CheckpointRecord, CursorState, ManifestId, SessionFileIdentity } from "../src/model.ts";
 import { createPiUndoRuntime as createRuntime } from "../src/pi-runtime.ts";
+import { persistRecoveryBoundary } from "../src/preserved-recovery.ts";
 import { JournalRecovery } from "../src/recovery.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
@@ -30,6 +31,34 @@ afterEach(async () => {
 });
 
 describe("Pi runtime restart", () => {
+	it.each(["checkpoint", "two-cursors", "redo-cursor-then-run", "barrier", "pending-input"] as const)(
+		"保留现场的持久边界屏蔽旧 %s，重启不恢复旧历史或暂停状态", async (scenario) => {
+			const fixture = await runtimeFixture(scenario);
+			const manager = fixture.context.sessionManager;
+			const identity = sessionIdentity(manager.getSessionFile(), manager.getHeader());
+			await persistRecoveryBoundary(join(manager.getSessionDir(), ".pi-undo"), identity, manager.getEntries().at(-1)!.id);
+			const runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
+			expect(runtime.controller.history()).toEqual({ undoCount: 0, redoCount: 0, locked: false });
+			expect(await runtime.controller.undo()).toMatchObject({ code: "noop" });
+			expect(await runtime.controller.redo()).toMatchObject({ code: "noop" });
+			const manifests = vi.spyOn(SnapshotStore.prototype, "loadManifest");
+			try {
+				expect(await runtime.controller.beforeTree({ targetLeafId: "assistant-1" })).toEqual({ cancel: true });
+				expect(manifests).not.toHaveBeenCalled();
+			} finally { manifests.mockRestore(); }
+		},
+	);
+
+	it("恢复边界不屏蔽其后新增的可信检查点", async () => {
+		const fixture = await runtimeFixture("redo-cursor-then-run");
+		const manager = fixture.context.sessionManager;
+		await persistRecoveryBoundary(join(manager.getSessionDir(), ".pi-undo"),
+			sessionIdentity(manager.getSessionFile(), manager.getHeader()), "redo-cursor-entry");
+		const runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
+		expect(runtime.controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
+		expect(runtime.controller.listCheckpoints().map((checkpoint) => checkpoint.checkpointId)).toEqual(["checkpoint-2"]);
+	});
+
 	it("从当前 branch 的可信 checkpoint 恢复 undo 栈", async () => {
 		const fixture = await runtimeFixture("checkpoint");
 		const runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);

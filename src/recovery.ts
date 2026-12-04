@@ -15,6 +15,8 @@ export interface JournalRecoveryDependencies {
 	readonly assessCompensatedTransaction?: (journal: PendingJournal) => Promise<boolean>;
 	/** 仅显式恢复时处理其他会话的遗留事务；调用方始终持有 workspace lock。 */
 	readonly recoverForeignTransaction?: (journal: PendingJournal) => Promise<JournalRecoveryResult>;
+	/** 显式恢复的保留现场出口：备份并隔离 leaf 已过时的事务，不重放工作区文件。 */
+	readonly preserveStaleTransaction?: (journal: PendingJournal) => Promise<void>;
 	/** 跨会话恢复只核验 mutation 收敛后的 scope，不重放可能覆盖后续编辑的旧快照。 */
 	readonly verifyOnlyAfterMutations?: boolean;
 	readonly inspectCursor: (journal: PendingJournal) => Promise<CursorMarkerInspection>;
@@ -72,6 +74,12 @@ export class JournalRecovery {
 
 		for (const journal of pending) {
 			const identityError = this.identityError(journal);
+			if (identityError !== "workspace_identity_mismatch" && journal.preserveCurrent === true) {
+				const result = await this.preserveStale(journal, "preserve_current_pending");
+				if (result.kind === "locked") return { ...result, operations: recovered };
+				recovered += 1;
+				continue;
+			}
 			if (identityError !== null) {
 				if (identityError === "session_identity_mismatch") {
 					if (await this.settleCompensated(journal)) {
@@ -115,7 +123,10 @@ export class JournalRecovery {
 				? journal.state.observedLogicalLeaf : journal.descriptor.toLogicalLeaf;
 			const expectedLeaf = inspection.kind === "match" ? committedLeaf : journal.descriptor.fromLogicalLeaf;
 			if (this.dependencies.getLogicalLeafId() !== expectedLeaf) {
-				return { kind: "locked", reason: "session_leaf_mismatch", operations: recovered };
+				const result = await this.preserveStale(journal, "session_leaf_mismatch");
+				if (result.kind === "locked") return { ...result, operations: recovered };
+				recovered += 1;
+				continue;
 			}
 			const mutationDecision = inspection.kind === "match" ? "roll_forward" : "rollback";
 			let mutationResult: Awaited<ReturnType<JournalRecoveryDependencies["recoverMutations"]>>;
@@ -170,6 +181,19 @@ export class JournalRecovery {
 			}
 		}
 		return { kind: "recovered", operations: recovered };
+	}
+
+	private async preserveStale(journal: PendingJournal, reason: string): Promise<JournalRecoveryResult> {
+		const preserve = this.dependencies.preserveStaleTransaction;
+		if (preserve !== undefined) {
+			try {
+				await preserve(journal);
+				return { kind: "recovered", operations: 1 };
+			} catch {
+				reason = "preserve_current_failed";
+			}
+		}
+		return { kind: "locked", reason, operations: 0, opId: journal.descriptor.opId };
 	}
 
 	private async canIgnoreForeignTransaction(journal: PendingJournal): Promise<boolean> {

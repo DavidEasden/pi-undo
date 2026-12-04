@@ -6,12 +6,14 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createPiUndoExtension } from "../extensions/pi-undo.ts";
+import * as atomicFs from "../src/atomic-fs.ts";
 import { createDurablePack } from "../src/durable-pack.ts";
 import { materializePackedMutationJournal } from "../src/packed-recovery.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { JournalStore } from "../src/journal.ts";
 import type { CursorState, OperationDescriptor } from "../src/model.ts";
 import { createPiUndoRuntime } from "../src/pi-runtime.ts";
+import { loadRecoveryBoundary, preserveStaleTransaction } from "../src/preserved-recovery.ts";
 import { fingerprintBytes, QuarantineManager } from "../src/quarantine.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
@@ -26,16 +28,16 @@ afterEach(async () => {
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" = "cleaned", committed = false) {
+async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" | "stale-pack" = "cleaned", committed = false, ownSession = false) {
 	const root = await mkdtemp(join(tmpdir(), "pi-undo-foreign-recovery-"));
 	roots.push(root);
 	const workspace = join(root, "workspace");
 	const sessionDir = join(root, "sessions");
 	await Promise.all([mkdir(workspace), mkdir(sessionDir)]);
 	const sessionFile = join(sessionDir, "current.jsonl");
-	const ownerFile = join(sessionDir, "owner.jsonl");
+	const ownerFile = ownSession ? sessionFile : join(sessionDir, "owner.jsonl");
 	const header = { type: "session", id: "current", timestamp: "2026-07-26T00:00:00.000Z", cwd: workspace };
-	const ownerHeader = { ...header, id: "owner" };
+	const ownerHeader = ownSession ? header : { ...header, id: "owner" };
 	const identity = { path: ownerFile, headerChecksum: checksum(canonicalJson({
 		id: ownerHeader.id, timestamp: ownerHeader.timestamp, cwd: ownerHeader.cwd,
 	})) };
@@ -52,7 +54,12 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 		leafId = entry.id;
 		appendFileSync(sessionFile, `${JSON.stringify(entry)}\n`);
 	};
-	append({ type: "message", id: "current-leaf", parentId: null, message: { role: "assistant", content: [] } });
+	if (ownSession) ownerEntries.forEach(append);
+	else append({ type: "message", id: "current-leaf", parentId: null, message: { role: "assistant", content: [] } });
+	const appendOwner = (entry: any) => {
+		if (ownSession) append(entry);
+		else appendFileSync(ownerFile, `${JSON.stringify(entry)}\n`);
+	};
 	const manager = {
 		getEntries: () => entries,
 		getLeafId: () => leafId,
@@ -100,7 +107,7 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 	const file = join(workspace, "file.txt");
 	const source = Buffer.from("after\n");
 	const target = Buffer.from("before\n");
-	const paths = mode === "mixed-pack" ? ["file.txt", "other.txt"] : ["file.txt"];
+	const paths = mode === "mixed-pack" || mode === "stale-pack" ? ["file.txt", "other.txt"] : ["file.txt"];
 	let descriptor: OperationDescriptor;
 	try {
 		for (const path of paths) await writeFile(join(workspace, path), target, { mode: 0o644 });
@@ -126,7 +133,7 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 	const mutations = journal.mutationJournal(descriptor.opId);
 	const sourceFingerprint = fingerprintBytes("file.txt", source, 0o644);
 	const targetFingerprint = fingerprintBytes("file.txt", target, 0o644);
-	if (mode === "pack-only" || mode === "mixed-pack") {
+	if (mode === "pack-only" || mode === "mixed-pack" || mode === "stale-pack") {
 		const pack = await createDurablePack(mutations, {
 			opId: descriptor.opId, planDigest: descriptor.planDigest,
 			entries: paths.map((path, index) => ({
@@ -151,6 +158,18 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 				await writeFile(join(workspace, artifacts.target!), target);
 			}
 		}
+		if (mode === "stale-pack") {
+			await mutations.beginMany(paths.map((path) => ({
+				kind: "write" as const, path, sourceArtifact: pack.artifacts(path)!.source,
+				targetArtifact: pack.artifacts(path)!.target, sourceFingerprint: pack.sourceFingerprint(path)!,
+				targetFingerprint: pack.targetFingerprint(path)!,
+			})));
+			for (const path of paths) {
+				await rm(join(workspace, pack.artifacts(path)!.source));
+				await writeFile(join(workspace, path), `后续编辑 ${path}\n`);
+			}
+			await rm(join(workspace, pack.artifacts(paths[1]!)!.target!));
+		}
 		if (mode === "mixed-pack") {
 			await materializePackedMutationJournal(mutations, pack);
 			const artifacts = pack.artifacts(paths[0]!)!;
@@ -173,18 +192,174 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 			undoHead: null, redoStack: [], descriptorChecksum: descriptor.checksum,
 		};
 		const cursor: CursorState = { ...cursorPayload, checksum: checksum(canonicalJson(cursorPayload)) };
-		await appendFile(ownerFile, JSON.stringify({
+		appendOwner({
 			type: "custom", id: "owner-cursor", parentId: "owner-before", customType: "pi-undo:cursor", data: cursor,
-		}) + "\n");
+		});
 	}
 	return {
-		workspace, privateRoot, file, sessionFile, ownerFile, descriptor, journal, mutations, manager, append, notifications,
+		workspace, privateRoot, file, sessionFile, ownerFile, descriptor, journal, mutations, manager, append, appendOwner, notifications,
 		get runtime() { return active; },
 		start: () => handlers.get("session_start")!({}, context),
 		recover: () => commands.get("undo-recover")!("", context),
 		command: (name: string) => commands.get(name)!("", context),
+		async resumeOwner() {
+			const [owner, ...ownerEntries] = (await readFile(ownerFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+			const runtime = await createPiUndoRuntime({ ...context, sessionManager: {
+				...manager, getSessionFile: () => ownerFile, getHeader: () => owner, getSessionId: () => owner.id,
+				getEntries: () => ownerEntries, getEntry: (id: string) => ownerEntries.find((entry) => entry.id === id),
+				getLeafId: () => ownerEntries.at(-1)?.id ?? null,
+			} } as any, pi as any);
+			runtimes.push(runtime);
+			return runtime;
+		},
 	};
 }
+
+describe("/undo-recover 叶节点漂移", () => {
+	it.each([true, false])("真实故障形态：INTENT pack、无 cursor、后续文件已变且残留 target，一次恢复可用；同会话=%s", async (ownSession) => {
+		const value = await fixture("stale-pack", false, ownSession);
+		value.appendOwner({ type: "custom", id: "old-start", parentId: "owner-after", customType: "pi-undo:start", data: {} });
+		value.appendOwner({ type: "message", id: "old-user", parentId: "old-start", message: { role: "user", content: "旧输入" } });
+		value.appendOwner({ type: "message", id: "old-answer", parentId: "old-user", message: { role: "assistant", content: [] } });
+		const checkpoint = {
+			schemaVersion: 1, checkpointId: "old-checkpoint", runId: "old-run", sessionIdentity: value.descriptor.sessionIdentity,
+			startEntryId: "old-start", userEntryId: "old-user", endLeafId: "old-answer", rawPrompt: "旧输入",
+			beforeManifestId: value.descriptor.targetManifestId, afterManifestId: value.descriptor.rollbackManifestId,
+			changedPaths: ["file.txt"],
+		};
+		value.appendOwner({ type: "custom", id: "old-checkpoint-entry", parentId: "old-answer", customType: "pi-undo:checkpoint",
+			data: { ...checkpoint, checksum: checksum(canonicalJson(checkpoint)) } });
+		value.appendOwner({ type: "message", id: "moved-on", parentId: "old-checkpoint-entry", message: { role: "user", content: "继续操作" } });
+		const ownerSession = await readFile(value.ownerFile);
+		const before = await readFile(value.file);
+		const wal = await readFile(value.mutations.storagePath);
+		await value.start();
+		expect(value.runtime.controller.recoveryReason()).toBe(ownSession ? "session_leaf_mismatch" : "session_identity_mismatch");
+		if (ownSession) expect(value.runtime.controller.history().undoCount).toBe(1);
+		await value.recover();
+		expect(value.runtime.controller.history().locked).toBe(false);
+		expect(await readFile(value.file)).toEqual(before);
+		expect(await readFile(join(value.workspace, "other.txt"), "utf8")).toBe("后续编辑 other.txt\n");
+		expect(await readFile(value.ownerFile)).toEqual(ownerSession);
+		expect(await value.journal.loadPending()).toEqual([]);
+		const [backup] = value.runtime.recoveryBackups;
+		expect(backup).toBeDefined();
+		expect(await readFile(join(backup!, "transaction", "mutations.jsonl"))).toEqual(wal);
+		expect(await readFile(join(backup!, "session.jsonl.backup"))).toEqual(ownerSession);
+		expect((await readdir(value.workspace)).some((name) => name.startsWith(".pi-undo-q2-"))).toBe(false);
+		expect(value.notifications.at(-1)).toContain("保留当前文件");
+		expect(await loadRecoveryBoundary(value.privateRoot, value.descriptor.sessionIdentity)).toBe("moved-on");
+		const resumed = await value.resumeOwner();
+		expect(resumed.controller.history()).toEqual({ undoCount: 0, redoCount: 0, locked: false });
+		await value.recover();
+		await value.start();
+		expect(value.runtime.controller.history().locked).toBe(false);
+		const controller = value.runtime.controller;
+		await controller.prepareInput("修复后编辑", { streaming: false });
+		await controller.beforeAgentStart();
+		value.append({ type: "message", id: "next-user", parentId: value.manager.getLeafId(), message: { role: "user", content: "修复后编辑" } });
+		await writeFile(value.file, "新一轮\n");
+		value.append({ type: "message", id: "next-answer", parentId: "next-user", message: { role: "assistant", content: [] } });
+		await controller.agentSettled();
+		await value.command("undo");
+		expect(await readFile(value.file)).toEqual(before);
+		await value.command("redo");
+		expect(await readFile(value.file, "utf8")).toBe("新一轮\n");
+	});
+
+	it.each(["backup", "boundary"] as const)("保留现场的 %s 失败不丢材料，修复后一次重试成功", async (stage) => {
+		const value = await fixture("stale-pack", false, true);
+		value.append({ type: "message", id: "moved-on", parentId: "owner-after", message: { role: "user", content: "继续操作" } });
+		const blocked = join(value.privateRoot, "recovery-backup");
+		const writeJsonAtomic = atomicFs.writeJsonAtomic;
+		using boundaryFailure = vi.spyOn(atomicFs, "writeJsonAtomic").mockImplementation(async (file, payload) => {
+			if (stage === "boundary" && file.includes("recovery-boundaries")) throw new Error("模拟边界写入失败");
+			return writeJsonAtomic(file, payload);
+		});
+		if (stage === "backup") await writeFile(blocked, "模拟写入失败");
+		await value.start();
+		await value.recover();
+		expect(value.runtime.controller.recoveryReason()).toBe("preserve_current_failed");
+		const [pending] = await value.journal.loadPending();
+		expect(pending!.preserveCurrent).toBe(stage === "boundary" ? true : undefined);
+		expect(await readFile(value.file, "utf8")).toBe("后续编辑 file.txt\n");
+		expect(await readFile(join(value.workspace, `.pi-undo-q2-${"1".repeat(32)}-target`), "utf8")).toBe("before\n");
+		await value.start();
+		expect(value.runtime.controller.recoveryReason()).toBe(stage === "boundary" ? "preserve_current_pending" : "session_leaf_mismatch");
+		if (stage === "backup") await rm(blocked);
+		boundaryFailure.mockRestore();
+		await value.recover();
+		expect(value.runtime.controller.history().locked).toBe(false);
+		expect(await readFile(value.file, "utf8")).toBe("后续编辑 file.txt\n");
+	});
+
+	it("已持久化保留决定后失败，即使会话回到旧 leaf 也禁止普通启动重放，显式恢复可续跑", async () => {
+		const value = await fixture("stale-pack", false, true);
+		const [pending] = await value.journal.loadPending();
+		await expect(preserveStaleTransaction(pending!, value.journal, async () => {
+			throw new Error("模拟边界后崩溃");
+		})).rejects.toThrow("模拟边界后崩溃");
+		await value.start();
+		expect(value.runtime.controller.recoveryReason()).toBe("preserve_current_pending");
+		expect(await readFile(value.file, "utf8")).toBe("后续编辑 file.txt\n");
+		await value.recover();
+		expect(value.runtime.controller.history().locked).toBe(false);
+		expect(await value.journal.loadPending()).toEqual([]);
+	});
+
+	it.each(["cleaned", "pending", "pack-only"] as const)("同会话 %s 事务的叶节点过时后也可保留当前文件并解锁", async (mode) => {
+		const value = await fixture(mode, false, true);
+		value.append({ type: "message", id: "moved-on", parentId: "owner-after", message: { role: "user", content: "继续操作" } });
+		const before = await readFile(value.file);
+		await value.start();
+		expect(value.runtime.controller.recoveryReason()).toBe("session_leaf_mismatch");
+		await value.recover();
+		expect(value.runtime.controller.history()).toEqual({ undoCount: 0, redoCount: 0, locked: false });
+		expect(await readFile(value.file)).toEqual(before);
+		expect(await value.journal.loadPending()).toEqual([]);
+		expect(await loadRecoveryBoundary(value.privateRoot, value.descriptor.sessionIdentity)).toBe("moved-on");
+	});
+
+	it.each(["artifact", "transaction"] as const)("%s 移入备份后中断，重启和重试不重放旧文件", async (stage) => {
+		const value = await fixture("stale-pack", false, true);
+		value.append({ type: "message", id: "moved-on", parentId: "owner-after", message: { role: "user", content: "继续操作" } });
+		const fsync = atomicFs.fsyncDirectory;
+		let failed = false;
+		using injected = vi.spyOn(atomicFs, "fsyncDirectory").mockImplementation(async (path) => {
+			await fsync(path);
+			if (!failed && path.includes("old-operation-preserved-")) {
+				const names = await readdir(path);
+				if (stage === "artifact" ? names.some((name) => name.endsWith(".preserved")) : names.includes("transaction")) {
+					failed = true;
+					throw new Error("模拟移动后的中断");
+				}
+			}
+		});
+		await value.start();
+		await value.recover();
+		expect(failed).toBe(true);
+		expect(value.runtime.controller.recoveryReason()).toBe("preserve_current_failed");
+		injected.mockRestore();
+		await value.start();
+		expect(value.runtime.controller.history().locked).toBe(stage === "artifact");
+		await value.recover();
+		expect(value.runtime.controller.history()).toEqual({ undoCount: 0, redoCount: 0, locked: false });
+		expect(await readFile(value.file, "utf8")).toBe("后续编辑 file.txt\n");
+		expect(await value.journal.loadPending()).toEqual([]);
+	});
+
+	it("内部 artifact 被外部替换时不移动、不删除，保留锁和恢复材料", async () => {
+		const value = await fixture("stale-pack", false, true);
+		value.append({ type: "message", id: "moved-on", parentId: "owner-after", message: { role: "user", content: "继续操作" } });
+		const artifact = join(value.workspace, `.pi-undo-q2-${"1".repeat(32)}-target`);
+		await writeFile(artifact, "外部内容\n");
+		await value.start();
+		await value.recover();
+		expect(value.runtime.controller.recoveryReason()).toBe("preserve_current_failed");
+		expect(await readFile(artifact, "utf8")).toBe("外部内容\n");
+		expect(await value.journal.loadPending()).toHaveLength(1);
+	});
+});
 
 describe("/undo-recover 跨会话恢复", () => {
 	it("一次命令隔离已清理的旧事务，保留后来编辑，且新 run 可撤回、重做和重启", async () => {

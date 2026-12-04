@@ -20,7 +20,7 @@ import {
 } from "./controller.ts";
 import { finalizeDurablePack, hasDurablePack, loadDurablePack } from "./durable-pack.ts";
 import { assertCursor, canonicalJson, checksum, sameWorkspaceSnapshot } from "./encoding.ts";
-import { JournalStore, finalizeCursorMarker, inspectCursorMarkers } from "./journal.ts";
+import { JournalStore, finalizeCursorMarker, inspectCursorMarkers, type PendingJournal } from "./journal.ts";
 import type { CheckpointRecord, ManifestId, SessionFileIdentity, SnapshotManifest } from "./model.ts";
 import {
 	cleanupPackedMutations,
@@ -29,6 +29,7 @@ import {
 } from "./packed-recovery.ts";
 import { JournalRecovery, type JournalRecoveryDependencies } from "./recovery.ts";
 import { recoverForeignJournal } from "./foreign-recovery.ts";
+import { loadRecoveryBoundary, persistRecoveryBoundary, preserveStaleTransaction } from "./preserved-recovery.ts";
 import { QuarantineManager } from "./quarantine.ts";
 import { RestoreEngine } from "./restore-engine.ts";
 import { RootDiscovery, type RootTopology } from "./root-discovery.ts";
@@ -125,6 +126,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		});
 	};
 	const recoveryBackups: string[] = [];
+	let preservedCurrent = false;
+	let historyBoundary: string | null | undefined;
 	const recoveryDependencies: JournalRecoveryDependencies = {
 		sessionIdentity,
 		workspaceIdentity: initialTopology.workspaceIdentity,
@@ -132,6 +135,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		loadPending: () => journal.loadPending(),
 		assessForeignTransaction: (pending) => journal.isInertForeignPrepared(pending),
 		assessCompensatedTransaction: (pending) => journal.isFullyCompensated(pending),
+		...(options.recoverForeignSessions === true ? {
+			preserveStaleTransaction: async (pending: PendingJournal) => {
+				recoveryBackups.push(await preserveStaleTransaction(pending, journal, async () => {
+					await persistRecoveryBoundary(privateRoot, sessionIdentity, manager.getEntries().at(-1)?.id ?? null);
+				}));
+				preservedCurrent = true;
+			},
+		} : {}),
 		inspectCursor: (pending) => inspectCursorMarkers(pending.descriptor.sessionIdentity.path, pending.descriptor,
 			pending.descriptor.action === "tree" && pending.state.observedLogicalLeaf !== undefined
 				? pending.state.observedLogicalLeaf : pending.descriptor.toLogicalLeaf),
@@ -316,7 +327,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			}
 		},
 		resolveTreeTarget: async (targetEntryId) =>
-			resolveTreeTarget(manager, sessionIdentity, targetEntryId, resolvedAfter),
+			resolveTreeTarget(historySource(manager, historyBoundary), sessionIdentity, targetEntryId, resolvedAfter),
 		appendControl: async (customType, data) => appendControlEntry(pi, manager, customType, data),
 		appendCursor: async (cursor) => cursorWriter.appendCursor(cursor, pi, sourceFor(manager)),
 		capture,
@@ -440,7 +451,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		initialTopology.workspaceIdentity,
 		() => recovery.recover(),
 	);
-	const rebuilt = rebuildControllerState(manager, sessionIdentity);
+	historyBoundary = await loadRecoveryBoundary(privateRoot, sessionIdentity);
+	const rebuilt = rebuildControllerState(historySource(manager, historyBoundary), sessionIdentity);
 	const pending = [...(rebuilt.undoStack ?? []), ...(rebuilt.redoStack ?? []).map((entry) => entry.checkpoint)]
 		.filter((checkpoint) => isCheckpointAfterPending(checkpoint));
 	for (const checkpoint of pending) {
@@ -463,6 +475,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		reporter,
 		diffSource: store,
 		recoveryBackups,
+		preservedCurrent,
 		recovery: startupRecovery.kind === "locked"
 			? { reason: startupRecovery.reason, files: startupRecovery.files, opId: startupRecovery.opId }
 			: undefined,
@@ -596,6 +609,23 @@ async function appendControlEntry(
 
 function sessionStateFor(manager: ReadonlySessionManager, leafId = manager.getLeafId()): SessionState {
 	return new SessionState(sourceFor(manager, leafId));
+}
+
+/** 保留现场之后只能使用新边界内的历史，避免旧 cursor 或 detached frontier 被重新接入。 */
+function historySource(manager: ReadonlySessionManager, throughEntryId: string | null | undefined): ReadonlySessionManager {
+	if (throughEntryId == null) return manager;
+	const entries = manager.getEntries();
+	const boundaryIndex = entries.findIndex((entry) => entry.id === throughEntryId);
+	if (boundaryIndex < 0) throw new Error("持久化恢复历史边界缺失");
+	const retained = entries.map((entry, index) => index <= boundaryIndex && entry.type === "custom" &&
+		entry.customType.startsWith("pi-undo:") ? { ...entry, customType: "pi-undo:archived" } : entry);
+	return new Proxy(manager, {
+		get(target, property, receiver) {
+			if (property === "getEntries") return () => retained;
+			if (property === "getEntry") return (id: string) => retained.find((entry) => entry.id === id);
+			return Reflect.get(target, property, receiver);
+		},
+	});
 }
 
 function sourceFor(manager: ReadonlySessionManager, leafId?: string | null): SessionEntrySource {

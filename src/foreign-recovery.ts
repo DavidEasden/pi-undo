@@ -100,6 +100,7 @@ export async function recoverForeignJournal(
 		},
 	});
 	const result = await recovery.recover();
+	if (result.kind === "locked" && result.reason === "preserve_current_failed") return result;
 	// mutation 已全部安全收敛，但旧快照或 leaf 已过时：保留现场并隔离，不再重放旧快照。
 	if (result.kind === "locked") {
 		const backup = await journal.retireCleanedTransaction(pending);

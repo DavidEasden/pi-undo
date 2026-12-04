@@ -22,6 +22,7 @@ export interface PiUndoRuntime {
 	readonly diffSource?: DiffSource;
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
 	readonly recoveryBackups?: readonly string[];
+	readonly preservedCurrent?: boolean;
 	setCommandContext?(context: ExtensionCommandContext | undefined): void;
 	isInternalNavigation?(): boolean;
 	normalizeTreeEvent?(event: PiSessionTreeEvent): SessionTreeEvent;
@@ -316,14 +317,17 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 					const detail = active.recovery?.opId === undefined ? "" : `（op:${active.recovery.opId}）`;
 					const hint = reason === "foreign_session_unavailable" || reason === "foreign_session_invalid" || reason === "foreign_session_changed"
 						? "原会话文件缺失、损坏或已被替换，且仍有未完成的文件操作；已保留全部恢复材料，请恢复原 session JSONL 后重试"
-						: reason === "foreign_recovery_failed"
-							? "旧事务恢复或备份失败；请检查 .pi-undo 目录的访问权限、磁盘空间及事务记录后重试"
-							: "仍有无法安全恢复的文件或会话冲突；请保留工作区和恢复材料，停止其他写入程序后检查该事务";
+						: reason === "preserve_current_failed"
+							? "保留当前文件的备份未能安全完成；请检查磁盘空间、访问权限和并发写入后再次运行 /undo-recover，旧恢复材料不会被丢弃"
+							: reason === "foreign_recovery_failed"
+								? "旧事务恢复或备份失败；请检查 .pi-undo 目录的访问权限、磁盘空间及事务记录后重试"
+								: "仍有无法安全恢复的文件或会话冲突；请保留工作区和恢复材料，停止其他写入程序后检查该事务";
 					context.ui.notify(`pi-undo：恢复未完成 ${reason}${detail}；${hint}${backupDetail}`, "warning");
 					return;
 				}
 				context.ui.notify(
-					`pi-undo: recovery complete (undo:${history.undoCount} redo:${history.redoCount})${backupDetail}`,
+					`pi-undo: recovery complete (undo:${history.undoCount} redo:${history.redoCount})${backupDetail}` +
+					(active.preservedCurrent === true ? "；已保留当前文件并建立新的撤回起点，旧历史保存在备份中" : ""),
 					"info",
 				);
 			},

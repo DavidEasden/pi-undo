@@ -86,6 +86,10 @@ If an operation fails mid-flight (for example, the process is killed while files
 
 普通启动仍采用保守恢复；跨会话接管和旧事务隔离只由显式 `/undo-recover` 触发。
 
+如果提示 `session_leaf_mismatch`，表示旧事务记录的会话位置已经过时。此时再次显式运行 `/undo-recover` 会保留当前工作区文件，备份相关文件、原 session 和完整事务，将可核验的残留隔离文件移入备份，并建立新的撤回起点。旧 undo/redo 记录不再参与操作，但原始 session 不会被改写；之后产生的新记录可以正常撤回、重做。跨会话恢复也会持久记录原会话的历史边界，重新打开原会话不会接回旧记录。
+
+保留现场的决定会先持久化：即使恢复中途被打断，重新加载也不会重新执行旧快照。备份、边界持久化或隔离文件核验失败时仍会保留恢复材料；修复磁盘空间、权限或并发写入问题后，可继续用 `/undo-recover` 重试。
+
 如果提示中包含 `workspace_identity_changed`，说明当前 runtime 绑定的工作区 canonical root 已变化，本次输入会继续执行但不会被纳入撤回历史。先停止导致目录切换或替换的操作，再运行 `/undo-recover` 重新发现工作区；不要手动删除 `.pi-undo`。
 
 如果提示包含 `mutation_conflict`，pi-undo 不会猜测应该回滚还是前进。先备份工作区和 session JSONL，停止编辑器、formatter、watcher 以及其他 Pi 实例，按提示中的 `opId` 检查事务；确认文件回到操作前或操作后的完整状态后，再运行 `/undo-recover`。
