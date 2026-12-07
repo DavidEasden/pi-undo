@@ -322,7 +322,7 @@ export class JournalStore {
 		await rm(this.operationDirectory(opId), { recursive: true, force: true });
 	}
 
-	private async load(opId: string): Promise<PendingJournal> {
+	async load(opId: string): Promise<PendingJournal> {
 		const directory = this.operationDirectory(opId);
 		const [descriptorBytes, planBytes, stateBytes] = await Promise.all([
 			readFile(join(directory, "descriptor.json"), "utf8"),

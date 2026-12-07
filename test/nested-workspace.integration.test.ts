@@ -74,6 +74,8 @@ describe.each(["git", "files"])("父子独立 Pi 会话 / %s", (backend) => {
 		const t = await setup(backend);
 		const child = await t.openChild(), parent = await t.openParent();
 		try {
+			setUpRun(child.faux, "B.txt", "第一次子写入", "完成");
+			await child.session.prompt("实际修改才接管子目录");
 			setUpRun(parent.faux, "sub/B.txt", "来自父工具的写入", "完成");
 			await parent.session.prompt("从父目录写到已经独立的子目录");
 			expect(parent.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);

@@ -2,18 +2,18 @@
 
 **Persistent workspace undo and redo for [Pi](https://github.com/badlogic/pi-mono).**
 
-Each completed agent run creates a checkpoint that captures both the Pi session boundary and a content-addressed workspace snapshot. `/undo` moves Pi's session tree to a prior run and restores the matching workspace. `/redo` reverses the undo with a safety snapshot taken before the operation. The system is crash-safe: an interrupted restore is rolled forward or back on next startup using durable journals, write-ahead logging, and quarantine artifacts.
+pi-undo 为可核验的 Agent 轮次保存对话边界、文件快照和窗口写入凭据。`/undo`、`/redo` 只恢复对应轮次的文件；无法证明归属或现场版本不符时，保留文件并提示原因。中断的恢复事务根据持久化游标、日志和隔离文件补完或回滚。
 
 ## Features
 
 - **Persistent undo / redo** across Pi restarts. History is stored per-session and survives crashes.
 - **Diff viewer** — `/diff` and `/diff N` show before-and-after file changes with colored, scrollable output in TUI mode and a summary in non-TUI modes.
-- **Session + workspace** — Pi's session tree and workspace files are restored together as a unit.
+- **对话和文件一起撤回** — 只恢复本轮有写入凭据的路径，其他窗口的文件不动。
 - **Safety snapshots** — `undo` captures the current workspace as a redo safety snapshot; `tree navigation` records a rescue snapshot before switching branches.
 - **Deferred prompts** — text, images, `@file` references, and paste content entered during an undo/redo are queued and processed in FIFO order once the operation completes. Prompts are never lost.
 - **Crash recovery** — a write-ahead log (WAL), mutation journal, and quarantine artifacts allow in-progress operations to be rolled forward or back on restart.
 - **External concurrency detection** — file fingerprint and inode checks detect external modification. Conflicting changes are never silently overwritten; the system fails closed or enters `recovery required`.
-- **后台持久化故障即时锁定** — durable pack finalization 失败会立即进入 `recovery_required`，不会等到下次启动才暴露问题。
+- **事务收尾** — 有窗口写入凭据的恢复在释放写入锁之前完成 durable pack 的持久化和清理；失败立即进入 `recovery_required`。
 - **Pi 1.3 生命周期兼容** — `before_agent_start` 会忽略 `pi.sendMessage(..., { triggerTurn: true })` 产生的 custom run，避免把没有用户输入边界的内部任务误记为可撤回 run。
 - **No Git workflow** — snapshots use a private object database. No `git commit`, `git stash`, `git reset`, branches, or forges are required.
 - **嵌套仓库**：默认 Git 后端将仓库与已初始化子模块分别处理。可选文件后端只使用一个工作区根。两者都不修改真实的 `.git` 元数据。
@@ -41,13 +41,21 @@ PI_UNDO_SNAPSHOT_BACKEND=files pi
 - **存储与权限**：文件对象与清单位于 `<sessionDir>/.pi-undo/files-v1/`，同一工作区内按内容去重。完整捕获会读取所有可见文件；如果项目包含大量未忽略的大文件，应按实际工作负载比较两种后端。普通文件单个上限 256 MiB，不支持的特殊文件或 POSIX 特殊权限位会使捕获失败，不会静默漏记。POSIX 普通 rwx 位会保留，不把 `0600` 放宽到 `0644`；不备份所有者、ACL 或扩展属性。
 - **历史兼容**：后端按会话固定。重开已有文件会话无需再设变量；老的 Git 会话不迁移、不改写。要恢复老会话，取消该变量或指定 `PI_UNDO_SNAPSHOT_BACKEND=git`。两种后端共用事务目录，遇到另一后端尚未完成的事务，请在原会话运行 `/undo-recover`。
 
-### 父目录和子目录分别运行 Pi
+### 同目录多窗口、父子目录多会话
 
-**文件撤销按独立工作区目录划界，不按 Git 仓库或工具名称划界。** 例如在 `project/` 和 `project/sub/` 分别启动启用本版扩展的 Pi：父会话改 `project/A`，子会话改 `project/sub/B`。即使子会话的写入发生在父会话输入和结算之间，父 `/undo` 也只撤 A，父 `/redo` 只重做 A；B 和子会话的历史均不动。子目录不需要是 Git 仓库，两端也不必使用同一种后端。
+**每个独立会话只撤回自己实际写入的文件。** 甲改 A、乙改 B，即使两轮重叠，甲的 `/undo`、`/redo` 和 `/diff` 也不包含 B。两个窗口使用同一个 Pi 配置目录，并都加载本版扩展；可以使用不同的会话目录、不同的快照后端，不需要改变 `.gitignore` 或建立 Git 仓库。这里的窗口指**独立会话**，不是两个进程同时续写同一个 session JSONL。
 
-- **启用和持久性**：两端升级并重启 Pi，使用同一个 Pi 配置目录即可；不需要改 `.gitignore`，父子谁先启动都可以。子工作区的规范路径登记在 `<Pi 配置目录>/pi-undo-workspaces-v1/`，它与快照存储都必须在工作区外。**关闭子会话不交还目录**，否则父会话重启后的旧历史可能重新覆盖 B。请把登记数据和会话快照一起保留，不要删除登记来强制撤回。
-- **边界的含义**：登记后，整个 `sub/` 及可能替换它的祖先目录都不再由父会话撤销。父工具仍可写入 `sub/`，但这些路径不会计入新的父检查点；请在子会话中发起需要独立撤销的修改。这不是工具沙箱、逐行合并或逐进程写入溯源，也不保证父快照不读取子目录。未在子目录独立启动 Pi 时，原来的撤销范围不变；`pi-subagents` 的托管子进程不是这里的独立会话。
-- **旧历史**：旧检查点格式不迁移。如果旧父检查点涉及后来独立的子目录，`/undo` 和 `/redo` 返回 `nested_workspace_conflict`，不改文件、不移动会话，也不假装完成部分撤销。原生 `/tree` 只对仍归父工作区的路径规划恢复。若已有未完成的旧事务涉及子目录，会保留现场和恢复材料，不自动拆分或重放；建议在开启独立子会话前先处理已有的恢复提示。
+| 操作 | 结果 |
+| --- | --- |
+| 甲写 X，随后乙也写 X | 甲先撤会返回 `write_conflict`，文件和会话均不动。乙先撤会还原甲的版本，此时甲可以撤。即使乙后来把字节写成和甲一样，也不能冒用甲的版本。不是逐行合并。 |
+| 在子目录只打开、读取或写回完全相同的内容 | 不接管子目录；已有父检查点仍可撤销。父会话只看文件也不会改变子会话的权限。 |
+| 子会话实际改 B，而父会话修改 A 时用户把子目录改名、或把 B 移出去 | 父检查点只记 A，父撤销不会删除新位置的 B。新登记的子根按目录身份保护，而不是只看名字。已接管的子根不会因为退出而自动交还；父工具仍可写进去，但不记入父的文件撤销，结算会提示。 |
+| 撤销后又手改目标文件，再重做 | 现场与预期不同就拒绝重做，保留手改。修改其他文件不妨碍重做。 |
+
+- **能证明的写入**：内置本地 `write`、`edit` 的普通文件，在调用前后核验实际内容并记录版本。纯查询和没有文件变化的轮次可以只撤对话。Shell、自定义工具（包括同名覆盖）或子进程若产生没有文件回执的差异，**工具照常执行，但该轮不支持文件撤销**；报告 `history_paused`，不把目录差异猜成自己写的。特殊文件、硬链接、写入取证超过单轮 128 MiB 预算等不能可靠取证时也保守处理。新建文件只撤文件，不为清理空目录删除父目录。
+- **协作数据**：共用的 `<Pi 配置目录>/pi-undo-workspaces-v1/` 保存目录身份、工具批次锁和文件版本头（不是文件正文），须与会话快照一起保留在工作区外。可写工具批次和恢复事务在同一配置目录内协调；普通模型输出期间不持工具锁。外部编辑器不受该锁约束，恢复仍会复核现场。无法证明受管目录身份时不会整体删除可疑目录。
+- **旧历史**：升级不会重写已有 JSONL 或迁移后端。没有窗口归属凭据的旧文件检查点可查看已保存的 `/diff`，但不默认恢复（`legacy_scope_unverified`）；旧版尚未保存的 after 不从当前现场补造。升级后正常发起的新轮次可撤销。旧版登记过的名字没有 inode 证据，保留原有保护；同一位置实际重新接管后才绑定目录身份。新检查点涉及后来接管的子目录时，返回 `nested_workspace_conflict`，不执行半次撤回。
+- **快照失败**：已执行的输入没有可靠检查点时，`/undo` 和 `/redo` 都暂停，重启不会误撤上一轮。下一轮成功后从新起点记录，失败前的历史不会重新接入。
 
 ### Native Rust Acceleration
 
@@ -175,7 +183,7 @@ export PI_UNDO_OPERATION_TIMEOUT_MS=600000
 /redo
 ```
 
-Restores the session and workspace captured immediately before the corresponding undo. The redo safety snapshot preserves edits made between the undo and the redo.
+只重做对应撤销所涉及的文件和对话。目标文件必须仍是撤销后的版本；若已被其他窗口或编辑器修改，返回 `write_conflict`，不会拿安全快照覆盖新内容。
 
 ### Tree Navigation
 
@@ -185,7 +193,7 @@ Continue to use Pi's native command:
 /tree
 ```
 
-Before Pi moves to another session-tree boundary, `pi-undo` validates the target and records a rescue snapshot. After navigation it restores the matching workspace.
+移动前会校验目标并保存救援快照。文件恢复只覆盖本会话从当前节点到目标节点所跨检查点的已证明写入，不按历史工作区整树覆盖。未涉及的个人文件不动；多轮之间同一文件版本接不上时，取消导航。
 
 While the agent is streaming, `/undo` and `/redo` request an abort and wait for idle. If the wait times out, no files are restored. Native `/tree` is cancelled while streaming and can be retried when idle.
 
@@ -205,7 +213,7 @@ recovery_required
 
 **Linux 共享盘：** 可以直接在 Parallels 的 `/media/psf` 下使用默认配置，不需要搬动项目或设置 `PI_UNDO_DISABLE_NATIVE=1`。工作区根位于 FUSE 时，每次完整枚举目录，不依赖宿主机是否投递 inotify 事件。覆盖已有普通文件时，若其父目录位于 FUSE，整批在写入前选择现有的 TypeScript 事务日志路径；元数据检查仍可使用原生 helper。见[共享盘实测](docs/native-performance.md#linux-共享盘)。
 
-普通文件恢复在持有 workspace 独占锁时，先逐项核验 changedPaths 中的叶子文件；若与 checkpoint source 一致，就直接复用 manifest，避免额外 scoped capture 和全目录扫描。目录 scope、内容不匹配或 source 无法证明时仍走 scoped safety capture。成功路径保留 `restore-pre` 与 `restore-post` 两次 topology 检查，并继续执行 scope 内可见路径校验；锁内省略其后的重复 topology 扫描。native helper 仍不跟随符号链接地扫描 ignored 目录中的嵌套仓库；没有默认跳过 `node_modules`，也没有使用 TTL 缓存。
+普通文件恢复在持有写入锁时，先核验 changedPaths 的版本头和现场文件；若与 checkpoint source 一致，就直接复用 manifest，避免额外 scoped capture 和全目录扫描。现场版本不符时不覆盖；作用域安全捕获可用于确认哪些路径有冲突。成功路径保留 `restore-pre` 与 `restore-post` 两次 topology 检查，并继续执行 scope 内可见路径校验；锁内省略其后的重复 topology 扫描。native helper 仍不跟随符号链接地扫描 ignored 目录中的嵌套仓库；没有默认跳过 `node_modules`，也没有使用 TTL 缓存。
 
 原生恢复可处理已有父目录中的普通文件删除、覆盖、创建及混合计划。`restore-files-v2` 覆盖子目录删除和混合 mutation；`restore-files-v3` 会把分散在大量父目录中的文件拆成多个批次，每批最多打开 128 个非根父目录句柄。旧 helper、缺少二进制、目录操作、类型替换及单条路径深度超过句柄预算时继续走 TypeScript 路径。durable pack、逐项内容校验、no-clobber 与恢复依据均保留。
 
@@ -282,7 +290,7 @@ The restore flow is:
 
 1. Validate current session, workspace topology, and target manifest.
 2. Establish mutation authority before changing files: either durable JSON `INTENT` records on the TypeScript path or a complete fsynced transaction pack on the native path.
-3. Capture a safety snapshot when content differs from the preverified checkpoint source; otherwise reuse the pinned checkpoint manifest.
+3. 核验目标路径的窗口版本头和现场内容；来源不符时停止，而非将他人修改当作新的可覆盖基线。
 4. Move the Pi session cursor to the target boundary.
 5. Restore workspace paths with fingerprint and inode checks and no-clobber installation.
 6. Verify the resulting session and workspace before committing the journal (`TARGET_VERIFIED` → `CLEANED`).

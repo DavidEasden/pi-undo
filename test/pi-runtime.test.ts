@@ -94,7 +94,7 @@ describe("Pi runtime restart", () => {
 		const fixture = await runtimeFixture("pending-input-then-run");
 		const runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
 
-		expect(runtime.controller.history().undoCount).toBe(2);
+		expect(runtime.controller.history().undoCount).toBe(1);
 		// 夹具没有真实 manifest，已解除暂停后会在捕获安全快照时失败，而不是 history_paused。
 		expect((await runtime.controller.undo()).code).toBe("capture_failed");
 	});

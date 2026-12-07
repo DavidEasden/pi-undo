@@ -64,11 +64,11 @@ export class JournalRecovery {
 		this.dependencies = dependencies;
 	}
 
-	async recover(): Promise<JournalRecoveryResult> {
+	async recover(preloaded?: readonly PendingJournal[]): Promise<JournalRecoveryResult> {
 		let recovered = 0;
 		let pending: readonly PendingJournal[];
 		try {
-			pending = await this.dependencies.loadPending();
+			pending = preloaded ?? await this.dependencies.loadPending();
 		} catch {
 			return { kind: "locked", reason: "journal_invalid", operations: recovered };
 		}

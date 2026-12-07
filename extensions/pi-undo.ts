@@ -6,6 +6,7 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 	InputEvent,
+	ToolCallEvent, ToolResultEvent,
 	SessionBeforeTreeEvent as PiSessionBeforeTreeEvent,
 	SessionTreeEvent as PiSessionTreeEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -20,6 +21,12 @@ export interface PiUndoRuntime {
 	readonly controller: UndoController;
 	readonly reporter: StatusReporter;
 	readonly diffSource?: DiffSource;
+	readonly toolWrites?: {
+		enable(): void;
+		before(event: ToolCallEvent, builtin: boolean): Promise<{ block: true; reason: string } | undefined>;
+		result(event: ToolResultEvent): Promise<void>;
+		end(id: string): Promise<void>;
+	};
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
 	readonly recoveryBackups?: readonly string[];
 	readonly preservedCurrent?: boolean;
@@ -47,8 +54,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		if (process.env.PI_SUBAGENT_CHILD === "1") {
 			// pi-subagents 的 runner 子进程会加载 ambient extensions，并用该环境变量
 			// 标记自身（其父扩展据此保持惰性）。pi-undo 只在主会话生效：避免子进程
-			// 重复 capture 争用 workspace lock。子代理的工作区变更由父会话的 run 级
-			// before/after 快照覆盖，撤回语义不受影响。
+			// 重复 capture 争用 workspace lock。没有可核验工具回执的子进程差异不会冒领。
 			return;
 		}
 		let runtime: PiUndoRuntime | undefined;
@@ -91,6 +97,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				const next = await runtimeFactory(context, pi, options);
 				if (currentGeneration !== generation) return false;
 				runtime = next;
+				next.toolWrites?.enable();
 				await next.controller.recover();
 				const history = next.controller.history();
 				if (history.locked) {
@@ -105,7 +112,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 						);
 					}
 				} else {
-					next.reporter.setReady(history.undoCount, history.redoCount);
+					if (next.controller.isHistoryPaused?.()) next.reporter.setPhase("history_paused：等待新的成功检查点");
+					else next.reporter.setReady(history.undoCount, history.redoCount);
 					// 首次会话通常没有可复用的 baseline；把冷 capture 提前到空闲时间。
 					// 有历史的 resumed session 已经有持久化叶子缓存，不再额外扫描。
 					if (history.undoCount === 0 && history.redoCount === 0) next.controller.warmUp();
@@ -169,7 +177,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				);
 				restoreDeferredPrompts(runtimeContext);
 			} else {
-				active.reporter.setReady(history.undoCount, history.redoCount);
+				if (active.controller.isHistoryPaused?.()) active.reporter.setPhase("history_paused：等待新的成功检查点");
+				else active.reporter.setReady(history.undoCount, history.redoCount);
 				dispatchDeferredPrompt(active, expectedGeneration);
 			}
 		};
@@ -431,6 +440,14 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				acceptedReplay = undefined;
 			}
 		});
+		pi.on("tool_call", async (event) => {
+			const observer = runtime?.toolWrites;
+			if (observer === undefined) return;
+			const builtin = pi.getAllTools?.().find((tool) => tool.name === event.toolName)?.sourceInfo?.source === "builtin";
+			return observer.before(event, builtin);
+		});
+		pi.on("tool_result", (event) => runtime?.toolWrites?.result(event));
+		pi.on("tool_execution_end", (event) => runtime?.toolWrites?.end(event.toolCallId));
 		pi.on("agent_settled", (event, context) => {
 			const active = runtime;
 			const settledGeneration = generation;

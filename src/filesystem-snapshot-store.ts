@@ -184,6 +184,28 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		});
 	}
 
+	override async patchFileImages(topology: RootTopology, baseline: SnapshotManifest,
+		images: ReadonlyMap<string, import("./session-file-writes.ts").FileImage | null>): Promise<SnapshotManifest> {
+		if (images.size === 0) return baseline;
+		if (baseline.coverage !== "complete" || baseline.workspaceIdentity !== topology.workspaceIdentity ||
+			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据没有相容的完整基线");
+		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
+			const { root, directory, leaves } = await this.tree(baseline.manifestId);
+			const result = new Map(leaves.map((e) => [e.relativePath, e]));
+			for (const [path, image] of images) {
+				safeFilePath(topology.workspaceIdentity, path);
+				if (image === null) { result.delete(path); continue; }
+				const blobId = checksum(image.bytes);
+				await publishObject(join(directory, "blobs"), blobId, image.bytes);
+				result.set(path, { relativePath: path, kind: "file", mode: image.mode, size: image.bytes.length, blobId });
+			}
+			const sorted = validateLeaves([...result.values()].sort((a, b) => a.relativePath < b.relativePath ? -1 : 1), topology.workspaceIdentity);
+			const tree = Buffer.from(canonicalJson(sorted)), treeId = checksum(tree);
+			await publishObject(join(directory, "trees"), treeId, tree);
+			return this.publishManifest(topology, [{ ...root, treeId, objectClosure: treeId }], "complete");
+		});
+	}
+
 	/** 文件后端不承诺增量变更游标；不能把局部路径当作完整快照。 */
 	override async captureIncremental(): Promise<SnapshotManifest> {
 		throw new SnapshotStoreError("capture_failed", "文件后端需要完整结算");

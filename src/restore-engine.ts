@@ -1553,6 +1553,18 @@ export class RestoreEngine {
 			throw error;
 		}
 	}
+	/** 比较精确叶子的内容、类型和权限；忽略规则不能把冲突伪装成两个“缺失”。 */
+	async manifestConflicts(left: SnapshotManifest, right: SnapshotManifest, paths: readonly string[]): Promise<readonly string[]> {
+		assertCompatibleManifests(left, right, new Set(paths));
+		const [a, b] = await allCompleted([this.readOwnedPaths(left, paths), this.readOwnedPaths(right, paths)]);
+		const ignored = [...ignoredWorkspacePaths(left), ...ignoredWorkspacePaths(right)].sort();
+		return paths.filter((path) => {
+			if (sortedPathOverlaps(ignored, path)) return true;
+			const l = a.get(path), r = b.get(path);
+			return l === undefined || r === undefined ? l !== r : !sameEntry(l.entry, r.entry);
+		});
+	}
+
 	private async readOwnedPaths(
 		manifest: SnapshotManifest,
 		scopePaths?: readonly string[],

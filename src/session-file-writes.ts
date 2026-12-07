@@ -1,0 +1,201 @@
+import { isAbsolute, join, relative, sep } from "node:path";
+import { createEditTool, createWriteTool, type EditToolInput, type ToolCallEvent, type ToolResultEvent, type WriteToolInput } from "@earendil-works/pi-coding-agent";
+
+import { canonicalJson, checksum } from "./encoding.ts";
+import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
+import type { PathVersion, SnapshotManifest } from "./model.ts";
+import { assertNoSymlinkEscape } from "./path-safety.ts";
+import type { WorkspaceLockLease } from "./workspace-lock.ts";
+import type { WorkspaceOwnership } from "./workspace-ownership.ts";
+
+export interface FileImage { readonly bytes: Buffer; readonly mode: number }
+export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage }
+export interface RunWrites { readonly files: Map<string, ToolWrite>; readonly versions: Map<string, PathVersion>; opaque: boolean; aliasedWrite?: boolean; failure?: string }
+interface Call { readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer }
+const READ_ONLY = new Set(["read", "ls", "grep", "find"]);
+const BYTE_LIMIT = 128 * 1024 * 1024;
+
+export function sameImage(a: FileImage | null, b: FileImage | null): boolean {
+	return a === null || b === null ? a === b : a.mode === b.mode && a.bytes.equals(b.bytes);
+}
+
+/** 只观察 SDK 已知的本地写入，不解析 shell，也不把监视器的路径事件当作写入者。 */
+export class SessionFileWrites {
+	private run?: RunWrites;
+	private readonly calls = new Map<string, Call>();
+	private fence?: Promise<WorkspaceLockLease>;
+	private batch: { path: string; before: FileImage | null; after: FileImage; run: RunWrites }[] = [];
+	private opaqueRuns = new Set<RunWrites>();
+	private opaqueBefore?: Promise<SnapshotManifest | undefined>;
+	private unknownPaths = new Set<string>();
+	private retained = 0;
+	private enabled = false;
+
+	constructor(private readonly ownership: WorkspaceOwnership, private readonly exactModes: boolean,
+		private readonly snapshot: () => Promise<SnapshotManifest>,
+		private readonly changed: (a: SnapshotManifest, b: SnapshotManifest) => Promise<readonly string[]>) {}
+
+	private async observeOpaque(run: RunWrites) {
+		this.opaqueRuns.add(run);
+		await (this.opaqueBefore ??= this.snapshot().catch(() => undefined));
+	}
+
+	enable(): void { this.enabled = true; }
+	begin(): void {
+		if (!this.enabled) return;
+		this.run = { files: new Map(), versions: new Map(), opaque: false };
+		this.retained = 0;
+	}
+
+	private async observe(path: string, call: Call, retained = this.retained): Promise<FileImage | null> {
+		const cwd = this.ownership.workspace;
+		const leaf = await readWorkspaceLeaf(cwd, path, false, BYTE_LIMIT - retained).catch(async (error) => {
+			if (error.code !== "ENOENT") throw error;
+			await assertNoSymlinkEscape(cwd, path);
+			return undefined;
+		});
+		if (leaf === undefined) return null;
+		const binding = `${leaf.stat.dev}:${leaf.stat.ino}:${leaf.stat.birthtimeNs}`;
+		if (call.binding !== undefined && call.binding !== binding) throw new Error("工具执行期间文件被替换");
+		call.binding = binding;
+		if (leaf.stat.nlink !== 1n) call.aliased = true;
+		const bits = Number(leaf.stat.mode & 0o7777n);
+		if ((bits & 0o7000) !== 0) throw new Error("不支持特殊权限位");
+		return { bytes: leaf.bytes, mode: 0o100000 | (this.exactModes ? bits : bits & 0o111 ? 0o755 : 0o644) };
+	}
+
+	async before(event: ToolCallEvent, builtin: boolean): Promise<{ block: true; reason: string } | undefined> {
+		if (!this.enabled || (builtin && READ_ONLY.has(event.toolName))) return;
+		const run = this.run ?? { files: new Map(), versions: new Map(), opaque: false } as RunWrites;
+		if (this.calls.has(event.toolCallId)) {
+			run.failure = "工具调用标识重复";
+			return { block: true, reason: "pi-undo：重复的工具调用标识" };
+		}
+		const call: Call = { run };
+		this.calls.set(event.toolCallId, call);
+		try {
+			// Pi 并行批次先发出全部 tool_call 才执行工具；同一批共用一把锁，不能逐调用等自己的锁。
+			await (this.fence ??= this.ownership.acquireToolFence());
+		} catch {
+			this.calls.delete(event.toolCallId);
+			if (this.calls.size === 0) this.fence = undefined;
+			return { block: true, reason: "pi-undo：另一窗口的写入尚未结束，请重试此次工具调用" };
+		}
+		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) { await this.observeOpaque(run); return; }
+		try {
+			await this.ownership.checkIdentity();
+			call.input = checksum(canonicalJson(event.input));
+			const cwd = this.ownership.workspace;
+			const read = async (absolute: string) => {
+				const path = relative(cwd, absolute).split(sep).join("/");
+				if (!path || isAbsolute(path) || path === ".." || path.startsWith("../")) throw new Error("目标在工作区外");
+				call.path = safeFilePath(cwd, path);
+				call.before = await this.observe(path, call);
+			};
+			const write = async (absolute: string, content: string) => {
+				if (call.before === undefined) await read(absolute);
+				if (Buffer.byteLength(content) + (call.before?.bytes.length ?? 0) + this.retained > BYTE_LIMIT) throw new Error("写入凭据超出预算");
+				call.expected = Buffer.from(content);
+			};
+			// 在内存中使用同版内置工具解析路径和 edit 内容（含 BOM、CRLF、批量替换）；不写真实文件。
+			if (event.toolName === "write" && typeof event.input.path === "string" && typeof event.input.content === "string" &&
+				/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/.test(event.input.path) && !event.input.path.split("/").some((part) => part === ".." || part === ".")) {
+				await write(join(cwd, event.input.path), event.input.content);
+			} else if (event.toolName === "write") {
+				await createWriteTool(cwd, { operations: { mkdir: async () => {}, writeFile: write } })
+					.execute(event.toolCallId, event.input as WriteToolInput);
+			} else {
+				await createEditTool(cwd, { operations: { access: async () => {}, writeFile: write,
+					readFile: async (absolute) => { await read(absolute); if (!call.before) throw new Error("编辑文件缺失"); return call.before.bytes; },
+				} }).execute(event.toolCallId, event.input as EditToolInput);
+			}
+			if ([...this.calls.values()].some((other) => other !== call && other.path === call.path)) run.failure = "并行批次同时修改同一文件";
+			this.retained += (call.before?.bytes.length ?? 0) + (call.expected?.length ?? 0);
+		} catch { await this.observeOpaque(run); }
+	}
+
+	async result(event: ToolResultEvent): Promise<void> {
+		const call = this.calls.get(event.toolCallId);
+		if (call === undefined) return;
+		try {
+			const { path, before, run } = call;
+			if (path === undefined || before === undefined) return;
+			const live = await this.observe(path, call, 0);
+			if (call.input !== checksum(canonicalJson(event.input))) throw new Error("工具参数在执行前发生变化");
+			if (sameImage(live, before)) return;
+			if (live === null || !call.expected?.equals(live.bytes) || (before !== null && live.mode !== before.mode)) throw new Error("工具结果与现场不一致");
+			if (call.aliased) { run.aliasedWrite = true; throw new Error("文件具有其他硬链接，不能仅撤回其中一个名字"); }
+			const previous = run.files.get(path);
+			if (previous && !sameImage(previous.after, before)) throw new Error("本轮两次写入之间存在其他版本");
+			const after = { mode: live.mode, bytes: call.expected };
+			run.files.set(path, { before: previous ? previous.before : before, after });
+			this.batch.push({ path, run, before, after });
+		} catch (error) {
+			call.run.failure = error instanceof Error ? error.message : "工具写入无法核验";
+			if (call.path) this.unknownPaths.add(call.path);
+		} finally { await this.releaseCall(event.toolCallId); }
+	}
+
+	async end(id: string): Promise<void> {
+		const call = this.calls.get(id);
+		if (!call) return;
+		try {
+			// 后续扩展拦截或 Pi 在执行前取消可能只有 end、没有 result。不能把未确认的落盘当成没执行。
+			if (call.path && call.before !== undefined && !sameImage(call.before, await this.observe(call.path, call, 0))) {
+				throw new Error("工具缺少结果回执");
+			}
+		} catch {
+			call.run.failure = "没有结果回执且不能证明文件未变";
+			if (call.path) this.unknownPaths.add(call.path);
+		} finally { await this.releaseCall(id); }
+	}
+
+	private async releaseCall(id: string): Promise<void> {
+		if (!this.calls.delete(id) || this.calls.size !== 0) return;
+		const lease = this.fence;
+		this.fence = undefined;
+		const batch = this.batch, opaque = this.opaqueRuns, baseline = this.opaqueBefore, unknown = this.unknownPaths;
+		this.batch = []; this.opaqueRuns = new Set(); this.opaqueBefore = undefined; this.unknownPaths = new Set();
+		try {
+			if (baseline !== undefined) {
+				try {
+					const before = await baseline;
+					if (before === undefined) throw new Error("不明工具缺少输入基线");
+					const delta = await this.changed(before, await this.snapshot());
+					const explained = new Set(batch.map((b) => b.path));
+					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
+					for (const run of opaque) {
+						if (unknown.size) run.failure = "工具执行期间出现没有写入凭据的路径";
+						else if (delta.length) run.opaque = true;
+					}
+				} catch { for (const run of opaque) run.failure = "无法核验不明工具的文件变化"; }
+			}
+			if (unknown.size) await this.ownership.versions.invalidate([...unknown]);
+			const versions = await this.ownership.versions.record(batch.map((b) => ({ ...b,
+				collapse: sameImage(b.run.files.get(b.path)!.before, b.after) ? b.run.versions.get(b.path) : undefined,
+			})));
+			for (const { path, run } of batch) {
+				const v = versions.get(path)!, old = run.versions.get(path);
+				if (old !== undefined && old.after !== v.before) run.failure = "本轮写入之间出现其他窗口的文件版本";
+				run.versions.set(path, old ? { ...v, before: old.before } : v);
+			}
+		} catch (error) {
+			for (const { run } of batch) run.failure = "不能持久化窗口写入凭据";
+			throw error;
+		} finally { await (await lease)?.release(); }
+	}
+
+	async take(): Promise<RunWrites | undefined> {
+		const run = this.run;
+		// agent_settled 保证执行已结束，收走嵌套调用因拦截而缺失的生命周期末端。
+		for (const id of [...this.calls.keys()]) await this.end(id).catch(() => { if (run) run.failure = "工具批次未安全结束"; });
+		this.run = undefined;
+		this.retained = 0;
+		return run;
+	}
+
+	async dispose(): Promise<void> {
+		if (this.calls.size !== 0) throw new Error("仍有文件工具尚未结束，不能提前释放其写入锁");
+		this.run = undefined;
+	}
+}

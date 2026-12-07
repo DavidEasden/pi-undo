@@ -2,7 +2,7 @@ import { appendFile, lstat, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 import { fsyncDirectory, fsyncFile } from "./atomic-fs.ts";
-import { assertCursor, canonicalJson, checksum } from "./encoding.ts";
+import { assertCursor, canonicalJson, checksum, validWriteVersions } from "./encoding.ts";
 import type { CheckpointRecord, CursorState, ManifestId, SessionFileIdentity } from "./model.ts";
 
 export interface SessionEntry {
@@ -325,6 +325,10 @@ function checkpointFromEntry(entry: SessionEntry, expectedIdentity: SessionFileI
 		"afterManifestId", "beforeManifestId", "changedPaths", "checkpointId", "checksum", "endLeafId",
 		"rawPrompt", "runId", "schemaVersion", "sessionIdentity", "startEntryId", "userEntryId",
 	];
+	if (record.writeScope === "tool-files-v1") {
+		if (!Array.isArray(record.changedPaths) || !validWriteVersions(record.writeVersions, record.changedPaths)) throw new Error("检查点写入版本无效");
+		fields.push("writeScope", "writeVersions");
+	}
 	if (Object.keys(record).sort().join("\0") !== fields.join("\0") || record.schemaVersion !== 1 ||
 		!isEntryId(record.checkpointId) || !isEntryId(record.runId) || !isEntryId(record.startEntryId) ||
 		!isEntryId(record.userEntryId) || !isEntryId(record.endLeafId) || typeof record.rawPrompt !== "string" ||

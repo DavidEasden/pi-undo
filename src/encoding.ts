@@ -130,6 +130,15 @@ export function assertCursor(value: unknown): CursorState {
 	return value as CursorState;
 }
 
+export function validWriteToken(token: unknown): token is string {
+	return typeof token === "string" && /^(absent|[0-9a-f]{64}):[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(token);
+}
+
+export function validWriteVersions(value: unknown, paths: readonly string[]): boolean {
+	return Array.isArray(value) && value.length === paths.length && value.every((v, i) => v !== null && typeof v === "object" &&
+		Object.keys(v).sort().join(":") === "after:before:path" && v.path === paths[i] && validWriteToken(v.before) && validWriteToken(v.after));
+}
+
 export function assertOperationDescriptor(value: unknown): OperationDescriptor {
 	const record = assertRecord(value, "invalid_descriptor", "operation descriptor 必须是对象");
 	assertSchemaVersion(record, "operation descriptor");
@@ -145,6 +154,9 @@ export function assertOperationDescriptor(value: unknown): OperationDescriptor {
 	assertManifestId(record.rollbackManifestId);
 	assertCoverage(record.coverage, false, "coverage 无效");
 	assertScopePaths(record.scopePaths, record.coverage);
+	if (record.writeVersions !== undefined && !validWriteVersions(record.writeVersions, record.scopePaths as string[])) {
+		fail("invalid_descriptor", "文件版本凭据与事务范围不一致");
+	}
 	assertChecksum(record.planDigest, "invalid_descriptor", "planDigest 无效");
 	assertChecksum(record.checksum, "checksum_mismatch", "checksum 无效");
 	if (record.checksum !== checksumWithout(record, "checksum", "invalid_descriptor")) {

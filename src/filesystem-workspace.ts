@@ -76,10 +76,9 @@ async function assertParentBound(absolute: string): Promise<void> {
 	if (await realpath(dirname(absolute)) !== dirname(absolute)) throw new Error("文件快照父目录绑定已变化");
 }
 
-export async function readWorkspaceLeaf(cwd: string, path: string, symlink: boolean) {
+export async function readWorkspaceLeaf(cwd: string, path: string, symlink: boolean, maxBytes = MAX_FILE_BYTES) {
 	const absolute = join(cwd, safeFilePath(cwd, path));
-	await assertParentBound(absolute);
-	const stat = await lstat(absolute, { bigint: true });
+	const [, stat] = await Promise.all([assertParentBound(absolute), lstat(absolute, { bigint: true })]);
 	checkOperation();
 	let bytes: Buffer;
 	if (symlink) {
@@ -87,7 +86,7 @@ export async function readWorkspaceLeaf(cwd: string, path: string, symlink: bool
 		bytes = await readlink(absolute, { encoding: "buffer" });
 		if (!isUtf8(bytes)) throw new Error(`符号链接目标不是 UTF-8：${path}`);
 	} else {
-		if (!stat.isFile() || stat.size > BigInt(MAX_FILE_BYTES)) throw new Error(`文件类型或大小不支持快照：${path}`);
+		if (!stat.isFile() || stat.size > BigInt(Math.min(MAX_FILE_BYTES, maxBytes))) throw new Error(`文件类型或大小不支持快照：${path}`);
 		const handle = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
 		try {
 			if (!sameBinding(stat, await handle.stat({ bigint: true }))) throw new Error(`文件打开期间发生变化：${path}`);
@@ -97,8 +96,8 @@ export async function readWorkspaceLeaf(cwd: string, path: string, symlink: bool
 			}
 		} finally { await handle.close(); }
 	}
-	await assertParentBound(absolute);
-	if (!sameBinding(stat, await lstat(absolute, { bigint: true }))) throw new Error(`文件读取后绑定变化：${path}`);
+	const [, current] = await Promise.all([assertParentBound(absolute), lstat(absolute, { bigint: true })]);
+	if (!sameBinding(stat, current)) throw new Error(`文件读取后绑定变化：${path}`);
 	return { bytes, stat };
 }
 

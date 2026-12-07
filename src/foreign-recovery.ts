@@ -15,7 +15,9 @@ export async function recoverForeignJournal(
 	onBackup: (path: string) => void,
 	exactFileModes = false,
 ): Promise<JournalRecoveryResult> {
-	const retired = await journal.retireCleanedTransaction(pending);
+	// 新事务即使文件隔离材料已经清理，也可能还有版本头的持久化义务。
+	// 先走原会话/游标/现场核验；不能由于 WAL 已 CLEANED 就跳过版本提交。
+	const retired = pending.descriptor.writeVersions?.length ? undefined : await journal.retireCleanedTransaction(pending);
 	if (retired !== undefined) {
 		onBackup(retired);
 		return { kind: "recovered", operations: 1 };

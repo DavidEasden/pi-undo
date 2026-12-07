@@ -252,6 +252,7 @@ describe("pi-undo extension", () => {
 
 		expect([...handlers.keys()].sort()).toEqual([
 			"agent_settled", "before_agent_start", "input", "message_end", "session_before_tree", "session_shutdown", "session_start", "session_tree",
+			"tool_call", "tool_execution_end", "tool_result",
 		]);
 		await handlers.get("session_start")!({ type: "session_start" }, context);
 		const command = commands.get("undo")!("", context);

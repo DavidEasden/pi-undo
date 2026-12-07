@@ -492,6 +492,46 @@ export class SnapshotStore {
 		}
 	}
 
+	/** 仅在工具执行时的文件版本与整轮快照不同时使用。只重建私有树，不读写用户 index 或工作树。 */
+	async patchFileImages(topology: RootTopology, baseline: SnapshotManifest,
+		images: ReadonlyMap<string, import("./session-file-writes.ts").FileImage | null>): Promise<SnapshotManifest> {
+		if (images.size === 0) return baseline;
+		if (baseline.coverage !== COMPLETE_COVERAGE || baseline.workspaceIdentity !== topology.workspaceIdentity ||
+			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据没有相容的完整基线");
+		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
+			const checked = await this.loadManifest(baseline.manifestId, { immutable: true });
+			const directory = this.storeDirectory(topology);
+			const temp = await mkdtemp(join(directory, "transactions", "proof-"));
+			try {
+				const roots = await mapConcurrentOrdered(checked.roots, ROOT_CAPTURE_CONCURRENCY, async (root) => {
+					const patches = ownedArtifactExclusions(topology.roots, root.relativeRoot, captureExclusions(topology.workspaceIdentity, [...images.keys()]));
+					if (patches.size === 0) return root;
+					if (root.treeId === null) throw new Error("不能修正未初始化的根");
+					const git = this.rootGitDirectory(directory, root);
+					await this.assertNoAlternates(git);
+					const env = privateGitEnvironment(git, temp, join(temp, rootStoreId(root) + ".index"));
+					const entries = new Map((await this.readTreeEntries(git, root.treeId)).map((e) => [e.relativePath, e]));
+					for (const path of patches) {
+						const image = images.get(root.relativeRoot === "." ? path : root.relativeRoot + "/" + path);
+						if (image === undefined) throw new Error("缺少文件写入凭据");
+						if (image === null) { entries.delete(path); continue; }
+						const objectId = (await this.runGit(["hash-object", "-w", "--stdin"], { cwd: temp, env, stdin: image.bytes })).trim();
+						if (!isObjectId(objectId)) throw new Error("写入凭据 blob ID 无效");
+						entries.set(path, { relativePath: path, mode: image.mode, size: image.bytes.length, objectId });
+					}
+					const leaves = [...entries.values()].sort((a, b) => comparePaths(a.relativePath, b.relativePath));
+					const { treeId } = await this.writeSnapshotTree(temp, env, false, leaves, new Map(leaves.map((e) => [e.relativePath, e.objectId])));
+					const actual = await this.readTreeEntries(git, treeId);
+					const objectClosure = treeObjectClosure(treeId, leaves);
+					if (treeObjectClosure(treeId, actual) !== objectClosure) throw new Error("私有写入凭据树不匹配");
+					await this.checkStoredObjects(git, treeId, actual);
+					return { ...root, treeId, objectClosure };
+				});
+				return await this.publishManifest(topology, roots, COMPLETE_COVERAGE);
+			} finally { await rm(temp, { recursive: true, force: true }); }
+		});
+	}
+
 	/** 调用方提供覆盖整个捕获窗口的变更证明；该证明不能跨 helper 实例或退化事件使用。 */
 	async captureIncremental(
 		topology: RootTopology, baseline: SnapshotManifest, scope: readonly string[],

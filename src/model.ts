@@ -20,6 +20,8 @@ export type ResultCode =
 	| "capture_failed"
 	| "restore_failed_safe"
 	| "nested_workspace_conflict"
+	| "write_conflict"
+	| "legacy_scope_unverified"
 	| "partial_restore"
 	| "recovery_required"
 	| "history_paused"
@@ -59,6 +61,8 @@ export interface SnapshotManifest {
 	readonly createdAt: string;
 }
 
+export interface PathVersion { readonly path: string; readonly before: string; readonly after: string }
+
 export interface CheckpointRecord {
 	readonly schemaVersion: 1;
 	readonly checkpointId: string;
@@ -68,6 +72,8 @@ export interface CheckpointRecord {
 	readonly userEntryId: string;
 	readonly endLeafId: string;
 	readonly rawPrompt: string;
+	readonly writeScope?: "tool-files-v1";
+	readonly writeVersions?: readonly PathVersion[];
 	readonly beforeManifestId: ManifestId;
 	readonly afterManifestId: ManifestId;
 	readonly changedPaths: readonly string[];
@@ -118,6 +124,7 @@ export interface OperationDescriptor {
 	readonly rollbackManifestId: ManifestId;
 	readonly coverage: string;
 	readonly scopePaths: readonly string[];
+	readonly writeVersions?: readonly PathVersion[];
 	readonly planDigest: string;
 	readonly checksum: string;
 }

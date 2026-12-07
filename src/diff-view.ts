@@ -116,7 +116,7 @@ function* batches<T>(items: readonly T[], pathOf: (item: T) => string, sizeOf?: 
 	if (group.length) yield group;
 }
 
-async function readLeafEntries(source: DiffSource, manifest: SnapshotManifest, paths: ReadonlySet<string>) {
+export async function readLeafEntries(source: DiffSource, manifest: SnapshotManifest, paths: ReadonlySet<string>) {
 	const scopes = new Map<string, string[]>();
 	for (const root of manifest.roots) {
 		if (root.state === "active" && root.treeId !== null) scopes.set(root.relativeRoot, []);

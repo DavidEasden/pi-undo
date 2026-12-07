@@ -41,6 +41,8 @@ import { SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
 import { WorkspaceLock } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
+import { SessionFileWrites } from "./session-file-writes.ts";
+import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, runWithOperationContext, withRecoveryBudget, type ProcessDiagnostic } from "./operation-context.ts";
 
@@ -63,7 +65,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const sessionIdentity = await sessionState.getSessionIdentity() ?? volatileSessionIdentity(manager, context.cwd);
 	const privateRoot = join(manager.getSessionDir(), ".pi-undo");
 	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, manager.getEntries());
-	const ownership = await WorkspaceOwnership.register(
+	const ownership = await WorkspaceOwnership.open(
 		options.workspaceRegistryDir ?? join(getAgentDir(), "pi-undo-workspaces-v1"), context.cwd, privateRoot,
 	);
 	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
@@ -79,6 +81,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const store: SnapshotStore = discovery instanceof FilesystemDiscovery
 		? new FilesystemSnapshotStore(privateRoot, discovery)
 		: new SnapshotStore({ storeRoot: privateRoot, discovery });
+	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, () => capture(),
+		(a, b) => dependencies.changedPaths(a, b));
+	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
 	const journal = new JournalStore({ transactionsRoot: join(privateRoot, "transactions") });
@@ -104,6 +109,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		return topology;
 	};
 	const capture = async (scopePaths?: readonly string[]) => {
+		await ownership.checkIdentity();
 		const topology = rememberTopology(await discovery.discover(context.cwd));
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
@@ -121,6 +127,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		onTiming?: (phase: string, durationMs: number) => void,
 		options: CaptureBaselineOptions = {},
 	) => {
+		await ownership.checkIdentity();
 		const discoveryStartedAt = performance.now();
 		let topology: RootTopology;
 		try {
@@ -147,6 +154,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	let preservedCurrent = false;
 	let historyBoundary: string | null | undefined;
 	const recoveryDependencies: JournalRecoveryDependencies = {
+		// WAL/pack 已按逐项证据收敛；包括旧事务在内，不能再拿当前工作区做“差什么补什么”的覆盖。
+		verifyOnlyAfterMutations: true,
 		sessionIdentity,
 		workspaceIdentity: initialTopology.workspaceIdentity,
 		getLogicalLeafId: () => sessionStateFor(manager).getLogicalLeafId(),
@@ -183,6 +192,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				? pending.state.observedLogicalLeaf : pending.descriptor.toLogicalLeaf,
 		),
 		recoverMutations: async (pending, decision) => {
+			if (pending.descriptor.writeVersions) {
+				const conflicts = await ownership.versions.conflicts(pending.descriptor.writeVersions, decision === "roll_forward");
+				if (conflicts.length) return { kind: "conflict" as const, paths: conflicts.length };
+			}
 			const mutationJournal = journal.mutationJournal(pending.descriptor.opId);
 			if (await hasDurablePack(mutationJournal)) {
 				const pack = await loadDurablePack(mutationJournal, pending.descriptor.planDigest, true);
@@ -246,7 +259,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			forceTargetArtifactSync: true,
 			workspaceLockHeld: true,
 		}),
-		settle: (opId, phase) => journal.settleRecovery(opId, phase),
+		settle: async (opId, phase) => {
+			if (phase === "COMMITTED") await ownership.versions.advance((await journal.load(opId)).descriptor.writeVersions ?? []);
+			await journal.settleRecovery(opId, phase);
+		},
 	};
 	const recovery = new JournalRecovery({
 		...recoveryDependencies,
@@ -263,7 +279,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 
 	const recoverWithLock = async () => {
 		const lease = await ownership.acquireMutationLock(workspaceLock);
-		try { return await recovery.recover(); }
+		try {
+			if ((await journal.loadPending().catch(() => undefined))?.length === 0) return recovery.recover([]);
+			return await ownership.withToolFence(() => recovery.recover());
+		}
 		finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
 	};
 
@@ -280,29 +299,24 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		await finalizationQueue;
 		if (finalizationFailure !== undefined) throw finalizationFailure;
 	};
+	const finalizePack = async (opId: string) => {
+		const mutationJournal = journal.mutationJournal(opId);
+		const pack = await loadDurablePack(mutationJournal, undefined, true);
+		await ownership.assertOwned(pack.paths());
+		await allCompleted([
+			materializePackedMutationJournal(mutationJournal, pack),
+			finalizeDurablePack(mutationJournal, context.cwd, {
+				allowCleanedOwnershipWithoutMarker: false, exactFileModes: store.exactFileModes,
+			}),
+		]);
+		await cleanupPackedMutations({ exactFileModes: store.exactFileModes, workspaceRoot: context.cwd,
+			journal: mutationJournal, planDigest: pack.planDigest });
+		await journal.markCommitted(opId);
+	};
 	const scheduleFinalization = (opId: string): void => {
 		finalizationQueue = runWithOperationContext(undefined, () => finalizationQueue.then(() => withRecoveryBudget(async () => {
 			const lease = await ownership.acquireMutationLock(workspaceLock);
-			try {
-				const mutationJournal = journal.mutationJournal(opId);
-				const pack = await loadDurablePack(mutationJournal, undefined, true);
-				await ownership.assertOwned(pack.paths());
-				const [materialized, finalized] = await Promise.allSettled([
-					materializePackedMutationJournal(mutationJournal, pack),
-					finalizeDurablePack(mutationJournal, context.cwd, {
-						allowCleanedOwnershipWithoutMarker: false, exactFileModes: store.exactFileModes,
-					}),
-				]);
-				if (materialized.status === "rejected") throw materialized.reason;
-				if (finalized.status === "rejected") throw finalized.reason;
-				await cleanupPackedMutations({
-					exactFileModes: store.exactFileModes,
-					workspaceRoot: context.cwd,
-					journal: mutationJournal,
-					planDigest: pack.planDigest,
-				});
-				await journal.markCommitted(opId);
-			} finally {
+			try { await finalizePack(opId); } finally {
 				if (!operationHasUnconfirmedExit()) await lease.release();
 			}
 		}))).catch((error: unknown) => {
@@ -317,13 +331,17 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		setPhase: (opId, phase, options) => journal.setPhase(opId, phase, options),
 		setPhases: (opId, transitions) => journal.setPhases(opId, transitions),
 		markCommitted: async (opId) => {
+			// 游标已持久化后才前移版本头。中断重放使用同一 descriptor，可重复完成分片写入。
+			if (proofEnabled) await ownership.versions.advance((await journal.load(opId)).descriptor.writeVersions ?? []);
 			const mutationJournal = journal.mutationJournal(opId);
 			if (!await hasDurablePack(mutationJournal)) {
 				await journal.markCommitted(opId);
 				return;
 			}
 			await journal.assertLogicalCommitReady(opId, true);
-			scheduleFinalization(opId);
+			// 安装目标可能仍与事务材料硬链接；不能在另一窗口已获写入许可后才清理它。
+			if (proofEnabled) await finalizePack(opId);
+			else scheduleFinalization(opId);
 		},
 		loadPending: () => journal.loadPending(),
 	};
@@ -343,8 +361,27 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		acquireWorkspaceLock: async (forMutation) => {
 			await maintenance.pause();
 			await waitForFinalization();
-			return forMutation ? ownership.acquireMutationLock(workspaceLock) : workspaceLock.acquire(initialTopology.workspaceIdentity);
+			return forMutation ? ownership.acquireMutationLock(workspaceLock, proofEnabled) : workspaceLock.acquire(initialTopology.workspaceIdentity);
 		},
+		beginToolWrites: () => writes.begin(),
+		takeToolWrites: async () => {
+			const run = await writes.take();
+			// 能证明工具确实改过本目录，但硬链接可能也是旧事务的隔离材料：保护目录，不为它造可重放的检查点。
+			if (run?.aliasedWrite) {
+				try { await ownership.claim(); } catch { run.failure = "无法发布已修改目录的归属"; }
+			}
+			return run;
+		},
+		requiresToolProof: () => proofEnabled,
+		settleToolWrites: async (before, after, run) => {
+			const topology = captureTopologies.get(after.topologyFingerprint);
+			if (topology === undefined) throw new Error("结算拓扑已失效");
+			return settleToolWrites(store, ownership, topology, before, after, run, () => dependencies.changedPaths(before, after));
+		},
+		treeWriteScope: (current, target, origin, destination) => treeWriteScope(store, ownership, current, target, origin, destination,
+			(a, b, paths) => restore.manifestConflicts(a, b, paths)),
+		versionConflicts: (versions) => ownership.versions.conflicts(versions),
+		acquireTreeFence: () => ownership.acquireTreeFence(),
 		findUserEntryAfter: (startEntryId) => findUserEntryAfter(manager, startEntryId),
 		resolveSessionTarget: (action, checkpoint) => action === "undo"
 			? logicalLeafAt(manager, entryParent(manager, checkpoint.userEntryId))
@@ -373,7 +410,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			}
 		},
 		resolveTreeTarget: async (targetEntryId) =>
-			resolveTreeTarget(historySource(manager, historyBoundary), sessionIdentity, targetEntryId, resolvedAfter),
+			resolveTreeTarget(historyView(manager, sessionIdentity, historyBoundary).source, sessionIdentity, targetEntryId, resolvedAfter),
 		appendControl: async (customType, data) => appendControlEntry(pi, manager, customType,
 			backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: backend } : data),
 		appendCursor: async (cursor) => cursorWriter.appendCursor(cursor, pi, sourceFor(manager)),
@@ -430,7 +467,13 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			// durable pack 可能仍在后台预制；若当前 scope 已经与 reference manifest 一致，
 			// 不必为 rollback 再做一次全量目录扫描。apply 仍会在 mutation 前复核 topology。
 			if (await restore.canReuseManifestSource(reference, target, scopePaths)) return reference;
-			return capture(scopePaths);
+			const live = await capture(scopePaths);
+			if (proofEnabled) {
+				const conflicts = await restore.manifestConflicts(reference, live, scopePaths);
+				// 即使两树都没有叶子，也不能把外部创建的空目录解读为可覆盖的“缺失”。
+				throw new WriteConflict(conflicts.length ? conflicts : scopePaths);
+			}
+			return live;
 		},
 		changedPaths: async (before, after) => {
 			// 完全相同的 workspace snapshot 只撤回 session 分支；无需再次展开所有 root tree。
@@ -497,6 +540,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			});
 		},
 		onSettlement: async (settlement: SettlementDiagnostic) => {
+			if (settlement.outcome === "failed" && settlement.failureStage === "settled.writeProof") {
+				context.ui.notify("本轮有无法确认写入归属的文件变化，已暂停 /undo 和 /redo；未修改文件，下一轮成功后从新起点记录。", "warning");
+			}
 			if (settlement.outcome === "ok" && settlement.skippedNestedPaths !== undefined) {
 				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销`, "info");
 			}
@@ -510,7 +556,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	};
 	const startupRecovery = await recoverWithLock();
 	historyBoundary = await loadRecoveryBoundary(privateRoot, sessionIdentity);
-	const rebuilt = rebuildControllerState(historySource(manager, historyBoundary), sessionIdentity);
+	const view = historyView(manager, sessionIdentity, historyBoundary);
+	const rebuilt = view.incomplete ? { undoStack: [], redoStack: [], historyPaused: true } : rebuildControllerState(view.source, sessionIdentity);
 	const pending = [...(rebuilt.undoStack ?? []), ...(rebuilt.redoStack ?? []).map((entry) => entry.checkpoint)]
 		.filter((checkpoint) => isCheckpointAfterPending(checkpoint));
 	for (const checkpoint of pending) {
@@ -530,6 +577,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	if (activeController === undefined) throw new Error("pi-undo controller 初始化失败");
 	return {
 		controller: activeController,
+		toolWrites: {
+			enable: () => { writes.enable(); proofEnabled = true; },
+			before: writes.before.bind(writes), result: writes.result.bind(writes), end: writes.end.bind(writes),
+		},
 		reporter,
 		diffSource: store,
 		recoveryBackups,
@@ -541,6 +592,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			try {
 				await maintenance.dispose();
 				await activeController.dispose();
+				await writes.dispose();
 				await finalizationQueue;
 				if (isUnconfirmedExit(finalizationFailure)) throw finalizationFailure;
 			} finally {
@@ -608,7 +660,8 @@ function rebuildControllerState(
 		isRecord(entry.data) && entry.data.inputCapturePending === true && typeof entry.id === "string" &&
 		branch.some((child) => child.parentId === entry.id && child.type === "message" &&
 			isRecord(child.message) && child.message.role === "user"));
-	return { undoStack, redoStack, historyPaused: lastBarrier > lastCheckpoint || incompleteInput };
+	const historyPaused = lastBarrier > lastCheckpoint || incompleteInput;
+	return historyPaused ? { undoStack: [], redoStack: [], historyPaused } : { undoStack, redoStack };
 }
 
 /**
@@ -670,20 +723,54 @@ function sessionStateFor(manager: ReadonlySessionManager, leafId = manager.getLe
 }
 
 /** 保留现场之后只能使用新边界内的历史，避免旧 cursor 或 detached frontier 被重新接入。 */
-function historySource(manager: ReadonlySessionManager, throughEntryId: string | null | undefined): ReadonlySessionManager {
-	if (throughEntryId == null) return manager;
+function historyView(manager: ReadonlySessionManager, identity: SessionFileIdentity, throughEntryId: string | null | undefined) {
 	const entries = manager.getEntries();
-	const boundaryIndex = entries.findIndex((entry) => entry.id === throughEntryId);
-	if (boundaryIndex < 0) throw new Error("持久化恢复历史边界缺失");
+	let boundaryIndex = -1;
+	if (throughEntryId != null) {
+		boundaryIndex = entries.findIndex((entry) => entry.id === throughEntryId);
+		if (boundaryIndex < 0) throw new Error("持久化恢复历史边界缺失");
+	}
+	// 屏障之前的 detached checkpoint/cursor 也不能在下一轮成功后从别的分支接回来。
+	const branch = physicalBranch(manager, manager.getLeafId());
+	const positions = new Map(entries.map((entry, i) => [entry.id, i]));
+	const barrier = branch[findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:barrier")];
+	if (barrier !== undefined) boundaryIndex = Math.max(boundaryIndex, positions.get(barrier.id as string)! - 1);
+	// 兼容旧版本没写 barrier 的失败轮，以及成功基线后、检查点发布前退出的普通轮。
+	// 倒序跳过完整 run（含 steering 输入）和已提交 cursor，剩下的用户消息不能借用旧检查点。
+	const first = branch.findIndex((e) => positions.get(e.id as string)! > boundaryIndex && e.type === "custom" &&
+		(e.customType === "pi-undo:start" || e.customType === "pi-undo:checkpoint" || e.customType === "pi-undo:cursor" || e.customType === "pi-undo:barrier"));
+	let incomplete = false;
+	if (first >= 0) {
+		const starts = new Map(sessionStateFor(manager).getCheckpoints(identity).map((cp) => [cp.checkpointId, cp.startEntryId]));
+		const indexes = new Map(branch.map((e, i) => [e.id, i]));
+		let closed = false;
+		for (let i = branch.length - 1; i >= first; i--) {
+			const e = branch[i]!;
+			if (e.type === "custom" && e.customType === "pi-undo:cursor") {
+				try { if (sameIdentity(assertCursor(e.data).sessionIdentity, identity)) break; } catch { /* 不可信游标没有结算效力。 */ }
+			}
+			if (e.type === "custom" && e.customType === "pi-undo:checkpoint" && isRecord(e.data)) {
+				const start = starts.get(e.data.checkpointId as string);
+				if (start !== undefined) { i = indexes.get(start)!; closed = true; continue; }
+			}
+			if (e.type === "message" && isRecord(e.message) && e.message.role === "user") {
+				boundaryIndex = Math.max(boundaryIndex, positions.get(e.id as string)!);
+				incomplete = !closed;
+				break;
+			}
+		}
+	}
+	if (boundaryIndex < 0) return { source: manager, incomplete };
 	const retained = entries.map((entry, index) => index <= boundaryIndex && entry.type === "custom" &&
 		entry.customType.startsWith("pi-undo:") ? { ...entry, customType: "pi-undo:archived" } : entry);
-	return new Proxy(manager, {
+	const source = new Proxy(manager, {
 		get(target, property, receiver) {
 			if (property === "getEntries") return () => retained;
 			if (property === "getEntry") return (id: string) => retained.find((entry) => entry.id === id);
 			return Reflect.get(target, property, receiver);
 		},
 	});
+	return { source, incomplete };
 }
 
 function sourceFor(manager: ReadonlySessionManager, leafId?: string | null): SessionEntrySource {

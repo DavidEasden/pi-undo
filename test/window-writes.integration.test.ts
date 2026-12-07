@@ -1,0 +1,211 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { createWriteToolDefinition, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { canonicalJson, checksum } from "../src/encoding.ts";
+import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
+import { JournalStore } from "../src/journal.ts";
+import { RootDiscovery } from "../src/root-discovery.ts";
+import { closeHarness, createHarness, createTempRoot, setUpRun, waitForRecoveryDrain, type SdkHarness } from "./pi-sdk.fixture.ts";
+
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+async function setup(backend: string) {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+	const t = await createTempRoot();
+	const sub = join(t.workspace, "sub");
+	await mkdir(sub);
+	for (const p of ["A", "B", "sub/B"]) await writeFile(join(t.workspace, p), "0");
+	const windows: SdkHarness[] = [];
+	const open = async (cwd = t.workspace, file?: string, extension?: (pi: ExtensionAPI) => void) => {
+		const h = await createHarness({ workspace: cwd, agentDir: t.agentDir, tools: ["read", "edit", "write", "bash"],
+			sessionManager: file ? SessionManager.open(file) : SessionManager.create(cwd, t.sessionDir),
+			additionalExtensions: extension ? [extension] : [] });
+		windows.push(h); return h;
+	};
+	const disk = (p: string) => readFile(join(t.workspace, p), "utf8");
+	const close = (h: SdkHarness) => closeHarness(h, t.sessionDir);
+	return { ...t, sub, open, disk, close, dispose: async () => { for (const h of windows) await close(h); } };
+}
+
+async function write(h: SdkHarness, path: string, content: string) {
+	setUpRun(h.faux, path, content, "完成");
+	await h.session.prompt(`写 ${path}`);
+}
+async function call(h: SdkHarness, tool: string, input: Parameters<typeof fauxToolCall>[1]) {
+	h.faux.setResponses([fauxAssistantMessage(fauxToolCall(tool, input), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+	await h.session.prompt(`调用 ${tool}`);
+}
+const paths = (h: SdkHarness) => h.runtime().controller.listCheckpoints().at(-1)?.changedPaths;
+
+async function refuses(h: SdkHarness, action: "undo" | "redo", code: string) {
+	const history = h.runtime().controller.history(), leaf = h.session.sessionManager.getLeafId();
+	const prepare = vi.spyOn(JournalStore.prototype, "prepare");
+	try {
+		await h.session.prompt("/" + action);
+		expect(h.notices.at(-1)?.text).toContain(code);
+		expect(prepare).not.toHaveBeenCalled();
+		expect(h.session.sessionManager.getLeafId()).toBe(leaf);
+		expect(h.runtime().controller.history()).toEqual(history);
+	} finally { prepare.mockRestore(); }
+}
+
+describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
+	it("同根两个窗口交错修改不同文件；各自撤销、重做、树导航都不碰对方或个人笔记", async () => {
+		const t = await setup(backend);
+		try {
+			const b = await t.open();
+			const a = await t.open(t.workspace, undefined, (pi) => pi.on("tool_result", async (e) => {
+				if (e.toolName === "write") await write(b, "B", "乙");
+			}));
+			await write(a, "A", "甲");
+			expect(paths(a)).toEqual(["A"]); expect(paths(b)).toEqual(["B"]);
+			const cp = a.runtime().controller.listCheckpoints().at(-1)!;
+			await writeFile(join(t.workspace, "个人笔记"), "保留");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("甲");
+			await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			await b.session.prompt("/redo"); await a.session.prompt("/redo");
+			expect((await a.session.navigateTree(cp.userEntryId, { summarize: false })).cancelled).toBe(false);
+			expect(await Promise.all([t.disk("A"), t.disk("B"), t.disk("个人笔记")])).toEqual(["0", "乙", "保留"]);
+		} finally { await t.dispose(); }
+	});
+
+	it.each(["先于甲工具", "晚于甲工具"])("同根同文件：乙的写入%s，重启仍遵循实际版本顺序", async (when) => {
+		const t = await setup(backend);
+		try {
+			const b = await t.open();
+			let a = await t.open(t.workspace, undefined, (pi) => {
+				if (when === "先于甲工具") pi.on("message_end", async (e) => { if (e.message.role === "user") await write(b, "A", "乙"); });
+				else pi.on("tool_result", async (e) => { if (e.toolName === "write") await write(b, "A", "乙"); });
+			});
+			await write(a, "A", "甲");
+			expect(paths(a)).toEqual(["A"]); expect(paths(b)).toEqual(["A"]);
+			const file = a.session.sessionFile!; await t.close(a); a = await t.open(t.workspace, file);
+			const [first, last, middle, final] = when === "先于甲工具" ? [b, a, "乙", "甲"] as const : [a, b, "甲", "乙"] as const;
+			expect(await t.disk("A")).toBe(final);
+			await refuses(first, "undo", "write_conflict"); expect(await t.disk("A")).toBe(final);
+			await last.session.prompt("/undo"); expect(await t.disk("A")).toBe(middle);
+			await first.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			await refuses(last, "redo", "write_conflict");
+			await first.session.prompt("/redo"); expect(await t.disk("A")).toBe(middle);
+			await last.session.prompt("/redo"); expect(await t.disk("A")).toBe(final);
+			await last.session.prompt("/undo"); await waitForRecoveryDrain(t.sessionDir);
+			await writeFile(join(t.workspace, "A"), "手改");
+			await refuses(last, "redo", "write_conflict"); expect(await t.disk("A")).toBe("手改");
+		} finally { await t.dispose(); }
+	});
+
+	it("乙写成与甲相同的字节也不是甲的版本；按真实顺序撤回才解除冲突", async () => {
+		const t = await setup(backend);
+		try {
+			const a = await t.open(), b = await t.open();
+			await write(a, "A", "1"); await write(b, "A", "2"); await write(b, "A", "1");
+			await refuses(a, "undo", "write_conflict");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("2");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("1");
+			await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+		} finally { await t.dispose(); }
+	});
+
+	it.each([false, true])("结算前移动受管目录或只移出 B；父撤销不删除 B，移出单个文件=%s", async (leafOnly) => {
+		const t = await setup(backend);
+		try {
+			const child = await t.open(t.sub); await write(child, "B", "子写"); await t.close(child);
+			const moved = leafOnly ? "moved-B" : "renamed/B";
+			let once = true;
+			const parent = await t.open(t.workspace, undefined, (pi) => pi.on("tool_result", async (e) => {
+				if (once && e.toolName === "write") {
+					once = false;
+					await rename(leafOnly ? join(t.sub, "B") : t.sub, join(t.workspace, leafOnly ? moved : "renamed"));
+				}
+			}));
+			await write(parent, "A", "父写"); expect(paths(parent)).toEqual(["A"]);
+			await parent.session.prompt("/undo");
+			expect(await t.disk("A")).toBe("0"); expect(await t.disk(moved)).toBe("子写");
+			if (!leafOnly) {
+				await write(parent, moved, "父工具写受管目录"); expect(paths(parent)).toEqual([]);
+				await mkdir(t.sub); await writeFile(join(t.sub, "B"), "新目录");
+				await write(parent, "sub/B", "新目录父写"); expect(paths(parent)).toEqual(["sub/B"]);
+				await parent.session.prompt("/undo"); expect(await t.disk("sub/B")).toBe("新目录");
+			}
+		} finally { await t.dispose(); }
+	});
+
+	it("只打开、只查看或写回同内容不接管；父窗口只读也不影响子历史", async () => {
+		const t = await setup(backend);
+		try {
+			const p = await t.open(); await write(p, "sub/B", "父写");
+			const child = await t.open(t.sub); await call(child, "read", { path: "B" }); await call(child, "bash", { command: "pwd" });
+			await write(child, "B", "父写"); expect(paths(child)).toEqual([]);
+			await p.session.prompt("/undo"); expect(await t.disk("sub/B")).toBe("0");
+			await p.session.prompt("/redo"); expect(await t.disk("sub/B")).toBe("父写");
+			await write(child, "B", "子写"); await call(p, "read", { path: "sub/B" });
+			await child.session.prompt("/undo"); expect(await t.disk("sub/B")).toBe("父写");
+			await child.session.prompt("/redo"); expect(await t.disk("sub/B")).toBe("子写");
+		} finally { await t.dispose(); }
+	});
+
+	it.each([false, true])("普通 input 基线失败仍执行，但不能撤回或重做旧轮；重启及下一轮后仍不越界，已有 redo=%s", async (redo) => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open(); await write(h, "A", "1");
+			if (redo) await h.session.prompt("/undo");
+			await waitForRecoveryDrain(t.sessionDir);
+			const fail = vi.spyOn((backend === "files" ? FilesystemDiscovery : RootDiscovery).prototype, "discover").mockRejectedValue(new Error("测试输入前捕获失败"));
+			try { await write(h, "A", "2"); } finally { fail.mockRestore(); }
+			expect(await t.disk("A")).toBe("2");
+			await refuses(h, "undo", "history_paused"); await refuses(h, "redo", "history_paused");
+			let file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+			await refuses(h, "undo", "history_paused");
+			await write(h, "A", "3"); file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+			expect(h.runtime().controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
+			await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("2");
+			await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("2");
+		} finally { await t.dispose(); }
+	});
+
+	it("内置 edit 按真实 BOM、换行和路径取证；旧检查点保持可读不默认覆盖", async () => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open(); const original = "\ufeff第一行\r\n第二行\r\n";
+			await writeFile(join(t.workspace, "A"), original);
+			await call(h, "edit", { path: "@A", edits: [{ oldText: "第二行", newText: "新行" }] });
+			expect(paths(h)).toEqual(["A"]); await h.session.prompt("/undo"); expect(await t.disk("A")).toBe(original);
+			await h.session.prompt("/redo"); expect(await t.disk("A")).toBe(original.replace("第二行", "新行"));
+			await write(h, "B", "旧格式文件");
+			const file = h.session.sessionFile!; await t.close(h);
+			const lines = (await readFile(file, "utf8")).trimEnd().split("\n").map((s) => JSON.parse(s));
+			const entry = lines.filter((e) => e.customType === "pi-undo:checkpoint").at(-1);
+			delete entry.data.writeScope; delete entry.data.writeVersions; delete entry.data.checksum;
+			entry.data.checksum = checksum(canonicalJson(entry.data));
+			await writeFile(file, lines.map((e) => JSON.stringify(e)).join("\n") + "\n");
+			h = await t.open(t.workspace, file); await h.session.prompt("/diff"); expect(h.notices.at(-1)?.text).toContain("B");
+			await refuses(h, "undo", "legacy_scope_unverified");
+			await write(h, "A", "新起点"); await h.session.prompt("/undo"); expect(await t.disk("B")).toBe("旧格式文件");
+		} finally { await t.dispose(); }
+	});
+
+	it("工具被同名扩展覆盖时不信任 path 参数", async () => {
+		const t = await setup(backend);
+		try {
+			const h = await t.open(t.workspace, undefined, (pi) => pi.registerTool({ ...createWriteToolDefinition(t.workspace),
+				execute: async () => { await writeFile(join(t.workspace, "B"), "实际目标"); return { content: [{ type: "text", text: "完成" }], details: undefined }; },
+			}));
+			await write(h, "A", "参数目标");
+			await refuses(h, "undo", "history_paused");
+			expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["0", "实际目标"]);
+		} finally { await t.dispose(); }
+	});
+
+	it("不能用 shell 的全目录差异猜测写入者", async () => {
+		const t = await setup(backend);
+		try {
+			const h = await t.open(); await write(h, "A", "甲");
+			await call(h, "bash", { command: "printf 'shell' > B" });
+			expect(await t.disk("B")).toBe("shell");
+			await refuses(h, "undo", "history_paused"); expect(await t.disk("A")).toBe("甲");
+		} finally { await t.dispose(); }
+	});
+});

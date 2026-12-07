@@ -58,6 +58,43 @@ describe("持久工作区归属边界", () => {
 		await expect(WorkspaceOwnership.register(join(workspace, "bad-registry"), workspace)).rejects.toThrow();
 	});
 
+	it("实际进程共用工具批次锁和版本头：另一进程不能穿过本次写入或冒领其版本", async () => {
+		const owner = await WorkspaceOwnership.open(registry, workspace);
+		const first = await owner.acquireToolFence();
+		const img = (value: string) => ({ bytes: Buffer.from(value), mode: 0o100644 });
+		const v = (await owner.versions.record([{ path: "A", before: img("0"), after: img("1") }])).get("A")!;
+		const script = `
+			import { WorkspaceOwnership } from ${JSON.stringify(new URL("../src/workspace-ownership.ts", import.meta.url).href)};
+			const owner = await WorkspaceOwnership.open(${JSON.stringify(registry)}, ${JSON.stringify(workspace)});
+			const img = (s) => ({ bytes: Buffer.from(s), mode: 0o100644 });
+			process.send("等待");
+			await owner.withToolFence(async () => {
+				const v = (await owner.versions.record([{path: "A", before: img("1"), after: img("2")}])).get("A");
+				process.send(v);
+			}); process.disconnect();
+		`;
+		const worker = spawn(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", script], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+		let stderr = ""; worker.stderr!.on("data", (bytes) => { stderr += bytes; });
+		const closed = once(worker, "close"); let released = false;
+		try {
+			const waiting = await Promise.race([once(worker, "message"), closed.then(() => { throw new Error(stderr); })]);
+			expect(waiting[0]).toBe("等待");
+			const next = once(worker, "message");
+			const undo = { path: "A", before: v.after, after: v.before };
+			expect(await owner.versions.conflicts([undo])).toEqual([]);
+			await first.release(); released = true;
+			const [second] = await next; expect(second.before).toBe(v.after);
+			expect((await closed)[0], stderr).toBe(0);
+			expect(await owner.versions.conflicts([undo])).toEqual(["A"]);
+			await owner.withToolFence(() => owner.versions.advance([{ path: "A", before: second.after, after: second.before }]));
+			expect(await owner.versions.conflicts([undo])).toEqual([]);
+		} finally {
+			if (!released) await first.release();
+			if (worker.exitCode === null && worker.signalCode === null) worker.kill();
+			await closed;
+		}
+	});
+
 	it("独立 Node 进程在父事务释放写入锁之前不能发布子工作区", async () => {
 		const child = join(workspace, "sub");
 		await mkdir(child);

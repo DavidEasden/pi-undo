@@ -85,6 +85,7 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 	const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
 	const handlers = new Map<string, (event: any, ctx: any) => Promise<void>>();
 	const pi = {
+		getAllTools: () => [{ name: "write", sourceInfo: { source: "builtin" } }],
 		appendEntry(customType: string, data: unknown) {
 			append({ type: "custom", id: `entry-${entries.length}`, parentId: leafId, customType, data });
 		},
@@ -199,6 +200,12 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 	return {
 		workspace, privateRoot, file, sessionFile, ownerFile, descriptor, journal, mutations, manager, append, appendOwner, notifications,
 		get runtime() { return active; },
+		async agentWrite(content: string) {
+			const event = { toolName: "write", toolCallId: "recovery-test-write", input: { path: "file.txt", content } };
+			await handlers.get("tool_call")!({ ...event, type: "tool_call" }, context);
+			await writeFile(file, content);
+			await handlers.get("tool_result")!({ ...event, type: "tool_result", isError: false }, context);
+		},
 		start: () => handlers.get("session_start")!({}, context),
 		recover: () => commands.get("undo-recover")!("", context),
 		command: (name: string) => commands.get(name)!("", context),
@@ -235,7 +242,8 @@ describe("/undo-recover 叶节点漂移", () => {
 		const wal = await readFile(value.mutations.storagePath);
 		await value.start();
 		expect(value.runtime.controller.recoveryReason()).toBe(ownSession ? "session_leaf_mismatch" : "session_identity_mismatch");
-		if (ownSession) expect(value.runtime.controller.history().undoCount).toBe(1);
+		// 旧检查点之后已有未结算用户消息，不得再显示它可供撤回。
+		if (ownSession) expect(value.runtime.controller.history().undoCount).toBe(0);
 		await value.recover();
 		expect(value.runtime.controller.history().locked).toBe(false);
 		expect(await readFile(value.file)).toEqual(before);
@@ -258,7 +266,7 @@ describe("/undo-recover 叶节点漂移", () => {
 		await controller.prepareInput("修复后编辑", { streaming: false });
 		await controller.beforeAgentStart();
 		value.append({ type: "message", id: "next-user", parentId: value.manager.getLeafId(), message: { role: "user", content: "修复后编辑" } });
-		await writeFile(value.file, "新一轮\n");
+		await value.agentWrite("新一轮\n");
 		value.append({ type: "message", id: "next-answer", parentId: "next-user", message: { role: "assistant", content: [] } });
 		await controller.agentSettled();
 		await value.command("undo");
@@ -386,7 +394,7 @@ describe("/undo-recover 跨会话恢复", () => {
 		await controller.prepareInput("继续编辑", { streaming: false });
 		await controller.beforeAgentStart();
 		value.append({ type: "message", id: "new-user", parentId: value.manager.getLeafId(), message: { role: "user", content: "继续编辑" } });
-		await writeFile(value.file, "新一轮\n");
+		await value.agentWrite("新一轮\n");
 		value.append({ type: "message", id: "new-answer", parentId: "new-user", message: { role: "assistant", content: [] } });
 		await controller.agentSettled();
 		await value.command("undo");
