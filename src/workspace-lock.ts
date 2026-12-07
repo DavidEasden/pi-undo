@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as waitRetry } from "node:timers/promises";
 
 import { checkOperation, operationHasUnconfirmedExit } from "./operation-context.ts";
 
@@ -70,6 +71,8 @@ export class WorkspaceLock {
 	private readonly retryMs: number;
 	private readonly acquireTimeoutMs: number;
 	private readonly clock: () => number;
+	/** 本实例仅通知等待者提前重试；能否取得锁仍由磁盘 owner 和原子 rename 决定。 */
+	private readonly localReleases = new Map<string, AbortSignal>();
 
 	constructor(options: WorkspaceLockOptions = {}) {
 		this.lockRoot = options.lockRoot ?? join(tmpdir(), "pi-undo-workspace-locks");
@@ -106,6 +109,7 @@ export class WorkspaceLock {
 
 		while (true) {
 			checkOperation();
+			const localOwner = this.localReleases.get(lockDirectory);
 			const owner: LockOwner = {
 				pid: process.pid,
 				processStartedAt: currentProcessStartedAt(this.clock()),
@@ -140,7 +144,12 @@ export class WorkspaceLock {
 			if (this.clock() >= deadline) {
 				throw new WorkspaceLockError("lock_timeout", "workspace lock 获取超时");
 			}
-			await delay(this.retryMs);
+			// finalizer 通常只比前台 release 早一步。不必为同进程交接睡满跨进程轮询间隔。
+			const signal = localOwner ?? this.localReleases.get(lockDirectory);
+			if (signal === undefined) await delay(this.retryMs);
+			else await waitRetry(this.retryMs, undefined, { signal }).catch((error: unknown) => {
+				if (!signal.aborted) throw error;
+			});
 		}
 	}
 
@@ -149,6 +158,8 @@ export class WorkspaceLock {
 		ownerFile: string,
 		owner: LockOwner,
 	): { release(): Promise<void> } {
+		const released = new AbortController();
+		this.localReleases.set(lockDirectory, released.signal);
 		let renewal = Promise.resolve();
 		let compromised: WorkspaceLockError | undefined;
 		const heartbeat = setInterval(() => {
@@ -168,11 +179,14 @@ export class WorkspaceLock {
 		return {
 			release: async () => {
 				clearInterval(heartbeat);
-				await renewal;
-				if (compromised !== undefined) {
-					throw compromised;
+				try {
+					await renewal;
+					if (compromised !== undefined) throw compromised;
+					await releaseOwner(lockDirectory, ownerFile, owner.nonce);
+				} finally {
+					if (this.localReleases.get(lockDirectory) === released.signal) this.localReleases.delete(lockDirectory);
+					released.abort();
 				}
-				await releaseOwner(lockDirectory, ownerFile, owner.nonce);
 			},
 		};
 	}

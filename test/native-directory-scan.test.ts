@@ -135,6 +135,8 @@ if (process.argv[2] === "--capabilities") {
 		const leaves = (roots = ["deps"]) => scanner.scanLeaves(value.directory, roots);
 		try {
 			await scanner.scan(value.directory);
+			// 有叶子摘要能力的旧助手不一定能低成本复核冷目录。
+			await expect(scanner.canVerifyColdLeaves(value.directory)).resolves.toBe(false);
 			scan.mockResolvedValueOnce({ ...base, leaves: [...paths] });
 			(await leaves())!.pop();
 			scan.mockResolvedValue({ ...base, matchedLeafDigest: digest });

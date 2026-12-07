@@ -42,6 +42,7 @@ export interface NativeDirectoryScanPort {
 	scan(workspaceRoot: string): Promise<NativeDirectoryScan | undefined>;
 	/** 重新排空事件并核验缓存后，返回指定子树的完整文件/符号链接名。 */
 	scanLeaves?(workspaceRoot: string, roots: readonly string[]): Promise<string[] | undefined>;
+	canVerifyColdLeaves?(workspaceRoot: string): Promise<boolean>;
 	/** 最近一次 native 扫描对应的变更游标；未建立常驻监听时返回 undefined。 */
 	changeCursor?(): NativeChangeCursor | undefined;
 	/** 查询自指定变更游标以来的文件/目录变化；不可信时返回 undefined。 */
@@ -220,6 +221,11 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 		} finally {
 			await rm(requestDirectory, { recursive: true, force: true }).catch(() => {});
 		}
+	}
+
+	async canVerifyColdLeaves(workspaceRoot: string): Promise<boolean> {
+		return process.platform === "darwin" && this.resident?.workspaceRoot === workspaceRoot &&
+			(await this.capabilities)?.has("scan-serve-fresh-leaves-v1") === true && await allowsNativeLeafCache(workspaceRoot);
 	}
 
 	async scanLeaves(workspaceRoot: string, roots: readonly string[]): Promise<string[] | undefined> {

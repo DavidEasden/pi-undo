@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
@@ -104,10 +104,17 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 					for (const path of paths) expect(await readFile(join(temp.workspace, path), "utf8")).toBe("before\n");
 					expect(harness.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
 					await waitForRecoveryDrain(temp.sessionDir);
-					// 此时既已核验文件和历史栈，也已等到磁盘事务收尾，不把后台工作漏算为提速。
+					if (attempt === 0) {
+						// 新会话的首次事务必须实际存在且成功提交；空目录或 ABORTED 不能冒充达标。
+						const directory = join(temp.sessionDir, ".pi-undo", "transactions");
+						const ops = (await readdir(directory, { withFileTypes: true })).filter((entry) => entry.isDirectory());
+						expect(ops).toHaveLength(1);
+						const state = JSON.parse(await readFile(join(directory, ops[0]!.name, "state.json"), "utf8"));
+						expect(state).toMatchObject({ opId: ops[0]!.name, phase: "COMMITTED" });
+					}
 					const finalized = performance.now();
 					finalizedTimings.push(Math.round(finalized - started));
-					if (attempt === 0) inputToFinalizedMs = Math.round(finalized - inputStarted);
+					if (attempt === 0) inputToFinalizedMs = finalized - inputStarted;
 					const redoStarted = performance.now();
 					await harness.session.prompt("/redo");
 					redoTimings.push(Math.round(performance.now() - redoStarted));
@@ -128,7 +135,8 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 				expect(scan).toBeLessThanOrEqual(maxScans);
 			}
 			const report = JSON.stringify({
-				packages, changedFiles, roots, existingFiles, gitBacked, delayMs, promptMs, inputToUndoMs, inputToFinalizedMs, checkpointMs,
+				packages, changedFiles, roots, existingFiles, gitBacked, delayMs, promptMs, inputToUndoMs,
+				inputToFinalizedMs: Math.round(inputToFinalizedMs!), checkpointMs,
 				timingsMs: timings, finalizedTimingsMs: finalizedTimings, redoTimingsMs: redoTimings, scans,
 				nativeDisabled: process.env.PI_UNDO_DISABLE_NATIVE === "1",
 				medianMs: [...timings].sort((a, b) => a - b)[1],
@@ -145,6 +153,11 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			}
 			if (process.env.PI_UNDO_BENCH_REPORT !== undefined) {
 				await appendFile(process.env.PI_UNDO_BENCH_REPORT, `${report}\n`);
+			}
+			if (process.env.PI_UNDO_BENCH_FINALIZED_BUDGET_MS !== undefined) {
+				const budget = Number(process.env.PI_UNDO_BENCH_FINALIZED_BUDGET_MS);
+				expect(Number.isFinite(budget) && budget > 0).toBe(true);
+				expect(inputToFinalizedMs, "普通输入 → 首次文件核验和事务提交").toBeLessThan(budget);
 			}
 		} finally {
 			await closeHarness(harness, temp.sessionDir);

@@ -1163,6 +1163,28 @@ describe("UndoController", () => {
 		expect(events.indexOf("release")).toBeLessThan(events.lastIndexOf("acquire"));
 	});
 
+	it.each([false, true])("正式输入接手尚未读盘的预热（预热已开始等锁=%s）", async (waitingForLock) => {
+		let entered!: () => void, release!: () => void;
+		const enteredLock = new Promise<void>((resolve) => { entered = resolve; });
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		const unlock = vi.fn(async () => {});
+		const acquireWorkspaceLock = vi.fn(async () => { entered(); await gate; return { release: unlock }; });
+		const capture = vi.fn(async () => manifest("a"));
+		const captureBaseline = vi.fn(async (baseline: SnapshotManifest) => baseline);
+		const controller = new UndoControllerImpl(dependencies({ acquireWorkspaceLock, capture, captureBaseline }));
+		try {
+			controller.warmUp();
+			if (waitingForLock) await enteredLock;
+			controller.beginInput("立即输入", { streaming: false });
+			release();
+			await controller.commitInput();
+			expect(capture).toHaveBeenCalledOnce();
+			expect(captureBaseline).not.toHaveBeenCalled();
+			expect(unlock).toHaveBeenCalledTimes(waitingForLock ? 2 : 1);
+			expect(controller.captureFailed()).toBe(false);
+		} finally { release(); await controller.dispose(); }
+	});
+
 	it("warmUp baseline 命中时首条 prompt 不重复完整 capture", async () => {
 		let captures = 0;
 		let baselineCaptures = 0;
@@ -1179,6 +1201,7 @@ describe("UndoController", () => {
 		const controller = new UndoControllerImpl(deps);
 
 		controller.warmUp();
+		await vi.waitFor(() => expect(captures).toBe(1));
 		await controller.prepareInput("复用 baseline", { streaming: false });
 
 		expect(captures).toBe(1);

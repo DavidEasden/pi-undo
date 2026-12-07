@@ -498,7 +498,7 @@ fn main_loop(
                 _ => serve_cached(&state).or_else(|_| serve_rescan(&mut state, &root)),
             }
         } else {
-            serve_local(&mut state, &root, &pending)
+            serve_local(&mut state, &root, &pending, request.leaf_roots.as_deref())
                 .or_else(|_| serve_rescan(&mut state, &root))
         };
         let late = state.watch.drain(true);
@@ -510,7 +510,7 @@ fn main_loop(
             let retry = if late.uncertain || late.changed_paths.is_empty() {
                 serve_rescan(&mut state, &root)
             } else {
-                serve_local(&mut state, &root, &late)
+                serve_local(&mut state, &root, &late, request.leaf_roots.as_deref())
                     .or_else(|_| serve_rescan(&mut state, &root))
             };
             if retry.is_ok() {
@@ -630,6 +630,7 @@ fn serve_local(
     state: &mut ResidentState,
     root: &Directory,
     events: &EventBatch,
+    leaf_roots: Option<&[String]>,
 ) -> Result<HitResponse, String> {
     assert_workspace_identity(state)?;
     let (response, changed_cache, removed, reused) =
@@ -649,6 +650,10 @@ fn serve_local(
     }
     state.directories.extend(changed_cache);
     assert_workspace_identity(state)?;
+    // macOS 冷捕获：收到别处的事件也不能证明请求子树未变，仍做现场复核。
+    if let Some(roots) = leaf_roots.filter(|_| cfg!(target_os = "macos")) {
+        verify_leaf_subtree(&state.workspace, &state.directories, roots)?;
+    }
     let repositories = state
         .directories
         .iter()

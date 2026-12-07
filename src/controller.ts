@@ -461,7 +461,10 @@ export class UndoControllerImpl implements UndoController {
 		if (this.disposed || this.locked || this.warmUpInFlight !== undefined) return;
 		const warmUp = this.runBackground(async () => {
 			try {
-				this.warmUpManifest = await this.captureWithWorkspaceLock(true);
+				// 正式输入已到达时，让它在自己的游标和锁内捕获。已经开始读盘的预热仍须等待、复核。
+				if (this.runCompletion !== undefined || this.disposed) return;
+				this.warmUpManifest = await this.withCaptureLock(() =>
+					this.runCompletion === undefined && !this.disposed ? this.dependencies.capture() : Promise.resolve(undefined));
 			} catch (error) {
 				this.recordUnsafeExit(error);
 				// 预热是 best-effort：失败静默，正式 capture 会再次尝试并上报。
@@ -1466,17 +1469,16 @@ export class UndoControllerImpl implements UndoController {
 		}
 	}
 
-	private async captureWithWorkspaceLock(
-		skipWarmUpWait = false,
-		scopePaths?: readonly string[],
-	): Promise<SnapshotManifest> {
-		// 预热任务本身不能等待 warmUpInFlight，否则会等待自己的 Promise。
-		const warmUp = skipWarmUpWait ? undefined : this.warmUpInFlight;
-		if (warmUp !== undefined) await warmUp;
+	private async captureWithWorkspaceLock(scopePaths?: readonly string[]): Promise<SnapshotManifest> {
+		if (this.warmUpInFlight !== undefined) await this.warmUpInFlight;
+		return this.withCaptureLock(() => this.dependencies.capture(scopePaths));
+	}
+
+	private async withCaptureLock<T>(capture: () => Promise<T>): Promise<T> {
 		const lease = await this.dependencies.acquireWorkspaceLock();
 		try {
 			checkOperation();
-			return await this.dependencies.capture(scopePaths);
+			return await capture();
 		} catch (error) {
 			this.recordUnsafeExit(error);
 			throw error;
@@ -1610,7 +1612,7 @@ export class UndoControllerImpl implements UndoController {
 				? await this.captureIncrementalWithWorkspaceLock(pending.before, checkpoint.changedPaths, pending.cursor)
 				: pending !== undefined
 					? await this.captureScopedWithWorkspaceLock(checkpoint.changedPaths, pending.topologyFingerprint)
-					: await this.captureWithWorkspaceLock(false, checkpoint.changedPaths);
+					: await this.captureWithWorkspaceLock(checkpoint.changedPaths);
 			await this.persistMaterializedAfter(checkpoint, manifest);
 			this.applyMaterializedAfter(checkpoint.checkpointId, manifest.manifestId);
 			return manifest.manifestId;
@@ -1620,7 +1622,7 @@ export class UndoControllerImpl implements UndoController {
 		}
 		// 缓存 topology 或作用域捕获失败时，退回一次完整发现的作用域捕获，避免直接丢历史。
 		try {
-			const manifest = await this.captureWithWorkspaceLock(false, checkpoint.changedPaths);
+			const manifest = await this.captureWithWorkspaceLock(checkpoint.changedPaths);
 			await this.persistMaterializedAfter(checkpoint, manifest);
 			this.applyMaterializedAfter(checkpoint.checkpointId, manifest.manifestId);
 			return manifest.manifestId;

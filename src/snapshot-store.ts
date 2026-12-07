@@ -37,7 +37,7 @@ const GC_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const IGNORE_POLICY = "git-check-ignore-v1";
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
 const MANIFEST_DIGEST_CACHE_LIMIT = 32;
-const TREE_CACHE_LIMIT = 16;
+const TREE_CACHE_LIMIT = 64;
 const TREE_CACHE_ENTRY_LIMIT = 32_768;
 const TREE_SCOPE_COMPACT_MIN_PATHS = process.platform === "win32" ? 512 : 4_096;
 const TREE_SCOPE_PROBE_MAX_BYTES = 2 * 1024 * 1024;
@@ -353,6 +353,7 @@ export class SnapshotStore {
 	private readonly lock: WorkspaceLock;
 	private readonly clock: () => number;
 	private readonly nativeMetadata: NativeMetadataPort;
+	private readonly preferLocalSmallStat: boolean;
 	private readonly compactMinLooseObjects: number;
 	private readonly compactMinAgeMs: number;
 	private readonly blobCacheMaxBytes: number;
@@ -396,6 +397,7 @@ export class SnapshotStore {
 		this.lock = options.lock ?? new WorkspaceLock();
 		this.clock = options.clock ?? Date.now;
 		this.nativeMetadata = options.nativeMetadata ?? new NativeMetadataInspector();
+		this.preferLocalSmallStat = process.platform === "darwin" && options.nativeMetadata === undefined;
 		this.compactMinLooseObjects = options.compactMinLooseObjects ?? COMPACT_MIN_LOOSE_OBJECTS;
 		this.compactMinAgeMs = options.compactMinAgeMs ?? COMPACT_MIN_AGE_MS;
 		this.blobCacheMaxBytes = options.blobCacheMaxBytes ?? DEFAULT_BLOB_CACHE_MAX_BYTES;
@@ -936,7 +938,7 @@ export class SnapshotStore {
 				const [, ignoredPresentPaths] = await allCompleted([
 					this.checkStoredObjects(gitDirectory, treeId, entries),
 					this.captureIgnoredPresentPaths(absoluteRoot, environment, root.gitBacked, inclusions,
-						exclusions, exactExclusions, transactionDirectory),
+						exclusions, exactExclusions, transactionDirectory, root.relativeRoot === "." ? topology.directoriesVisited : 0),
 				] as const);
 				if (diagnostic !== undefined) diagnostic.ignoredFiles += ignoredPresentPaths.length;
 				if (!samePathList(ignoredPresentPaths, baselineRoot.ignoredPresentPaths)) return false;
@@ -1517,55 +1519,52 @@ export class SnapshotStore {
 		artifactExclusions: readonly string[],
 		diagnostic?: MutableCaptureDiagnostic,
 	): Promise<CapturedRootResult> {
-		const storeDirectory = this.storeDirectory(topology);
-		const gitDirectory = this.rootGitDirectory(storeDirectory, root);
-		await this.ensurePrivateRepository(gitDirectory);
-		await this.assertNoAlternates(gitDirectory);
-
+		const gitDirectory = this.rootGitDirectory(this.storeDirectory(topology), root);
 		const absoluteRoot = workspaceRootPath(topology.workspaceIdentity, root.relativeRoot);
 		const indexPath = join(transactionDirectory, `${rootStoreId(root)}.index`);
 		const environment = privateGitEnvironment(gitDirectory, absoluteRoot, indexPath);
-		await this.runGit(["read-tree", "--empty"], { cwd: absoluteRoot, env: environment });
-		await this.validateIgnoreQuery(absoluteRoot, environment, root.gitBacked);
-
 		const requestedInclusions = rootScopePathspecs(root.relativeRoot, scope);
 		const exclusions = topology.roots
 			.filter((candidate) => isStrictRootAncestor(root.relativeRoot, candidate.relativeRoot))
 			.map((candidate) => rootRelativePath(root.relativeRoot, candidate.relativeRoot));
 		const exactExclusions = ownedArtifactExclusions(topology.roots, root.relativeRoot, artifactExclusions);
 		const inclusions = ownedRootInclusions(requestedInclusions, exclusions);
-		const staged = await this.stageWorktree(
-			absoluteRoot,
-			environment,
-			root.gitBacked,
-			inclusions,
-			exclusions,
-			exactExclusions,
-			this.visibleLeafCache.get(gitDirectory),
-			transactionDirectory,
-			diagnostic,
-		);
-		for (const input of indexInfoBatches(staged.leaves, staged.objectIds)) {
-			await this.runGit(["update-index", "-z", "--index-info"], { cwd: absoluteRoot, env: environment, stdin: input });
+		const captureTree = async () => {
+			await this.ensurePrivateRepository(gitDirectory);
+			await this.assertNoAlternates(gitDirectory);
+			await this.runGit(["read-tree", "--empty"], { cwd: absoluteRoot, env: environment });
+			await this.validateIgnoreQuery(absoluteRoot, environment, root.gitBacked);
+			const staged = await this.stageWorktree(absoluteRoot, environment, root.gitBacked, inclusions, exclusions,
+				exactExclusions, this.visibleLeafCache.get(gitDirectory), transactionDirectory, diagnostic);
+			for (const input of indexInfoBatches(staged.leaves, staged.objectIds)) {
+				await this.runGit(["update-index", "-z", "--index-info"], { cwd: absoluteRoot, env: environment, stdin: input });
+			}
+			const treeId = (await this.runGit(["write-tree"], { cwd: absoluteRoot, env: environment })).trim();
+			if (!isObjectId(treeId)) throw new SnapshotStoreError("capture_failed", "git write-tree 未返回有效对象 ID");
+			const entries = await this.readTreeEntries(gitDirectory, treeId);
+			await this.checkStoredObjects(gitDirectory, treeId, entries);
+			return { staged, treeId, entries };
+		};
+		const directories = root.relativeRoot === "." ? topology.directoriesVisited ?? 0 : 0;
+		let partitionChanged = false;
+		const captureIgnored = () => this.captureIgnoredPresentPaths(absoluteRoot, environment, root.gitBacked,
+			inclusions, exclusions, exactExclusions, transactionDirectory, directories, () => { partitionChanged = true; });
+		// 大型冷 Git 根只读源 index 查询忽略项，建树只写私有 index；小根和合成根不扩大并发。
+		const overlap = process.platform === "darwin" && root.gitBacked && directories >= 2_048 && inclusions?.length === 0 &&
+			this.forcedIgnoredProofPath === undefined && this.largeIgnoredRoots !== undefined && !this.ignoredProofCost.has(absoluteRoot);
+		const [candidate, ignoredPresentPaths] = overlap ? await allCompleted([captureTree(), captureIgnored()] as const)
+			: [await captureTree(), await captureIgnored()] as const;
+		// 分区前后发现规则/index/目录已变时，精确 Git 查询取得了新的忽略集合；不能拼上旧的可见 tree。
+		const { staged, treeId, entries } = partitionChanged ? await captureTree() : candidate;
+		if (overlap) {
+			const census = await this.queryVisibleLeafPaths(absoluteRoot, environment, true, inclusions, exclusions, exactExclusions, true);
+			if (!samePathList([...new Set(census)].sort(comparePaths), entries.map((entry) => entry.relativePath))) {
+				throw new SnapshotStoreError("capture_failed", "并行捕获期间可见路径已变化");
+			}
 		}
 		await this.assertVisibleLeavesUnchanged(absoluteRoot, staged.leaves, transactionDirectory, staged.objectIds, environment);
 		const coverage = rootCoverageFromInclusions(inclusions);
-		const ignoredPresentPaths = await this.captureIgnoredPresentPaths(
-			absoluteRoot,
-			environment,
-			root.gitBacked,
-			inclusions,
-			exclusions,
-			exactExclusions,
-			transactionDirectory,
-		);
 		if (diagnostic !== undefined) diagnostic.ignoredFiles += ignoredPresentPaths.length;
-		const treeId = (await this.runGit(["write-tree"], { cwd: absoluteRoot, env: environment })).trim();
-		if (!isObjectId(treeId)) {
-			throw new SnapshotStoreError("capture_failed", "git write-tree 未返回有效对象 ID");
-		}
-		const entries = await this.readTreeEntries(gitDirectory, treeId);
-		await this.checkStoredObjects(gitDirectory, treeId, entries);
 		return {
 			treeId,
 			coverage,
@@ -1655,6 +1654,8 @@ export class SnapshotStore {
 		exclusions: readonly string[],
 		exactExclusions: ReadonlySet<string>,
 		requestDirectory: string,
+		directoriesVisited = 0,
+		onPartitionChanged?: () => void,
 	): Promise<string[]> {
 		if (inclusions === null) {
 			return [];
@@ -1676,18 +1677,25 @@ export class SnapshotStore {
 			// 已有 gitMs、缺 partitionMs：轮到采样分区。
 			preferPartition = true;
 		}
-		const partitionEligible = fullRoot && preferPartition && this.largeIgnoredRoots?.has(cwd) &&
+		const partitionAllowed = inclusions.length === 0 && this.largeIgnoredRoots !== undefined &&
 			!["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"].some((key) => process.env[key] !== undefined);
+		// 冷启动只尝试能现场复核近期目录的 APFS 常驻助手；旧助手或回退扫描不抢正式捕获的时间。
+		const coldNative = partitionAllowed && directoriesVisited >= 2_048 && measured === undefined &&
+			this.forcedIgnoredProofPath === undefined && await this.discovery.canVerifyColdLeaves(cwd);
+		const partitionEligible = coldNative || (fullRoot && partitionAllowed && preferPartition && this.largeIgnoredRoots!.has(cwd));
 		const gitOptions = { cwd, env: gitBacked ? sourceGitEnvironment() : environment };
 		const prefix = gitBacked ? ["-c", "core.fsmonitor=false"] : [];
 		const query = (pathspecs: readonly string[]) => this.runGitBytes([...prefix, ...IGNORED_QUERY_ARGS, "--", ...pathspecs], gitOptions);
 		let partition: { leaves: string[]; output: Uint8Array } | undefined;
 		if (partitionEligible) {
-			const plan = await optionalIgnoredProbe(() => this.scanWhollyIgnoredDirectories(gitOptions, prefix));
+			const plan = await optionalIgnoredProbe(() => this.scanWhollyIgnoredDirectories(gitOptions, prefix, exclusions, coldNative));
 			if (plan !== undefined) {
 				// 用正向路径避免 Git 进入已扫描的子树；空余集不能变成无 pathspec 的全根查询。
-				const output = plan.rest.length === 0 ? new Uint8Array() : await query(plan.rest.map(literalPathspec));
+				const output = plan.rest.length === 0 ? new Uint8Array() : await query([
+					...plan.rest.map(literalPathspec), ...exclusions.map(excludeLiteralPathspec),
+				]);
 				if (await optionalIgnoredProbe(plan.isCurrent)) partition = { leaves: plan.leaves, output };
+				else onPartitionChanged?.();
 			}
 		}
 		const output = partition?.output ?? await query([
@@ -1744,12 +1752,12 @@ export class SnapshotStore {
 	}
 
 	private async scanWhollyIgnoredDirectories(
-		gitOptions: GitRunOptions & { cwd: string }, prefix: readonly string[],
+		gitOptions: GitRunOptions & { cwd: string }, prefix: readonly string[], exclusions: readonly string[], nativeOnly: boolean,
 	): Promise<{ leaves: string[]; rest: string[]; isCurrent: () => Promise<boolean> } | undefined> {
 		const { cwd } = gitOptions;
 		// --directory 的输出只作为拆分位置提示。超限或失败时仍可沿用顶层分区。
 		const hints = await optionalIgnoredProbe(async () => {
-			const output = await this.runGitBytes([...prefix, ...IGNORED_QUERY_ARGS, "--directory", "--", "."],
+			const output = await this.runGitBytes([...prefix, ...IGNORED_QUERY_ARGS, "--directory", "--", ".", ...exclusions.map(excludeLiteralPathspec)],
 				{ ...gitOptions, stdoutLimit: 64 * 1024 });
 			return new Set(splitNulRecords(output).map((record) => decodeUtf8(record))
 				.filter((path) => path.endsWith("/")).map((path) => path.slice(0, -1)));
@@ -1769,15 +1777,17 @@ export class SnapshotStore {
 			return new Set(names.map((name) => name.slice(2)));
 		};
 		const ignored = await classify();
-		if (ignored.size === 0) return undefined;
+		if (ignored.size === 0 || [...ignored].some((name) => exclusions.some((path) =>
+			isPathAtOrBelow(name, path) || isPathAtOrBelow(path, name)))) return undefined;
 		const hasIndexedEntries = async () => (await this.runGitBytes([
 			...prefix, "ls-files", "--cached", "-z", "--", ...[...ignored].map((name) => `:(icase,literal)${name}`),
 		], { ...gitOptions, stdoutLimit: 64 * 1024 })).length !== 0;
 		if (await hasIndexedEntries()) return undefined;
-		const rest = root.names.filter((name) => !ignored.has(name));
+		const rest = root.names.filter((name) => !ignored.has(name) && !exclusions.some((path) => isPathAtOrBelow(path, name)));
 		// 只复用本次请求已复核的目录叶子；忽略规则、index 与分区绑定仍在前后检查。
-		const leaves = await this.discovery.scanIgnoredLeaves(cwd, [...ignored]) ??
-			await scanIgnoredDirectories(cwd, [...ignored], this.discovery.listingCache);
+		const nativeLeaves = await this.discovery.scanIgnoredLeaves(cwd, [...ignored]);
+		if (nativeOnly && nativeLeaves === undefined) return undefined;
+		const leaves = nativeLeaves ?? await scanIgnoredDirectories(cwd, [...ignored], this.discovery.listingCache);
 		const isCurrent = async () => {
 			const after = await ignoredScanRoots(cwd, hints);
 			return after !== undefined && samePathList(root.names, after.names) && samePathList(root.directories, after.directories) &&
@@ -1794,6 +1804,8 @@ export class SnapshotStore {
 	): Promise<readonly NativeMetadataEntry[] | undefined> {
 		// 空路径不得触发 native inspect；首批 unsupported 才整体回退，中途变化必须 fail closed。
 		if (paths.length === 0) return [];
+		// 小批量在本进程 lstat 更快；调用方仍照常前后核验父路径。
+		if (this.preferLocalSmallStat && paths.length <= 16) return undefined;
 		const batches = metadataPathBatches(paths, configuredMetadataBatchMaxPaths());
 		const inspectBatches = this.nativeMetadata.inspectBatches;
 		if (inspectBatches !== undefined) {
@@ -2431,6 +2443,16 @@ export class SnapshotStore {
 			return cached;
 		}
 		const pending = (async () => {
+			// 小型平坦 tree 只有根 tree 和直属 blob；作用域筛选不遮蔽任何中间 tree 的磁盘读取。
+			const completeKey = `${gitDirectory}\0${treeId}\0*`;
+			const complete = scope === undefined || scope.length > 128 ? undefined : this.treeEntriesCache.get(completeKey);
+			if (complete !== undefined && (this.treeEntryCounts.get(completeKey) ?? Infinity) <= 512) {
+				const all = await complete;
+				if (all.every((entry) => !entry.relativePath.includes("/"))) {
+					const set = new Set(scope);
+					return all.filter((entry) => treeScopeContains(set, entry.relativePath));
+				}
+			}
 			const queryScope = scope === undefined || scope.length < TREE_SCOPE_COMPACT_MIN_PATHS
 				? scope
 				: await this.compactTreeQueryScope(gitDirectory, treeId, scope);

@@ -102,6 +102,10 @@ export class RootDiscovery {
 		this.nativeScan.prewarm?.(workspaceRoot);
 	}
 
+	async canVerifyColdLeaves(workspaceRoot: string): Promise<boolean> {
+		return await this.nativeScan.canVerifyColdLeaves?.(workspaceRoot) ?? false;
+	}
+
 	/** ignored 分区与拓扑发现共享常驻目录缓存，但每次请求都重新核验事件。 */
 	async scanIgnoredLeaves(workspaceRoot: string, roots: readonly string[]): Promise<string[] | undefined> {
 		return this.nativeScan.scanLeaves?.(workspaceRoot, roots);

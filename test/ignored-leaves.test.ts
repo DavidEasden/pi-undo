@@ -13,7 +13,7 @@ import { nativeExecutable } from "../src/native-restore.ts";
 import { createOperationScope, runWithOperationContext } from "../src/operation-context.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
-import { createGitRepo, runGit, writeFile as writeFixtureFile } from "./fixtures.ts";
+import { createGitRepo, createNestedRepo, runGit, writeFile as writeFixtureFile } from "./fixtures.ts";
 
 const localBinary = join(process.cwd(), "native/pi-undo-fs/target/release/pi-undo-fs");
 const binary = existsSync(localBinary) ? localBinary : nativeExecutable();
@@ -103,6 +103,39 @@ describe.skipIf(process.env.PI_UNDO_DISABLE_NATIVE === "1" || binary === undefin
 		}
 	});
 
+	it.skipIf(process.platform !== "darwin")("首次大根分区与 Git 逐项相同，不接管嵌套仓库的忽略项", async (context) => {
+		const base = await realpath(await mkdtemp(join(tmpdir(), "pi-undo-cold-proof-")));
+		const workspace = join(base, "workspace");
+		const scanner = new NativeDirectoryScanner(nativeExecutable());
+		const git = new GitRunner();
+		const discovery = new RootDiscovery(git, scanner);
+		const store = new SnapshotStore({ storeRoot: join(base, "store"), git, discovery });
+		const scan = vi.spyOn(scanner, "scanLeaves");
+		try {
+			await createGitRepo(workspace);
+			if (!await allowsNativeLeafCache(workspace)) return context.skip();
+			await createNestedRepo(workspace, "repos/child");
+			await writeFixtureFile(workspace, ".gitignore", "deps/\n*.log\n");
+			await writeFixtureFile(workspace, "deps/一/深处\n叶子", "一");
+			await writeFixtureFile(workspace, "root.log", "二");
+			await writeFixtureFile(workspace, "repos/child/.gitignore", "*.tmp\n");
+			await writeFixtureFile(workspace, "repos/child/child.tmp", "三");
+			const topology = await discovery.discover(workspace);
+			if (!await scanner.canVerifyColdLeaves(topology.workspaceIdentity)) return context.skip();
+			// 规模只选执行器，不参与 proof；小夹具也能确定性覆盖冷捕获。
+			const manifest = await store.capture({ ...topology, directoriesVisited: 2_048 }, undefined, {
+				topologyAlreadyValidated: true, skipPostTopologyCheck: true,
+			});
+			expect(scan).toHaveBeenCalledWith(topology.workspaceIdentity, ["deps"]);
+			const args = ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", "."];
+			const expected = (await runGit(workspace, [...args, ":(top,exclude,literal)repos/child"])).split("\0").filter(Boolean).sort();
+			expect(manifest.roots[0]!.ignoredPresentPaths).toEqual(expected);
+			expect(manifest.roots[1]!.ignoredPresentPaths).toEqual(["child.tmp"]);
+		} finally {
+			scan.mockRestore(); await discovery.dispose(); await rm(base, { recursive: true, force: true });
+		}
+	});
+
 	it("同一操作内的多次 capture 与 Git 逐项一致，规则/index 变化会放弃原分区", async (context) => {
 		const base = await realpath(await mkdtemp(join(tmpdir(), "pi-undo-leaf-proof-")));
 		const workspace = join(base, "workspace");
@@ -125,6 +158,10 @@ describe.skipIf(process.env.PI_UNDO_DISABLE_NATIVE === "1" || binary === undefin
 				const expected = (await runGit(workspace, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", "."]))
 					.split("\0").filter(Boolean).sort();
 				expect(manifest.roots[0]?.ignoredPresentPaths).toEqual(expected);
+				const visible = (await store.listTree(manifest.manifestId, ".")).filter((entry) => entry.kind !== "directory");
+				const actual = (await runGit(workspace, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]))
+					.split("\0").filter(Boolean).sort();
+				expect(visible.map((entry) => entry.relativePath)).toEqual(actual);
 				return expected;
 			};
 			await compare();

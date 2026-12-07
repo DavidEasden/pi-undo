@@ -76,9 +76,15 @@ impl Directory {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn entries(&self) -> io::Result<Vec<(String, u8)>> {
-        use std::os::fd::IntoRawFd;
         // 独立目录流，避免 dup 共享目录偏移，影响后续复核。
-        let fd = self.open_child(OsStr::new("."))?.file.into_raw_fd();
+        self.open_child(OsStr::new("."))?.into_entries(usize::MAX)
+    }
+
+    /// 消费刚打开的专用句柄；无需再次 openat，也不会推进其他扫描的目录偏移。
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn into_entries(self, limit: usize) -> io::Result<Vec<(String, u8)>> {
+        use std::os::fd::IntoRawFd;
+        let fd = self.file.into_raw_fd();
         let stream = unsafe { libc::fdopendir(fd) };
         if stream.is_null() {
             let error = io::Error::last_os_error();
@@ -113,6 +119,9 @@ impl Directory {
             let name = name
                 .to_str()
                 .map_err(|_| io::Error::other("目录项不是有效 UTF-8"))?;
+            if result.len() >= limit {
+                return Err(io::Error::other("目录项数量超过复核上限"));
+            }
             result.push((name.to_owned(), unsafe { (*entry).d_type }));
         }
         Ok(result)

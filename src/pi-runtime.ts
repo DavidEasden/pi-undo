@@ -393,8 +393,12 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		loadManifest: (manifestId) => store.loadManifest(manifestId, { immutable: true }),
 		planRestore: (current, target, scopePaths) => restore.plan(current, target, scopePaths),
-		prepareDurableRestore: (current, target, scopePaths) =>
-			restore.prepareDurableRestore(current, target, scopePaths),
+		prepareDurableRestore: async (current, target, scopePaths) => {
+			// 首次撤销后不要让可选的 redo 预制与尚未 COMMITTED 的事务争用磁盘。
+			await waitForFinalization();
+			checkOperation();
+			await restore.prepareDurableRestore(current, target, scopePaths);
+		},
 		applyRestore: (plan, target, operation) => restore.apply(plan, target, {
 			opId: operation.opId,
 			mutationJournal: journal.mutationJournal(operation.opId),

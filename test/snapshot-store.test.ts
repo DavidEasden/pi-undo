@@ -1404,6 +1404,24 @@ describe("SnapshotStore", () => {
 			.resolves.toBeUndefined();
 	});
 
+	it("小型平坦 tree 从完整表筛选作用域，范围内对象丢失仍由磁盘校验拒绝", async () => {
+		const workspace = await temporaryRoot("pi-undo-flat-");
+		const storeRoot = await temporaryRoot("pi-undo-store-");
+		await writeFixtureFile(workspace, "a", "一");
+		await writeFixtureFile(workspace, "ab", "二");
+		const git = new RecordingGitRunner();
+		const store = new SnapshotStore({ storeRoot, git });
+		const manifest = await store.capture(await new RootDiscovery().discover(workspace));
+		git.calls.length = 0;
+		const entries = await store.listTree(manifest.manifestId, ".", ["a"]);
+		expect(entries.map((entry) => entry.relativePath)).toEqual(["a"]);
+		expect(git.calls.filter((call) => call.args[0] === "ls-tree")).toHaveLength(0);
+		const oid = entries[0]!.blobId!;
+		const suffix = `/objects/${oid.slice(0, 2)}/${oid.slice(2)}`;
+		await rm(join(storeRoot, (await filesBelow(storeRoot)).find((path) => path.endsWith(suffix))!));
+		await expect(store.assertComplete(manifest.manifestId, ["a"])).rejects.toMatchObject({ code: "object_missing" });
+	});
+
 	it("批量 blob 读取与逐项读取保持内容和 path ownership 等价", async () => {
 		const workspace = await temporaryRoot("pi-undo-snapshot-");
 		const storeRoot = await temporaryRoot("pi-undo-store-");

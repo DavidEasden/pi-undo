@@ -568,6 +568,18 @@ describe("WorkspaceLock", () => {
 		expect(secondAcquired).toBe(true);
 	});
 
+	it("本实例交接会唤醒长间隔的等待者，但 release 前不能绕过磁盘租约", async () => {
+		const lock = new WorkspaceLock({ lockRoot: join(await temporaryRoot(), "locks"), retryMs: 5_000 });
+		const first = await lock.acquire("交接");
+		let acquired = false;
+		const next = lock.acquire("交接").then(async (lease) => { acquired = true; await lease.release(); });
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(acquired).toBe(false);
+		await first.release();
+		await vi.waitFor(() => expect(acquired).toBe(true), { timeout: 1_000 });
+		await next;
+	});
+
 	it("同一 workspace 在进程内严格串行", async () => {
 		const root = await temporaryRoot();
 		const firstLock = new WorkspaceLock({ lockRoot: join(root, "locks"), retryMs: 5 });

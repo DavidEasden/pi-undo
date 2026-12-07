@@ -738,50 +738,107 @@ fn record_leaf(leaves: &mut Option<Vec<String>>, name: String, kind: u8) {
     }
 }
 
-/// 仅从本次事件校验后的 cache 取叶子；不读取文件内容，也不跟随符号链接。
-/// 在复用 cache 前逐级复核叶子子树：FSEvents 可能尚未送达，不能仅凭「无事件」就返回旧 cache。
-///
-/// 只对 roots 及其后代执行 lstat（不 readdir），成本与子树目录数成正比；任一元数据变化即失败，
-/// 由调用方回退完整重扫。文件系统时间戳精度不足时（racy）预先判定不可信。
+/// 即使没有事件，也要复核所请求的子树。APFS 的近期时间戳不能独自证明目录项未变。
 pub(crate) fn verify_leaf_subtree(
     workspace: &Path,
     directories: &BTreeMap<String, CachedDirectory>,
     roots: &[String],
 ) -> Result<(), String> {
+    const MAX_DIRECTORIES: usize = 262_144;
+    if roots.is_empty() || roots.len() > 512 || roots.iter().any(|root| root.is_empty()
+        || !valid_directory_path(root) || root.split('/').any(|part| part.eq_ignore_ascii_case(".git"))) {
+        return Err("叶子扫描根无效".into());
+    }
     let workspace_dev = directories.get("").ok_or("叶子 cache 缺少 workspace 根")?.dev;
-    let mut pending: Vec<String> = roots.to_vec();
+    let mut pending = roots.to_vec();
     let mut seen = HashSet::new();
-    let mut checked = 0usize;
+    let mut checks = Vec::new();
     while let Some(path) = pending.pop() {
-        if !seen.insert(path.clone()) {
-            return Err("叶子子树重复".into());
+        let (name, directory) = directories.get_key_value(&path).ok_or("叶子子树目录不在 cache 中")?;
+        if !seen.insert(name.as_str()) || directory.dev != workspace_dev {
+            return Err("叶子子树重复或跨设备".into());
         }
-        checked += 1;
-        // 子树目录数超预算时宁可重扫；正常 ignored 树远低于该上限。
-        if checked > 262_144 {
+        if seen.len() + pending.len() + directory.children.len() > MAX_DIRECTORIES {
             return Err("叶子子树超过复核预算".into());
         }
-        let directory = directories.get(&path).ok_or("叶子子树目录不在 cache 中")?;
-        if directory.dev != workspace_dev {
-            return Err("跨设备子树需要重新枚举".into());
-        }
-        // racy 记录的 mtime/ctime 不足以证明内容未变。
-        if directory.racy {
-            return Err("叶子子树缓存处于 racy 窗口".into());
-        }
-        let absolute = if path.is_empty() {
-            workspace.to_path_buf()
+        if cfg!(target_os = "macos") {
+            checks.push((name, directory));
         } else {
-            workspace.join(&path)
-        };
-        let metadata = fs::symlink_metadata(&absolute).map_err(|error| error.to_string())?;
-        if !metadata.is_dir() || !metadata_matches(directory, &metadata) {
+            // Linux 保持逐目录复核和 racy 即时回退，不构造额外的整树工作列表。
+            verify_leaf_directory(workspace, name, directory)?;
+        }
+        pending.extend(directory.children.iter().map(|child| format!("{path}/{child}")));
+    }
+    let verify = |chunk: &[(&String, &CachedDirectory)]| -> Result<(), String> {
+        for &(path, directory) in chunk {
+            verify_leaf_directory(workspace, path, directory)?;
+        }
+        Ok(())
+    };
+    if checks.len() < 128 {
+        return verify(&checks);
+    }
+    // 宽目录最多八路核验，借用 cache；任何一路失败都先等在途句柄退出。
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = checks.chunks(checks.len().div_ceil(8))
+            .map(|chunk| scope.spawn(|| verify(chunk))).collect();
+        for handle in handles {
+            handle.join().map_err(|_| "叶子复核线程退出")??;
+        }
+        Ok(())
+    })
+}
+
+fn verify_leaf_directory(workspace: &Path, path: &str, cached: &CachedDirectory) -> Result<(), String> {
+    let absolute = workspace.join(path);
+    let verify_binding = || {
+        let metadata = fs::symlink_metadata(&absolute).map_err(|e| e.to_string())?;
+        if !metadata.is_dir() || !metadata_matches(cached, &metadata) {
             return Err(format!("叶子子树目录已变化：{path}"));
         }
-        pending.extend(directory.children.iter().map(|name| format!("{path}/{name}")));
+        Ok(())
+    };
+    if !cached.racy {
+        return verify_binding();
     }
-    Ok(())
+    if !cfg!(target_os = "macos") {
+        return Err("叶子子树缓存处于 racy 窗口".into());
+    }
+    // 在专用 O_NOFOLLOW 句柄上重新读取全部直接子项。未知类型、特殊文件、仓库标记均不猜测。
+    let expected_leaves = cached.leaves.as_ref().filter(|_| !cached.has_git).ok_or("特殊目录项需要重扫")?;
+    let dir = Directory::open(&absolute).map_err(|e| e.to_string())?;
+    let before = dir.file.metadata().map_err(|e| e.to_string())?;
+    if !metadata_matches(cached, &before) { return Err(format!("叶子子树目录已替换：{path}")); }
+    // dup 只推进本次专用句柄的偏移；保留原句柄至最终名字与身份复核完成。
+    let stream = Directory { file: dir.file.try_clone().map_err(|e| e.to_string())? };
+    let expected_count = expected_leaves.len() + cached.children.len();
+    let entries = stream.into_entries(expected_count).map_err(|e| e.to_string())?;
+    if entries.len() != expected_count {
+        return Err(format!("目录项数量已变化：{path}"));
+    }
+    let mut leaves = Vec::new();
+    let mut children = Vec::new();
+    for (name, kind) in entries {
+        match kind {
+            libc::DT_DIR => children.push(name),
+            libc::DT_REG | libc::DT_LNK => leaves.push(name),
+            _ => return Err("未知目录项类型需要重扫".into()),
+        }
+    }
+    if !same_names(children, &cached.children) || !same_names(leaves, expected_leaves) {
+        return Err(format!("目录项名字或类型已变化：{path}"));
+    }
+    verify_binding()
 }
+
+fn same_names(mut live: Vec<String>, cached: &[String]) -> bool {
+    if live == cached { return true; }
+    live.sort_unstable();
+    let mut expected: Vec<_> = cached.iter().collect();
+    expected.sort_unstable();
+    live.iter().eq(expected)
+}
+
 pub(crate) fn collect_leaves(
     directories: &BTreeMap<String, CachedDirectory>,
     roots: &[String],
@@ -1003,17 +1060,23 @@ mod tests {
     }
 
     #[test]
-    fn verify_leaf_subtree_rejects_racy_and_missing_directories() {
+    fn verify_leaf_subtree_checks_racy_names_types_and_missing_directories() {
         let root = crate::tests::fixture();
         fs::create_dir_all(root.join("deps/a")).unwrap();
         fs::write(root.join("deps/a/one"), "1").unwrap();
         let mut cache = verified_cache(&root);
         let roots = vec!["deps".to_string()];
 
-        // racy 记录的时间戳不足以证明内容未变。
+        // APFS 上实际读取名字与类型；模拟 inode/时间戳匹配但缓存漏记、错记的情况。
         cache.directories.get_mut("deps/a").unwrap().racy = true;
+        assert_eq!(verify_leaf_subtree(&root, &cache.directories, &roots).is_ok(), cfg!(target_os = "macos"));
+        cache.directories.get_mut("deps/a").unwrap().leaves = Some(vec!["另一个名字".into()]);
         assert!(verify_leaf_subtree(&root, &cache.directories, &roots).is_err());
-        cache.directories.get_mut("deps/a").unwrap().racy = false;
+        let a = cache.directories.get_mut("deps/a").unwrap();
+        a.leaves = Some(Vec::new());
+        a.children.push("one".into());
+        assert!(verify_leaf_directory(&root, "deps/a", a).is_err());
+        cache = verified_cache(&root);
 
         // 目录被移走后复核失败（不能凭旧 inode 认为子树仍在）。
         fs::rename(root.join("deps/a"), root.join("deps/b")).unwrap();
