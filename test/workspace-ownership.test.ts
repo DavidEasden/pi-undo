@@ -1,0 +1,99 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { checksum } from "../src/encoding.ts";
+import { WorkspaceLock } from "../src/workspace-lock.ts";
+import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
+
+let temp: string, workspace: string, registry: string;
+beforeEach(async () => {
+	temp = await realpath(await mkdtemp(join(tmpdir(), "pi-undo-ownership-")));
+	workspace = join(temp, "workspace");
+	registry = join(temp, "registry");
+	await mkdir(workspace);
+});
+afterEach(async () => { await rm(temp, { recursive: true, force: true }); });
+
+describe("持久工作区归属边界", () => {
+	it("子先父后、多层和同名前缀；新增较近的子根只扩大保护", async () => {
+		const deep = join(workspace, "src", "Café", "deep");
+		const sibling = join(workspace, "src", "other");
+		await Promise.all([mkdir(deep, { recursive: true }), mkdir(sibling, { recursive: true })]);
+		await Promise.all([WorkspaceOwnership.register(registry, deep), WorkspaceOwnership.register(registry, sibling)]);
+		const owner = await WorkspaceOwnership.register(registry, workspace);
+		const paths = [".", "src", "src/Café", "src/Cafe\u0301/DEEP/B", "src/other/x", "src/otherwise", "src/Café/local", "A"];
+		expect(await owner.ownedPaths(paths)).toEqual(["src/otherwise", "src/Café/local", "A"]);
+		const middle = await WorkspaceOwnership.register(registry, join(workspace, "src", "Café"));
+		expect(await middle.ownedPaths(["deep/x", "deeper", "local"])).toEqual(["deeper", "local"]);
+		expect(await owner.ownedPaths(paths)).toEqual(["src/otherwise", "A"]);
+		expect(await owner.isDisjointJournal(deep, ["."])).toBe(true);
+		expect(await middle.isDisjointJournal(workspace, ["src/Café-tool/x"])).toBe(true);
+		for (const path of [".", "src", "src/café/local"]) expect(await middle.isDisjointJournal(workspace, [path])).toBe(false);
+		expect(await middle.isDisjointJournal(join(temp, "unrelated"), ["A"])).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")("符号链接启动的子会话按真实目录登记，不把链接文本当成边界", async () => {
+		await mkdir(join(workspace, "real"));
+		await symlink(join(workspace, "real"), join(temp, "alias"));
+		await WorkspaceOwnership.register(registry, join(temp, "alias"));
+		const owner = await WorkspaceOwnership.register(registry, workspace);
+		expect(await owner.ownedPaths(["real/x", "reality/x"])).toEqual(["reality/x"]);
+	});
+
+	it("损坏或运行中丢失的索引不能退化为无子工作区；拒绝在工作区内存放登记数据", async () => {
+		const privateRoot = join(temp, "history");
+		const owner = await WorkspaceOwnership.register(registry, workspace, privateRoot);
+		const file = join(registry, `${checksum(workspace.normalize("NFC").toUpperCase().normalize("NFC"))}.json`);
+		await writeFile(file, JSON.stringify({ schemaVersion: 1, root: workspace, children: [] }));
+		await expect(owner.ownedPaths(["A"])).rejects.toThrow();
+		await expect(WorkspaceOwnership.register(registry, workspace)).rejects.toThrow();
+		await rm(file);
+		await expect(owner.ownedPaths(["A"])).rejects.toThrow();
+		await expect(WorkspaceOwnership.register(registry, workspace, privateRoot)).rejects.toThrow();
+		await expect(WorkspaceOwnership.register(join(temp, "new-registry"), workspace, privateRoot)).rejects.toThrow();
+		await expect(WorkspaceOwnership.register(join(workspace, "bad-registry"), workspace)).rejects.toThrow();
+	});
+
+	it("独立 Node 进程在父事务释放写入锁之前不能发布子工作区", async () => {
+		const child = join(workspace, "sub");
+		await mkdir(child);
+		const parent = await WorkspaceOwnership.register(registry, workspace);
+		const lock = new WorkspaceLock({ lockRoot: join(temp, "workspace-locks") });
+		const lease = await parent.acquireMutationLock(lock);
+		const script = `
+			import { WorkspaceOwnership } from ${JSON.stringify(new URL("../src/workspace-ownership.ts", import.meta.url).href)};
+			import { WorkspaceLock } from ${JSON.stringify(new URL("../src/workspace-lock.ts", import.meta.url).href)};
+			const acquire = WorkspaceLock.prototype.acquire;
+			WorkspaceLock.prototype.acquire = function (root) {
+				if (root === ${JSON.stringify(workspace.normalize("NFC").toUpperCase().normalize("NFC"))}) process.send("waiting");
+				return acquire.call(this, root);
+			};
+			await WorkspaceOwnership.register(${JSON.stringify(registry)}, ${JSON.stringify(child)});
+			process.disconnect();
+		`;
+		const worker = spawn(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", script], {
+			stdio: ["ignore", "ignore", "pipe", "ipc"],
+		});
+		let stderr = "";
+		worker.stderr!.on("data", (chunk) => { stderr += chunk; });
+		const closed = once(worker, "close");
+		let released = false;
+		try {
+			const signal = await Promise.race([once(worker, "message"), closed.then(() => { throw new Error(stderr || "子进程意外退出"); })]);
+			expect(signal[0]).toBe("waiting");
+			expect(await parent.ownedPaths(["sub/B", "A"])).toEqual(["sub/B", "A"]);
+			await lease.release();
+			released = true;
+			expect((await closed)[0], stderr).toBe(0);
+			expect(await parent.ownedPaths(["sub/B", "A"])).toEqual(["A"]);
+		} finally {
+			if (!released) await lease.release();
+			if (worker.exitCode === null && worker.signalCode === null) worker.kill();
+			await closed;
+		}
+	});
+});

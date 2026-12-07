@@ -9,6 +9,8 @@ export interface JournalRecoveryDependencies {
 	readonly workspaceIdentity: string;
 	readonly getLogicalLeafId: () => string | null;
 	readonly loadPending: () => Promise<readonly PendingJournal[]>;
+	/** 检查旧事务的整份作用域，不拆分 WAL 或重放已经交给子工作区的路径。 */
+	readonly ownedPaths?: (paths: readonly string[]) => Promise<readonly string[]>;
 	/** 仅允许严格证明无工作区 mutation 的 foreign PREPARED 空事务被忽略。 */
 	readonly assessForeignTransaction?: (journal: PendingJournal) => Promise<boolean>;
 	/** 判断 transaction 是否已被完全补偿（mutation 全部 CLEANED 且净效果回到操作前状态），可直接 settle。 */
@@ -74,6 +76,16 @@ export class JournalRecovery {
 
 		for (const journal of pending) {
 			const identityError = this.identityError(journal);
+			if (identityError !== "workspace_identity_mismatch" && this.dependencies.ownedPaths !== undefined) {
+				const paths = journal.descriptor.scopePaths;
+				try {
+					if ((await this.dependencies.ownedPaths(paths)).length !== paths.length) {
+						return { kind: "locked", operations: recovered, reason: "nested_workspace_conflict", opId: journal.descriptor.opId };
+					}
+				} catch {
+					return { kind: "locked", operations: recovered, reason: "workspace_ownership_unavailable", opId: journal.descriptor.opId };
+				}
+			}
 			if (identityError !== "workspace_identity_mismatch" && journal.preserveCurrent === true) {
 				const result = await this.preserveStale(journal, "preserve_current_pending");
 				if (result.kind === "locked") return { ...result, operations: recovered };

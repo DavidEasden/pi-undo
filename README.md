@@ -41,6 +41,14 @@ PI_UNDO_SNAPSHOT_BACKEND=files pi
 - **存储与权限**：文件对象与清单位于 `<sessionDir>/.pi-undo/files-v1/`，同一工作区内按内容去重。完整捕获会读取所有可见文件；如果项目包含大量未忽略的大文件，应按实际工作负载比较两种后端。普通文件单个上限 256 MiB，不支持的特殊文件或 POSIX 特殊权限位会使捕获失败，不会静默漏记。POSIX 普通 rwx 位会保留，不把 `0600` 放宽到 `0644`；不备份所有者、ACL 或扩展属性。
 - **历史兼容**：后端按会话固定。重开已有文件会话无需再设变量；老的 Git 会话不迁移、不改写。要恢复老会话，取消该变量或指定 `PI_UNDO_SNAPSHOT_BACKEND=git`。两种后端共用事务目录，遇到另一后端尚未完成的事务，请在原会话运行 `/undo-recover`。
 
+### 父目录和子目录分别运行 Pi
+
+**文件撤销按独立工作区目录划界，不按 Git 仓库或工具名称划界。** 例如在 `project/` 和 `project/sub/` 分别启动启用本版扩展的 Pi：父会话改 `project/A`，子会话改 `project/sub/B`。即使子会话的写入发生在父会话输入和结算之间，父 `/undo` 也只撤 A，父 `/redo` 只重做 A；B 和子会话的历史均不动。子目录不需要是 Git 仓库，两端也不必使用同一种后端。
+
+- **启用和持久性**：两端升级并重启 Pi，使用同一个 Pi 配置目录即可；不需要改 `.gitignore`，父子谁先启动都可以。子工作区的规范路径登记在 `<Pi 配置目录>/pi-undo-workspaces-v1/`，它与快照存储都必须在工作区外。**关闭子会话不交还目录**，否则父会话重启后的旧历史可能重新覆盖 B。请把登记数据和会话快照一起保留，不要删除登记来强制撤回。
+- **边界的含义**：登记后，整个 `sub/` 及可能替换它的祖先目录都不再由父会话撤销。父工具仍可写入 `sub/`，但这些路径不会计入新的父检查点；请在子会话中发起需要独立撤销的修改。这不是工具沙箱、逐行合并或逐进程写入溯源，也不保证父快照不读取子目录。未在子目录独立启动 Pi 时，原来的撤销范围不变；`pi-subagents` 的托管子进程不是这里的独立会话。
+- **旧历史**：旧检查点格式不迁移。如果旧父检查点涉及后来独立的子目录，`/undo` 和 `/redo` 返回 `nested_workspace_conflict`，不改文件、不移动会话，也不假装完成部分撤销。原生 `/tree` 只对仍归父工作区的路径规划恢复。若已有未完成的旧事务涉及子目录，会保留现场和恢复材料，不自动拆分或重放；建议在开启独立子会话前先处理已有的恢复提示。
+
 ### Native Rust Acceleration
 
 pi-undo includes a cross-platform native Rust helper (`pi-undo-fs`) to accelerate filesystem operations. The published package contains these six precompiled binaries:

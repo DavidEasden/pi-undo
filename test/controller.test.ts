@@ -1965,6 +1965,28 @@ describe("UndoController", () => {
 	});
 
 
+	it("可信文件事件跨越子工作区边界时不能裁剪后冒充完整增量证明", async () => {
+		const captureScoped = vi.fn(async () => manifest("c"));
+		const paths = ["A", "sub/B"];
+		const deps = dependencies({
+			changeCursor: () => ({ sequence: 7, instance: "helper-test" }),
+			probeChanges: async () => ({ files: paths, directories: [], trusted: true }),
+			captureScoped,
+			changedPaths: async () => paths,
+			ownedPaths: async (all) => all.filter((path) => !path.startsWith("sub/")),
+		});
+		const controller = new UndoControllerImpl(deps);
+		try {
+			await controller.prepareInput("跨边界事件", { streaming: false });
+			await controller.beforeAgentStart();
+			await controller.agentSettled();
+			const cp = controller.listCheckpoints().at(-1)!;
+			expect(cp.changedPaths).toEqual(["A"]);
+			expect(isCheckpointAfterPending(cp)).toBe(false);
+			expect(captureScoped).not.toHaveBeenCalled();
+		} finally { await controller.dispose(); }
+	});
+
 	it("文件级可信变更复用输入 baseline 的 topology 做作用域捕获", async () => {
 		const captureScoped = vi.fn(async (scope: readonly string[], fingerprint: string) => {
 			expect(scope).toEqual(["file.txt"]);

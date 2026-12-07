@@ -19,6 +19,7 @@ export type ResultCode =
 	| "operation_timeout"
 	| "capture_failed"
 	| "restore_failed_safe"
+	| "nested_workspace_conflict"
 	| "partial_restore"
 	| "recovery_required"
 	| "history_paused"

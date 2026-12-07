@@ -144,6 +144,26 @@ export class JournalStore {
 		return result;
 	}
 
+	/** 不相交的父子事务只有在计划、已有 WAL 和 pack 都能证明作用域时才可交给另一个工作区。 */
+	async hasBoundMutationScope(pending: PendingJournal): Promise<boolean> {
+		const { descriptor, plan } = pending;
+		if (!isRecord(plan) || plan.currentManifestId !== descriptor.rollbackManifestId ||
+			plan.targetManifestId !== descriptor.targetManifestId || !Array.isArray(plan.deletePaths) ||
+			!Array.isArray(plan.writePaths) || plan.planDigest !== descriptor.planDigest) return false;
+		try {
+			const { planDigest, ...payload } = plan;
+			if (checksum(canonicalJson(payload)) !== planDigest) return false;
+			const paths = [...plan.deletePaths, ...plan.writePaths];
+			const scope = new Set(descriptor.scopePaths);
+			if (!paths.every((path) => typeof path === "string" && scope.has(path)) ||
+				canonicalJson(plan.scopePaths ?? [...new Set(paths)].sort()) !== canonicalJson(descriptor.scopePaths)) return false;
+			const mutations = this.mutationJournal(descriptor.opId);
+			if ((await mutations.load()).some((record) => !scope.has(record.path))) return false;
+			return !await hasDurablePack(mutations) ||
+				(await loadDurablePack(mutations, descriptor.planDigest, true)).paths().every((path) => scope.has(path));
+		} catch { return false; }
+	}
+
 	/**
 	 * 判断 foreign PREPARED transaction 是否是严格意义上的 session-only 空操作。
 	 * 这是纯只读检查；任何目录、控制文件或 plan 证据不确定时都返回 false。

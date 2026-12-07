@@ -31,7 +31,9 @@ export interface ControllerDependencies {
 	readonly abortAgent: () => Promise<void>;
 	readonly waitForIdle: (deadlineMs: number) => Promise<boolean>;
 	readonly getLogicalLeafId: () => string | null;
-	readonly acquireWorkspaceLock: () => Promise<{ release(): Promise<void> }>;
+	readonly acquireWorkspaceLock: (forMutation?: boolean) => Promise<{ release(): Promise<void> }>;
+	/** 排除独立子工作区、其中的路径以及能替换子根的祖先目录。 */
+	readonly ownedPaths?: (paths: readonly string[]) => Promise<readonly string[]>;
 	readonly findUserEntryAfter: (startEntryId: string) => string | null;
 	readonly resolveSessionTarget: (action: "undo" | "redo", checkpoint: CheckpointRecord) => string | null;
 	readonly navigateSession: (action: "undo" | "redo", checkpoint: CheckpointRecord) => Promise<{
@@ -164,6 +166,7 @@ export interface SettlementDiagnostic {
 	readonly durationMs: number;
 	readonly timings: readonly OperationTiming[];
 	readonly changedFiles?: number;
+	readonly skippedNestedPaths?: number;
 	readonly failureStage?: string;
 	readonly failureName?: string;
 	readonly failureCode?: string;
@@ -788,6 +791,7 @@ export class UndoControllerImpl implements UndoController {
 		let failureName: string | undefined;
 		let failureCode: string | undefined;
 		let changedFiles: number | undefined;
+		let skippedNestedPaths = 0;
 		let fastPath: SettlementDiagnostic["fastPath"];
 		let outcome: SettlementDiagnostic["outcome"] = "failed";
 		const measure = async <T>(phase: string, operation: () => Promise<T>): Promise<T> => {
@@ -827,6 +831,9 @@ export class UndoControllerImpl implements UndoController {
 					scopedFiles = [...new Set(probe!.files)].sort();
 				}
 				if (scopedFiles !== undefined && (scopedFiles.length === 0 || scopedFiles.length > MAX_SCOPED_SETTLE_PATHS)) scopedFiles = undefined;
+				// 事件跨越归属边界时，裁剪后的 scope 不能证明完整 after；改用完整捕获后再筛选。
+				if (scopedFiles !== undefined && this.dependencies.ownedPaths !== undefined &&
+					(await this.dependencies.ownedPaths(scopedFiles)).length !== scopedFiles.length) scopedFiles = undefined;
 			}
 			let after: SnapshotManifest | undefined;
 			let changedPaths: readonly string[] = [];
@@ -860,6 +867,11 @@ export class UndoControllerImpl implements UndoController {
 				failureStage = "settled.changedPaths";
 				changedPaths = await measure("settled.changedPaths", () =>
 					this.dependencies.changedPaths(staged.before, after!));
+				if (changedPaths.length > 0 && this.dependencies.ownedPaths !== undefined) {
+					const owned = await this.dependencies.ownedPaths(changedPaths);
+					skippedNestedPaths = changedPaths.length - owned.length;
+					changedPaths = owned;
+				}
 			}
 			changedFiles = changedPaths.length;
 			const endLeafId = this.dependencies.getLogicalLeafId() ?? staged.startEntryId;
@@ -895,6 +907,7 @@ export class UndoControllerImpl implements UndoController {
 				durationMs: Math.round(performance.now() - startedAt),
 				timings: phaseTimings,
 				...(changedFiles === undefined ? {} : { changedFiles }),
+				...(skippedNestedPaths === 0 ? {} : { skippedNestedPaths }),
 				...(fastPath === undefined ? {} : { fastPath }),
 				...(outcome === "failed" ? { failureStage, failureName, ...(failureCode === undefined ? {} : { failureCode }) } : {}),
 				...(captureDiagnostics.length === 0 ? {} : { captures: captureDiagnostics }),
@@ -964,7 +977,7 @@ export class UndoControllerImpl implements UndoController {
 			// 后台物化任务会持有 workspace lock；先等它结束，再进入树导航事务。
 			await this.awaitAllPendingAfter();
 			checkOperation();
-			lease = await this.dependencies.acquireWorkspaceLock();
+			lease = await this.dependencies.acquireWorkspaceLock(true);
 			const rollback = await this.dependencies.capture();
 			checkOperation();
 			const targetState = await this.dependencies.resolveTreeTarget(event.targetLeafId);
@@ -1180,7 +1193,7 @@ export class UndoControllerImpl implements UndoController {
 					this.awaitPendingAfter(checkpoint.checkpointId));
 			}
 			try {
-				lease = await profile.measure("lock", () => this.dependencies.acquireWorkspaceLock());
+				lease = await profile.measure("lock", () => this.dependencies.acquireWorkspaceLock(true));
 			} catch (error) {
 				if (operationFailure(error) !== undefined || isUnconfirmedExit(error)) throw error;
 				return done({ code: "busy", changedFiles: 0 });
@@ -1188,6 +1201,12 @@ export class UndoControllerImpl implements UndoController {
 			if (checkpoint.changedPaths.length === 0) {
 				const result = await this.runSessionOnlyOperation(action, checkpoint, targetManifestId, profile);
 				return done(this.advanceHistory(action, checkpoint, result));
+			}
+			// 旧检查点可能先于子会话登记。不能悄悄做半次撤回，也不能提前移动游标。
+			if (this.dependencies.ownedPaths !== undefined &&
+				(await this.dependencies.ownedPaths(checkpoint.changedPaths)).length !== checkpoint.changedPaths.length) {
+				return done({ code: "nested_workspace_conflict", changedFiles: 0,
+					message: "该检查点涉及已独立管理的子目录；未修改文件或移动会话" });
 			}
 			const restoreTargetManifestId = targetManifestId ?? (
 				action === "undo" ? checkpoint.beforeManifestId : checkpoint.afterManifestId

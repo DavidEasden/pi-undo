@@ -20,7 +20,10 @@ const temporaryRoots: string[] = [];
 const runtimes: Awaited<ReturnType<typeof createRuntime>>[] = [];
 
 async function createPiUndoRuntime(...args: Parameters<typeof createRuntime>) {
-	const runtime = await createRuntime(...args);
+	const [context, pi, options] = args;
+	const runtime = await createRuntime(context, pi, {
+		...options, workspaceRegistryDir: join(context.sessionManager.getSessionDir(), "test-workspaces"),
+	});
 	runtimes.push(runtime);
 	return runtime;
 }

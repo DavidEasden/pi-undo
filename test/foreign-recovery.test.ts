@@ -95,7 +95,7 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 	};
 	let active: Awaited<ReturnType<typeof createPiUndoRuntime>>;
 	createPiUndoExtension(async (ctx, api, options) => {
-		active = await createPiUndoRuntime(ctx, api, options);
+		active = await createPiUndoRuntime(ctx, api, { ...options, workspaceRegistryDir: join(root, "test-workspaces") });
 		runtimes.push(active);
 		return active;
 	})(pi as any);
@@ -208,7 +208,7 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 				...manager, getSessionFile: () => ownerFile, getHeader: () => owner, getSessionId: () => owner.id,
 				getEntries: () => ownerEntries, getEntry: (id: string) => ownerEntries.find((entry) => entry.id === id),
 				getLeafId: () => ownerEntries.at(-1)?.id ?? null,
-			} } as any, pi as any);
+			} } as any, pi as any, { workspaceRegistryDir: join(root, "test-workspaces") });
 			runtimes.push(runtime);
 			return runtime;
 		},
