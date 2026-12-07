@@ -9,6 +9,7 @@ import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import { GitRunner } from "../src/git-runner.ts";
 import { NativeSmallObjectPublisher } from "../src/native-small-objects.ts";
+import { createOperationScope, runWithOperationContext } from "../src/operation-context.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { bindSnapshotBackend } from "../src/snapshot-backend.ts";
@@ -280,6 +281,86 @@ describe("文件快照后端", () => {
 		expect((await engine.apply(plan, before)).code).toBe("restore_failed_safe");
 		expect((await lstat(join(cwd, "a"))).mode & 0o777).toBe(0o600);
 		expect(await readFile(join(cwd, "a"), "utf8")).toBe("新");
+	});
+
+	it("同批同清单只读取一次树，不混清单、成员错误或内容副本", async () => {
+		const { cwd, topology, store } = await fixture();
+		await fixtureFile(cwd, "a", "A");
+		await fixtureFile(cwd, "b", "B");
+		const first = await store.capture(topology);
+		await fixtureFile(cwd, "a", "C");
+		const second = await store.capture(topology);
+		const load = vi.spyOn(store, "loadManifest");
+		const one = () => store.readBlob(first.manifestId, ".", checksum("A"), "a");
+		const [a, copy, c, bad] = await Promise.all([
+			one(), one(), store.readBlob(second.manifestId, ".", checksum("C"), "a"),
+			store.readBlob(first.manifestId, ".", checksum("A"), "b").catch((err) => err),
+		]);
+		expect(bad).toMatchObject({ code: "object_missing" });
+		expect([a, copy, c].map((v) => Buffer.from(v).toString())).toEqual(["A", "A", "C"]);
+		a.fill(0); expect(Buffer.from(copy).toString()).toBe("A");
+		expect(load.mock.calls.map(([id]) => id).sort()).toEqual([first.manifestId, second.manifestId].sort());
+		await one();
+		expect(load).toHaveBeenCalledTimes(3);
+	});
+
+	it("已经开始读盘时后来请求须核验新的磁盘状态，失败不会污染下一批", async () => {
+		const { cwd, privateRoot, topology, store } = await fixture();
+		await fixtureFile(cwd, "a", "A");
+		const m = await store.capture(topology);
+		const stores = join(privateRoot, "files-v1", "stores");
+		const path = join(stores, (await readdir(stores))[0]!, "manifests", m.manifestId + ".json");
+		const bytes = await readFile(path), original = store.loadManifest.bind(store);
+		let release!: () => void, enter!: () => void;
+		const gate = new Promise<void>((done) => { release = done; });
+		const entered = new Promise<void>((done) => { enter = done; });
+		const load = vi.spyOn(store, "loadManifest").mockImplementationOnce(async (...args) => {
+			const result = await original(...args); enter(); await gate; return result;
+		});
+		const read = () => store.readBlob(m.manifestId, ".", checksum("A"), "a");
+		const first = read();
+		try {
+			await entered;
+			await writeFile(path, Buffer.alloc(bytes.length, 32));
+			const late = read().catch((err) => err);
+			await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+			expect(await late).toMatchObject({ code: "manifest_invalid" });
+		} finally { release(); await first; }
+		await writeFile(path, bytes);
+		expect(Buffer.from(await read()).toString()).toBe("A");
+	});
+
+	it("同清单的另一取消域不继承首个请求的取消", async () => {
+		const { cwd, topology, store } = await fixture();
+		await fixtureFile(cwd, "a", "A");
+		const m = await store.capture(topology), cancelled = createOperationScope(), active = createOperationScope();
+		const read = () => store.readBlob(m.manifestId, ".", checksum("A"), "a");
+		try {
+			const batch = Promise.allSettled([runWithOperationContext(cancelled.context, read), runWithOperationContext(active.context, read)]);
+			cancelled.cancel();
+			const [bad, good] = await batch;
+			expect(bad).toMatchObject({ status: "rejected", reason: { code: "operation_cancelled" } });
+			expect(good).toEqual({ status: "fulfilled", value: new Uint8Array(Buffer.from("A")) });
+		} finally { cancelled.dispose(); active.dispose(); }
+	});
+
+	it("热基线、重启和独立批次都不能复用损坏或缺失的 blob", async () => {
+		const { cwd, privateRoot, topology, store, discovery } = await fixture();
+		const names = Array.from({ length: 32 }, (_, i) => "f" + i);
+		await Promise.all(names.map((p) => fixtureFile(cwd, p, p)));
+		const m = await store.capture(topology), stores = join(privateRoot, "files-v1", "stores");
+		const diskPath = join(stores, (await readdir(stores))[0]!, "blobs", checksum("f0"));
+		const readAll = (s: FilesystemSnapshotStore) => Promise.allSettled(names.map((p) => s.readBlob(m.manifestId, ".", checksum(p), p)));
+		expect((await readAll(store)).every((r) => r.status === "fulfilled")).toBe(true);
+		await writeFile(diskPath, "!!");
+		await expect(store.captureBaseline(topology, m)).rejects.toThrow("摘要不匹配");
+		const restarted = new FilesystemSnapshotStore(privateRoot, discovery);
+		const [bad, ...others] = await readAll(restarted);
+		expect(bad).toMatchObject({ status: "rejected", reason: { code: "object_missing" } });
+		expect(others.every((r) => r.status === "fulfilled")).toBe(true);
+		await rm(diskPath);
+		await expect(restarted.assertComplete(m.manifestId)).rejects.toThrow();
+		await expect(restarted.readBlob(m.manifestId, ".", checksum("f0"), "f0")).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
 	it("读取按清单、根、路径和摘要绑定，缓存不能掩盖同长度对象或树损坏", async () => {

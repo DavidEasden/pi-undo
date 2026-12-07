@@ -7,7 +7,7 @@ import { canonicalJson, checksum } from "./encoding.ts";
 import type { MutationJournal } from "./mutation-journal.ts";
 import { checkOperation } from "./operation-context.ts";
 import { assertNoSymlinkEscape, relativeSafePath } from "./path-safety.ts";
-import { fingerprintAbsent, fingerprintBytes, fingerprintFile, fingerprintLeaf, fingerprintSymlink } from "./quarantine.ts";
+import { fingerprintAbsent, fingerprintFile, fingerprintFileDigest, fingerprintLeaf, fingerprintSymlink } from "./quarantine.ts";
 
 const PACK_FILE = "durable-pack-v1.bin";
 const MAGIC = Buffer.from("PIUNDO-PACK-V1\0", "ascii");
@@ -176,7 +176,8 @@ export async function createDurablePack(
 	const planDigest = input.planDigest;
 	if (opId !== journal.operationId) throw new Error("durable pack opId 与 mutation journal 不匹配");
 	assertDigest(planDigest, "planDigest");
-	const entries = canonicalEntries(input.entries, true, input.payloadOwnership ?? "copy");
+	const payloadChecksums = new Map<DurableLeafInput, string>();
+	const entries = canonicalEntries(input.entries, payloadChecksums, input.payloadOwnership ?? "copy");
 	reportDurablePackTiming(options, "pack.validate", validationStarted);
 	const encodingStarted = performance.now();
 	const payloads: Buffer[] = [];
@@ -199,7 +200,7 @@ export async function createDurablePack(
 				mode: variant.mode,
 				offset,
 				length: bytes.length,
-				dataChecksum: checksum(bytes),
+				dataChecksum: payloadChecksums.get(variant)!,
 			};
 			offset += bytes.length;
 			return header;
@@ -319,7 +320,8 @@ export async function loadDurablePack(
 			const semanticFingerprint = leaf.kind === "absent"
 				? fingerprintAbsent(entry.path)
 				: leaf.kind === "file"
-					? fingerprintBytes(entry.path, leaf.bytes, leaf.mode)
+					// 本次从磁盘读回的 content 已与 dataChecksum 匹配；组合语义指纹无需再次扫描 payload。
+					? fingerprintFileDigest(entry.path, variant.dataChecksum!, leaf.mode)
 					: fingerprintSymlink(entry.path, leaf.linkText);
 			if (semanticFingerprint !== leaf.fingerprint) {
 				throw new Error(`durable pack semantic fingerprint 不匹配：${entry.path}`);
@@ -491,7 +493,7 @@ async function assertSameFileIdentity(original: string, artifact: string, logica
 
 function canonicalEntries(
 	entries: readonly DurablePackEntryInput[],
-	validateSemanticFingerprints = true,
+	payloadChecksums?: Map<DurableLeafInput, string>,
 	payloadOwnership: "copy" | "transfer" = "copy",
 ): DurablePackEntryInput[] {
 	const sorted = [...entries].sort((left, right) => left.path.localeCompare(right.path));
@@ -519,12 +521,17 @@ function canonicalEntries(
 			if (variant.kind === "file" && (variant.mode !== 0o644 && variant.mode !== 0o755)) {
 				throw new Error("durable pack file mode 无效");
 			}
-			const semanticFingerprint = variant.kind === "absent"
-				? fingerprintAbsent(entry.path)
-				: variant.kind === "file"
-					? fingerprintBytes(entry.path, variant.bytes, variant.mode)
-					: fingerprintSymlink(entry.path, variant.linkText);
-			if (validateSemanticFingerprints && semanticFingerprint !== variant.fingerprint) {
+			// 解析头时这里只核验结构；真正的内容与语义指纹在读完磁盘 payload 后核对。
+			if (payloadChecksums === undefined) continue;
+			let semanticFingerprint: string;
+			if (variant.kind === "file") {
+				const digest = checksum(variant.bytes);
+				payloadChecksums.set(variant, digest);
+				semanticFingerprint = fingerprintFileDigest(entry.path, digest, variant.mode);
+			} else {
+				semanticFingerprint = variant.kind === "absent" ? fingerprintAbsent(entry.path) : fingerprintSymlink(entry.path, variant.linkText);
+			}
+			if (semanticFingerprint !== variant.fingerprint) {
 				throw new Error(`durable pack semantic fingerprint 不匹配：${entry.path}`);
 			}
 		}
@@ -601,7 +608,7 @@ function assertPackHeader(value: unknown): PackHeader {
 			if (variant.kind === "symlink") return { kind: "symlink", fingerprint: variant.fingerprint, linkText: variant.linkText! };
 			return { kind: "absent", fingerprint: variant.fingerprint };
 		}),
-	})), false);
+	})));
 	return { ...payload, checksum: record.checksum };
 }
 

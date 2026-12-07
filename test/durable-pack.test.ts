@@ -2,14 +2,15 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	createDurablePack,
 	durablePackPath,
 	loadDurablePack,
 } from "../src/durable-pack.ts";
-import { checksum } from "../src/encoding.ts";
+import * as encoding from "../src/encoding.ts";
+import { canonicalJson, checksum } from "../src/encoding.ts";
 import { MutationJournal } from "../src/mutation-journal.ts";
 import { fingerprintAbsent, fingerprintBytes, fingerprintSymlink } from "../src/quarantine.ts";
 
@@ -123,6 +124,44 @@ describe("DurablePack", () => {
 		bytes[bytes.length - 1] ^= 0xff;
 		await writeFile(path, bytes);
 		await expect(loadDurablePack(journal, planDigest)).rejects.toThrow("payload checksum");
+	});
+
+	it("本次生成与本次从磁盘加载各算一次正文 SHA-256，不沿用上一次的结果", async () => {
+		const { journal } = await fixture();
+		const bytes = Buffer.from("不重复扫描的独有正文"), fingerprint = fingerprintBytes("a", bytes, 0o644);
+		const spy = vi.spyOn(encoding, "checksum");
+		const contentCalls = () => spy.mock.calls.filter(([v]) => typeof v !== "string" && bytes.equals(v)).length;
+		try {
+			await createDurablePack(journal, { opId: journal.operationId, planDigest: "b".repeat(64), entries: [{
+				path: "a", sourceArtifact: ".pi-undo-q2-11111111111111111111111111111111-source", targetArtifact: null,
+				sourceFingerprint: fingerprint, targetFingerprint: fingerprint,
+				variants: [{ kind: "file", fingerprint, bytes, mode: 0o644 }],
+			}] });
+			expect(contentCalls()).toBe(1);
+			spy.mockClear();
+			const loaded = await loadDurablePack(journal);
+			expect(contentCalls()).toBe(1);
+			expect(loaded.leaf("a", fingerprint)).toMatchObject({ kind: "file", bytes: new Uint8Array(bytes) });
+		} finally { spy.mockRestore(); }
+	});
+
+	it.each(["路径", "权限"])("旧 v1 包即使正文和新头的摘要都正确，仍拒绝变更%s后的错误语义指纹", async (change) => {
+		const { journal } = await fixture();
+		const old = await readFile(new URL("./fixtures/durable-pack-v1.bin", import.meta.url));
+		const magic = Buffer.from("PIUNDO-PACK-V1\0", "ascii"), begin = magic.length + 4;
+		const end = begin + old.readUInt32BE(magic.length);
+		const { checksum: oldChecksum, ...header } = JSON.parse(old.subarray(begin, end).toString("utf8"));
+		expect(checksum(canonicalJson(header))).toBe(oldChecksum);
+		const entry = header.entries.find((e: { path: string }) => e.path === "value.txt");
+		if (change === "路径") entry.path = "other.txt";
+		else {
+			const file = entry.variants.find((v: { kind: string }) => v.kind === "file");
+			file.mode = file.mode === 0o644 ? 0o755 : 0o644;
+		}
+		const encoded = Buffer.from(canonicalJson({ ...header, checksum: checksum(canonicalJson(header)) }));
+		const len = Buffer.alloc(4); len.writeUInt32BE(encoded.length);
+		await writeFile(durablePackPath(journal), Buffer.concat([magic, len, encoded, old.subarray(end)]));
+		await expect(loadDurablePack(journal)).rejects.toThrow("semantic fingerprint");
 	});
 
 	it("拒绝重复路径、重复 fingerprint 与缺失 target variant", async () => {

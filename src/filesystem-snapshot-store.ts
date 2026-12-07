@@ -7,7 +7,7 @@ import { canonicalJson, checksum, ignoredPresentClosure, topologyFingerprint } f
 import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, readWorkspaceLeaf, safeFilePath, scanFileWorkspace } from "./filesystem-workspace.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import { NativeSmallObjectPublisher } from "./native-small-objects.ts";
-import { allCompleted, checkOperation } from "./operation-context.ts";
+import { allCompleted, checkOperation, currentOperationContext, type OperationContext } from "./operation-context.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import type { RootTopology } from "./root-discovery.ts";
 import {
@@ -16,6 +16,12 @@ import {
 } from "./snapshot-store.ts";
 
 type FileLeaf = Omit<RestorePath, "rootHash" | "kind" | "blobId"> & { kind: "file" | "symlink"; blobId: string };
+interface BlobTree {
+	readonly cwd: string;
+	readonly directory: string;
+	readonly byPath: ReadonlyMap<string, FileLeaf>;
+	readonly byId: ReadonlyMap<string, FileLeaf>;
+}
 const DIGEST = /^[a-f0-9]{64}$/;
 const FILE_IO = 4;
 // 每次最多暂存一批独有内容；大文件直接落盘，满批后等它退出再继续收集。
@@ -23,8 +29,17 @@ const BUFFERED_BLOB_BYTES = 4 * 1024 * 1024;
 const BUFFERED_BLOB_COUNT = 128;
 const BUFFERED_PUBLISH_IO = 16;
 const GROUP_SYNC_MIN_OBJECTS = 32;
+const SMALL_OBJECT_READ_IO = 16;
+const SMALL_OBJECT_READ_BYTES = 64 * 1024;
 
 function fail(message: string): never { throw new SnapshotStoreError("object_missing", message); }
+
+/** 仅提高小对象批次的并发；混有大文件时保留原上限，不扩大大块 Buffer 的在途预算。 */
+function objectReadConcurrency(sizes: ReadonlyMap<string, number>): number {
+	if (sizes.size < SMALL_OBJECT_READ_IO) return FILE_IO;
+	for (const size of sizes.values()) if (size > SMALL_OBJECT_READ_BYTES) return FILE_IO;
+	return SMALL_OBJECT_READ_IO;
+}
 
 function fileRoot(manifest: SnapshotManifest): SnapshotRoot & { treeId: string } {
 	const root = manifest.roots[0];
@@ -88,6 +103,7 @@ async function publishObject(directory: string, id: string, bytes: Buffer): Prom
 export class FilesystemSnapshotStore extends SnapshotStore {
 	override readonly exactFileModes = process.platform !== "win32";
 	private readonly smallObjects = new NativeSmallObjectPublisher();
+	private readonly pendingBlobTrees = new Map<OperationContext | undefined, Map<ManifestId, Promise<BlobTree>>>();
 
 	constructor(private readonly privateRoot: string, private readonly workspace: FilesystemDiscovery) {
 		super({ storeRoot: join(privateRoot, "files-v1"), discovery: workspace });
@@ -320,6 +336,31 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		return { manifest, root, directory, leaves };
 	}
 
+	private async indexedBlobTree(id: ManifestId): Promise<BlobTree> {
+		const { manifest, directory, leaves } = await this.tree(id);
+		const byPath = new Map<string, FileLeaf>(), byId = new Map<string, FileLeaf>();
+		for (const leaf of leaves) { byPath.set(leaf.relativePath, leaf); byId.set(leaf.blobId, leaf); }
+		return { cwd: manifest.workspaceIdentity, directory, byPath, byId };
+	}
+
+	/** 只合并磁盘读取尚未开始的请求。读前摘队，不把前一批完成或在途的证明交给后来者。 */
+	private nextBlobTree(id: ManifestId): Promise<BlobTree> {
+		checkOperation();
+		const context = currentOperationContext();
+		const batch = this.pendingBlobTrees.get(context) ?? new Map<ManifestId, Promise<BlobTree>>();
+		const previous = batch.get(id);
+		if (previous) return previous;
+		this.pendingBlobTrees.set(context, batch);
+		const pending = new Promise<void>((done) => setImmediate(done)).then(() => {
+			batch.delete(id);
+			if (!batch.size) this.pendingBlobTrees.delete(context);
+			checkOperation();
+			return this.indexedBlobTree(id);
+		});
+		batch.set(id, pending);
+		return pending;
+	}
+
 	override async assertComplete(id: ManifestId, scopePaths?: readonly string[]): Promise<void> {
 		const { manifest, directory, leaves } = await this.tree(id);
 		const selection = new FileScope(manifest.workspaceIdentity, scopePaths);
@@ -328,7 +369,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			if (selected.has(leaf.blobId) && selected.get(leaf.blobId) !== leaf.size) fail("重复对象大小不一致");
 			selected.set(leaf.blobId, leaf.size);
 		}
-		await mapConcurrentOrdered([...selected], FILE_IO, async ([id, size]) => { await readObject(join(directory, "blobs", id), id, size); });
+		await mapConcurrentOrdered([...selected], objectReadConcurrency(selected), async ([id, size]) => { await readObject(join(directory, "blobs", id), id, size); });
 	}
 
 	override async listTree(id: ManifestId, rootPath: string, rootScopePaths?: readonly string[]): Promise<readonly RestorePath[]> {
@@ -349,17 +390,15 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 
 	protected override async readBlobOperation(id: ManifestId, requests: readonly SnapshotBlobRequest[],
 		revalidateManifest: boolean): Promise<readonly Uint8Array[]> {
-		const { manifest, directory, leaves } = await this.tree(id);
-		const byPath = new Map(leaves.map((leaf) => [leaf.relativePath, leaf]));
-		const byId = new Map(leaves.map((leaf) => [leaf.blobId, leaf]));
+		const { cwd, directory, byPath, byId } = await (revalidateManifest ? this.indexedBlobTree(id) : this.nextBlobTree(id));
 		const selected = new Map<string, number>();
 		for (const { rootPath, relativePath, blobId } of requests) {
 			if (rootPath !== "." || !DIGEST.test(blobId)) fail("文件快照对象引用无效");
-			const leaf = relativePath === undefined ? byId.get(blobId) : byPath.get(safeFilePath(manifest.workspaceIdentity, relativePath));
+			const leaf = relativePath === undefined ? byId.get(blobId) : byPath.get(safeFilePath(cwd, relativePath));
 			if (leaf?.blobId !== blobId) fail("对象不属于指定文件树路径");
 			selected.set(blobId, leaf.size);
 		}
-		const bytes = new Map(await mapConcurrentOrdered([...selected], FILE_IO, async ([blobId, size]) =>
+		const bytes = new Map(await mapConcurrentOrdered([...selected], objectReadConcurrency(selected), async ([blobId, size]) =>
 			[blobId, await readObject(join(directory, "blobs", blobId), blobId, size)] as const));
 		if (revalidateManifest) await this.loadManifest(id, { immutable: true });
 		return requests.map(({ blobId }) => new Uint8Array(bytes.get(blobId)!));

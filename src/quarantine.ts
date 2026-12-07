@@ -846,11 +846,16 @@ export class QuarantineManager {
 }
 
 export function fingerprintBytes(path: string, bytes: Uint8Array, mode: number, exactFileModes = false): string {
+	return fingerprintFileDigest(path, checksum(bytes), mode, exactFileModes);
+}
+
+/** 只组合路径、权限与内容摘要；调用方必须先从本次实际字节计算或验证 content。 */
+export function fingerprintFileDigest(path: string, content: string, mode: number, exactFileModes = false): string {
 	return checksum(canonicalJson({
 		path,
 		kind: "file",
 		mode: exactFileModes ? mode & 0o7777 : (mode & 0o111) === 0 ? 0o644 : 0o755,
-		content: checksum(bytes),
+		content,
 	}));
 }
 

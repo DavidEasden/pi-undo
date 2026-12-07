@@ -131,6 +131,7 @@ interface PathAttestation {
 interface EntryVerification {
 	readonly fingerprint: string;
 	readonly attestation: PathAttestation;
+	readonly mutationFingerprint?: string;
 }
 
 interface VisibleSubsetCheck {
@@ -2317,18 +2318,11 @@ export class RestoreEngine {
 			[context.targetManifestId, context.targetPaths.get(path)],
 		] as const) {
 			if (owned === undefined || owned.entry.kind === "directory") continue;
-			if (!await this.entryMatches(manifestId, owned)) continue;
-			if (owned.entry.kind === "symlink") {
-				return fingerprintSymlink(path, owned.entry.linkText!);
-			}
-			if (owned.entry.blobId === null) throw new Error(`普通文件缺少 blob：${path}`);
-			const bytes = await this.store.readBlob(
-				manifestId,
-				owned.root.relativeRoot,
-				owned.entry.blobId,
-				owned.entry.relativePath,
-			);
-			return fingerprintBytes(path, bytes, owned.entry.mode, this.store.exactFileModes);
+			try {
+				// 用刚比对成功的现场字节计算 WAL 指纹，不为构造同一个指纹再读一次私有对象。
+				const proof = await this.verifyEntryWithAttestation(manifestId, owned, true);
+				return owned.entry.kind === "symlink" ? proof.fingerprint : proof.mutationFingerprint!;
+			} catch (error) { rethrowOperationFailure(error); }
 		}
 		if (await this.pathIsAbsent(path)) return fingerprintAbsent(path);
 		throw new Error(`mutation 前路径不再处于已知叶子状态：${path}`);
@@ -2387,7 +2381,7 @@ export class RestoreEngine {
 		return (await this.verifyEntryWithAttestation(manifestId, owned)).fingerprint;
 	}
 
-	private async verifyEntryWithAttestation(manifestId: ManifestId, owned: OwnedPath): Promise<EntryVerification> {
+	private async verifyEntryWithAttestation(manifestId: ManifestId, owned: OwnedPath, forMutation = false): Promise<EntryVerification> {
 		const path = owned.absolutePath;
 		await assertNoSymlinkEscape(this.workspaceRoot, path);
 		const metadata = await lstat(this.absolutePath(path), { bigint: true });
@@ -2427,15 +2421,9 @@ export class RestoreEngine {
 				owned.entry.relativePath,
 			),
 		]);
-		if (!actual.equals(Buffer.from(expected))) {
-			throw new Error(`普通文件内容校验失败：${path}`);
-		}
-		return verifiedEntry(metadata, checksum(canonicalJson({
-			path,
-			kind: "file",
-			mode: owned.entry.mode,
-			blobId: owned.entry.blobId,
-		})));
+		if (actual.length !== owned.entry.size || !actual.equals(expected)) throw new Error(`普通文件内容校验失败：${path}`);
+		const proof = verifiedEntry(metadata, entryFingerprint(owned));
+		return forMutation ? { ...proof, mutationFingerprint: fingerprintBytes(path, actual, owned.entry.mode, this.store.exactFileModes) } : proof;
 	}
 
 	private async matchesAttestation(owned: OwnedPath, attestation: PathAttestation): Promise<boolean> {

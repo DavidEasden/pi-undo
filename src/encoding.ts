@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 
 import type {
 	CursorState,
@@ -40,8 +40,8 @@ export function canonicalJson(value: unknown): string {
 }
 
 export function checksum(value: string | Uint8Array): string {
-	// update 同步消费 Uint8Array 的有效区间，无需再复制完整 payload。
-	return createHash("sha256").update(value).digest("hex");
+	// 数据已完整驻留；直接按有效区间计算，不为每条小记录建立流式散列对象。
+	return hash("sha256", value, "hex");
 }
 
 export function sameWorkspaceSnapshot(left: SnapshotManifest, right: SnapshotManifest): boolean {
