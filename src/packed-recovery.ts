@@ -128,7 +128,7 @@ export async function cleanupPackedMutations(options: {
 		await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint, options.exactFileModes, cleanupDirectories);
 		await cleanupArtifact(targetArtifact, record.path, record.targetFingerprint, options.exactFileModes, cleanupDirectories);
 	});
-	for (const directory of cleanupDirectories) await fsyncDirectory(directory);
+	await mapConcurrent([...cleanupDirectories], PACKED_RECOVERY_CONCURRENCY, fsyncDirectory);
 	const advances = records
 		.filter((record) => record.state === "TARGET_VERIFIED")
 		.map((record) => ({ ordinal: record.ordinal, states: ["CLEANED" as const] }));

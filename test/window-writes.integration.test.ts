@@ -1,13 +1,16 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createWriteToolDefinition, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as atomic from "../src/atomic-fs.ts";
+import { hasDurablePack } from "../src/durable-pack.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import { JournalStore } from "../src/journal.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
+import { workspaceLockPath } from "../src/workspace-lock.ts";
 import { closeHarness, createHarness, createTempRoot, setUpRun, waitForRecoveryDrain, type SdkHarness } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
@@ -94,6 +97,52 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 			await last.session.prompt("/undo"); await waitForRecoveryDrain(t.sessionDir);
 			await writeFile(join(t.workspace, "A"), "手改");
 			await refuses(last, "redo", "write_conflict"); expect(await t.disk("A")).toBe("手改");
+		} finally { await t.dispose(); }
+	});
+
+	it("跨目录版本同步失败时不提交；原生隔离材料留存，重启补完后可重做", async () => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open();
+			h.faux.setResponses([fauxAssistantMessage(["A", "sub/B"].map((path) =>
+				fauxToolCall("write", { path, content: "修改" })), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+			await h.session.prompt("一起修改两个目录");
+			expect(paths(h)).toEqual(["A", "sub/B"]);
+			const registry = join(t.agentDir, "pi-undo-workspaces-v1");
+			const journal = new JournalStore({ transactionsRoot: join(t.sessionDir, ".pi-undo", "transactions") });
+			let entered!: () => void, release!: () => void;
+			const reached = new Promise<void>((resolve) => { entered = resolve; });
+			const gate = new Promise<void>((resolve) => { release = resolve; });
+			const sync = atomic.fsyncDirectory;
+			const fault = vi.spyOn(atomic, "fsyncDirectory").mockImplementation(async (path) => {
+				if (path === join(registry, "file-versions-v1")) { entered(); await gate; throw new Error("模拟索引同步中断"); }
+				await sync(path);
+			});
+			const task = h.session.prompt("/undo");
+			try {
+				await Promise.race([reached, task.then(() => { throw new Error("撤销未等到索引同步"); })]);
+				expect((await journal.loadPending()).map((p) => p.state.phase)).toEqual(["CURSOR_COMMITTED"]);
+				expect((await lstat(workspaceLockPath(join(registry, "locks"), "tool-writes-v1"))).isDirectory()).toBe(true);
+			} finally { release(); try { await task; } finally { fault.mockRestore(); } }
+			expect(h.runtime().controller.history().locked).toBe(true);
+			const [pending] = await journal.loadPending();
+			expect(pending?.state.phase).toBe("CURSOR_COMMITTED");
+			const mutations = journal.mutationJournal(pending!.descriptor.opId);
+			if (await hasDurablePack(mutations)) {
+				const records = await mutations.load();
+				expect(records.map((m) => m.state)).toEqual(["TARGET_VERIFIED", "TARGET_VERIFIED"]);
+				for (const m of records) {
+					expect((await lstat(join(t.workspace, m.targetArtifact!), { bigint: true })).ino)
+						.toBe((await lstat(join(t.workspace, m.path), { bigint: true })).ino);
+				}
+			}
+			const file = h.session.sessionFile!;
+			await t.close(h); h = await t.open(t.workspace, file);
+			expect((await journal.load(pending!.descriptor.opId)).state.phase).toBe("COMMITTED");
+			expect(h.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
+			expect(await Promise.all([t.disk("A"), t.disk("sub/B")])).toEqual(["0", "0"]);
+			await h.session.prompt("/redo");
+			expect(await Promise.all([t.disk("A"), t.disk("sub/B")])).toEqual(["修改", "修改"]);
 		} finally { await t.dispose(); }
 	});
 

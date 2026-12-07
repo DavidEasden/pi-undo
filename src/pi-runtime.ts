@@ -1,4 +1,4 @@
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
@@ -299,11 +299,13 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		await finalizationQueue;
 		if (finalizationFailure !== undefined) throw finalizationFailure;
 	};
-	const finalizePack = async (opId: string) => {
+	const finalizePack = async (opId: string, persistVersions?: () => Promise<void>) => {
 		const mutationJournal = journal.mutationJournal(opId);
 		const pack = await loadDurablePack(mutationJournal, undefined, true);
 		await ownership.assertOwned(pack.paths());
+		// 版本索引与文件验证/WAL 写在不同位置；两边都耐久后才可删除隔离材料、发布 COMMITTED。
 		await allCompleted([
+			persistVersions?.(),
 			materializePackedMutationJournal(mutationJournal, pack),
 			finalizeDurablePack(mutationJournal, context.cwd, {
 				allowCleanedOwnershipWithoutMarker: false, exactFileModes: store.exactFileModes,
@@ -332,15 +334,21 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		setPhases: (opId, transitions) => journal.setPhases(opId, transitions),
 		markCommitted: async (opId) => {
 			// 游标已持久化后才前移版本头。中断重放使用同一 descriptor，可重复完成分片写入。
-			if (proofEnabled) await ownership.versions.advance((await journal.load(opId)).descriptor.writeVersions ?? []);
+			const versions = proofEnabled ? (await journal.load(opId)).descriptor.writeVersions ?? [] : [];
+			// 单目录只有一个小分片，与逐文件 fsync 同时排队反而容易争用；只并行跨目录批次。
+			const firstDirectory = versions.length ? dirname(versions[0]!.path) : undefined;
+			const persistBatch = versions.some((v) => dirname(v.path) !== firstDirectory)
+				? () => ownership.versions.advance(versions) : undefined;
+			if (versions.length && !persistBatch) await ownership.versions.advance(versions);
 			const mutationJournal = journal.mutationJournal(opId);
 			if (!await hasDurablePack(mutationJournal)) {
+				await persistBatch?.();
 				await journal.markCommitted(opId);
 				return;
 			}
 			await journal.assertLogicalCommitReady(opId, true);
 			// 安装目标可能仍与事务材料硬链接；不能在另一窗口已获写入许可后才清理它。
-			if (proofEnabled) await finalizePack(opId);
+			if (proofEnabled) await finalizePack(opId, persistBatch);
 			else scheduleFinalization(opId);
 		},
 		loadPending: () => journal.loadPending(),

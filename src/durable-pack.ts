@@ -469,7 +469,7 @@ export async function finalizeDurablePack(
 			throw new Error(`durable finalization 后 symlink fingerprint 冲突：${path}`);
 		}
 	});
-	for (const directory of directories) await fsyncDirectory(directory);
+	await mapConcurrent([...directories], FINALIZE_CONCURRENCY, fsyncDirectory);
 }
 
 export async function removeDurablePack(journal: MutationJournal): Promise<void> {

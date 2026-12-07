@@ -21,6 +21,11 @@ export async function writeJsonAtomic(file: string, value: unknown): Promise<voi
 	await writeBytesAtomic(file, Buffer.from(canonicalJson(value), "utf8"));
 }
 
+/** 在既有目录内准备一个已刷盘的 JSON 临时文件；调用方负责 rename、目录同步及失败清理。 */
+export async function stageJsonReplacement(file: string, value: unknown, mode: number): Promise<string> {
+	return writeTemporary(dirname(file), basename(file), Buffer.from(canonicalJson(value)), await targetMode(file, mode));
+}
+
 export async function writeBytesAtomic(file: string, bytes: Uint8Array, mode?: number): Promise<void> {
 	const directory = dirname(file);
 	await mkdir(directory, { recursive: true });
