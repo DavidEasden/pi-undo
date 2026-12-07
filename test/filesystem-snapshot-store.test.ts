@@ -1,6 +1,6 @@
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as atomic from "../src/atomic-fs.ts";
@@ -8,6 +8,7 @@ import { checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import { GitRunner } from "../src/git-runner.ts";
+import { NativeSmallObjectPublisher } from "../src/native-small-objects.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { bindSnapshotBackend } from "../src/snapshot-backend.ts";
@@ -16,7 +17,7 @@ import { writeFile as fixtureFile } from "./fixtures.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
-	vi.restoreAllMocks();
+	vi.restoreAllMocks(); vi.unstubAllEnvs();
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -127,6 +128,84 @@ describe("文件快照后端", () => {
 		fault.mockRestore();
 		const manifest = await store.capture(topology);
 		await store.assertComplete(manifest.manifestId);
+	});
+
+	it("缺少分组能力时，129 项中只把溢出的一项放在现场观察结束之前落盘", async () => {
+		const { cwd, store, discovery, topology } = await fixture();
+		vi.spyOn(NativeSmallObjectPublisher.prototype, "available").mockResolvedValue(false);
+		const native = vi.spyOn(NativeSmallObjectPublisher.prototype, "publish");
+		const publish = vi.spyOn(atomic, "writeContentAddressed");
+		await Promise.all(Array.from({ length: 129 }, (_, i) => fixtureFile(cwd, "f" + i, String(i))));
+		const count = () => publish.mock.calls.filter(([path]) => basename(dirname(path)) === "blobs").length;
+		let atObservation: number | undefined;
+		const m = await store.capture(topology, undefined, { onWorkspaceObserved: () => { atObservation = count(); } });
+		expect(atObservation).toBe(1);
+		expect(count()).toBe(129);
+		expect(native).not.toHaveBeenCalled();
+		await store.assertComplete(m.manifestId);
+		await discovery.dispose();
+	});
+
+	it("不同内容超出 128 项时继续分批；捕获与窗口修正均可不启用助手重读旧格式", async () => {
+		const { cwd, privateRoot, store, discovery, topology } = await fixture();
+		const entries = Array.from({ length: 289 }, (_, i) => ["f" + i, "初始" + i] as const);
+		const dirs = join(privateRoot, "files-v1", "stores");
+		const native = vi.spyOn(NativeSmallObjectPublisher.prototype, "publish");
+		await Promise.all(entries.map(([path, value]) => fixtureFile(cwd, path, value)));
+		await fixtureFile(cwd, "dup", entries[1]![1]);
+		const base = await store.capture(topology);
+		const dir = join(dirs, (await readdir(dirs))[0]!, "blobs");
+		const enabled = await new NativeSmallObjectPublisher().available(dir);
+		expect(native.mock.calls.map(([, batch]) => batch.length)).toEqual(enabled ? [128, 128, 33] : []);
+		expect((await readdir(dir)).sort()).toEqual(entries.map(([, value]) => checksum(value)).sort());
+		native.mockClear();
+		const images = new Map(entries.slice(0, 160).map(([path]) =>
+			[path, { bytes: Buffer.from("固定凭据" + path), mode: 0o100644 }] as const));
+		const patched = await store.patchFileImages(topology, base, new Map([...images, [entries[200]![0], null]]));
+		expect(native.mock.calls.map(([, batch]) => batch.length)).toEqual(enabled ? [128, 32] : []);
+		expect(await readFile(join(cwd, "f0"), "utf8")).toBe("初始0");
+		vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1");
+		const reopened = new FilesystemSnapshotStore(privateRoot, discovery);
+		await reopened.assertComplete(base.manifestId);
+		await reopened.assertComplete(patched.manifestId);
+		const leaves = await reopened.listTree(patched.manifestId, ".");
+		expect(leaves).toHaveLength(289);
+		expect(leaves.some((e) => e.relativePath === "f200")).toBe(false);
+		for (const path of ["f0", "f127", "f159"]) expect(Buffer.from(await reopened.readBlob(
+			patched.manifestId, ".", checksum("固定凭据" + path), path)).toString()).toBe("固定凭据" + path);
+		await discovery.dispose();
+	});
+
+	it("助手部分发布后失败不降级、不发布清单；重启核对已有内容，只重试缺失项", async () => {
+		const { cwd, privateRoot, store, discovery, topology } = await fixture();
+		const values = Array.from({ length: 40 }, (_, i) => "内容" + i);
+		await Promise.all(values.map((v, i) => fixtureFile(cwd, "p" + i, v)));
+		vi.spyOn(NativeSmallObjectPublisher.prototype, "available").mockResolvedValue(true);
+		const fault = vi.spyOn(NativeSmallObjectPublisher.prototype, "publish").mockImplementation(async (directory, entries) => {
+			const [id, bytes] = entries[0]!;
+			await atomic.writeContentAddressed(join(directory, id), bytes, 0o600, { deferDirectorySync: true });
+			throw new Error("回执前中断");
+		});
+		await expect(store.capture(topology)).rejects.toThrow("回执前中断");
+		const stores = join(privateRoot, "files-v1", "stores");
+		const directory = join(stores, (await readdir(stores))[0]!);
+		const [kept, bytes] = fault.mock.calls[0]![1][0]!, path = join(directory, "blobs", kept);
+		expect(await readdir(join(directory, "blobs"))).toEqual([kept]);
+		expect(await readdir(join(directory, "manifests"))).toEqual([]);
+		await writeFile(path, Buffer.alloc(bytes.length, 42));
+		const restarted = new FilesystemSnapshotStore(privateRoot, discovery);
+		await expect(restarted.capture(topology)).rejects.toThrow("摘要不匹配");
+		expect(await readFile(path)).toEqual(Buffer.alloc(bytes.length, 42));
+		expect(fault).toHaveBeenCalledTimes(1);
+		await writeFile(path, bytes);
+		fault.mockResolvedValue(false);
+		const complete = await restarted.capture(topology);
+		expect(fault.mock.calls.at(-1)![1]).toHaveLength(39);
+		await restarted.assertComplete(complete.manifestId);
+		fault.mockClear();
+		expect((await restarted.captureBaseline(topology, complete)).manifestId).toBe(complete.manifestId);
+		expect(fault).not.toHaveBeenCalled();
+		await discovery.dispose();
 	});
 
 	it("忽略目录变为可见时只撤回规则和受管兄弟，不接管子树内容", async () => {

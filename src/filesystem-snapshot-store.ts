@@ -6,6 +6,7 @@ import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum, ignoredPresentClosure, topologyFingerprint } from "./encoding.ts";
 import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, readWorkspaceLeaf, safeFilePath, scanFileWorkspace } from "./filesystem-workspace.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
+import { NativeSmallObjectPublisher } from "./native-small-objects.ts";
 import { allCompleted, checkOperation } from "./operation-context.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import type { RootTopology } from "./root-discovery.ts";
@@ -17,10 +18,11 @@ import {
 type FileLeaf = Omit<RestorePath, "rootHash" | "kind" | "blobId"> & { kind: "file" | "symlink"; blobId: string };
 const DIGEST = /^[a-f0-9]{64}$/;
 const FILE_IO = 4;
-// 只暂存一批独有内容；大文件或超额对象仍在读取循环内逐项落盘。
+// 每次最多暂存一批独有内容；大文件直接落盘，满批后等它退出再继续收集。
 const BUFFERED_BLOB_BYTES = 4 * 1024 * 1024;
 const BUFFERED_BLOB_COUNT = 128;
 const BUFFERED_PUBLISH_IO = 16;
+const GROUP_SYNC_MIN_OBJECTS = 32;
 
 function fail(message: string): never { throw new SnapshotStoreError("object_missing", message); }
 
@@ -85,6 +87,7 @@ async function publishObject(directory: string, id: string, bytes: Buffer): Prom
 /** 文件对象库只复用清单、pin/GC 和批量读取入口；工作区和对象的所有读写均走文件 API。 */
 export class FilesystemSnapshotStore extends SnapshotStore {
 	override readonly exactFileModes = process.platform !== "win32";
+	private readonly smallObjects = new NativeSmallObjectPublisher();
 
 	constructor(private readonly privateRoot: string, private readonly workspace: FilesystemDiscovery) {
 		super({ storeRoot: join(privateRoot, "files-v1"), discovery: workspace });
@@ -112,6 +115,56 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			}
 		}
 		return directory;
+	}
+
+	private async publishBuffered(directory: string, buffered: ReadonlyMap<string, Buffer>): Promise<void> {
+		let pending = [...buffered];
+		if (pending.length >= GROUP_SYNC_MIN_OBJECTS && await this.smallObjects.available(directory)) {
+			// 热批次仍逐个读回核对，不把缓存命中猜成耐久证明；只为足够多的新对象启动助手。
+			const missing = await mapConcurrentOrdered(pending, FILE_IO, async ([id, bytes]) => {
+				try { await readObject(join(directory, id), id, bytes.length); return false; }
+				catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return true; }
+			});
+			pending = pending.filter((_, i) => missing[i]);
+			if (pending.length >= GROUP_SYNC_MIN_OBJECTS && await this.smallObjects.publish(directory, pending)) return;
+		}
+		await mapConcurrentOrdered(pending, BUFFERED_PUBLISH_IO, ([id, bytes]) => publishObject(directory, id, bytes));
+	}
+
+	private blobWriter(directory: string) {
+		const buffered = new Map<string, Buffer>(), published = new Map<string, Promise<void>>();
+		let size = 0, draining: Promise<void> | undefined;
+		let canRotate: boolean | undefined, capability: Promise<boolean> | undefined;
+		const flush = () => {
+			if (draining || !buffered.size) return draining ?? Promise.resolve();
+			const batch = new Map(buffered);
+			buffered.clear(); size = 0;
+			draining = this.publishBuffered(directory, batch).finally(() => { draining = undefined; });
+			for (const id of batch.keys()) published.set(id, draining);
+			return draining;
+		};
+		const add = async (id: string, bytes: Buffer): Promise<void> => {
+			for (;;) {
+				if (buffered.has(id)) return;
+				const previous = published.get(id);
+				if (previous) return previous;
+				if (draining) { await draining; continue; }
+				if (buffered.size < BUFFERED_BLOB_COUNT && size + bytes.length <= BUFFERED_BLOB_BYTES) {
+					buffered.set(id, bytes); size += bytes.length; return;
+				}
+				if (bytes.length <= BUFFERED_BLOB_BYTES && buffered.size >= GROUP_SYNC_MIN_OBJECTS && canRotate !== false) {
+					// 无助手时保留旧的放行时机：现场阶段只写溢出的对象，不提前逐个刷整批 128 个。
+					if (canRotate === undefined) {
+						canRotate = await (capability ??= this.smallObjects.available(directory));
+						continue;
+					}
+					await flush(); continue;
+				}
+				const ready = publishObject(directory, id, bytes);
+				published.set(id, ready); return ready;
+			}
+		};
+		return { add, flush };
 	}
 
 	private async checkTopology(topology: RootTopology): Promise<void> {
@@ -143,28 +196,14 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				this.directory(topology, true), scanFileWorkspace(cwd, selection, excluded, true),
 			]);
 			const blobs = join(directory, "blobs");
-			const published = new Map<string, Promise<void>>();
-			const buffered = new Map<string, Buffer>();
-			let bufferedBytes = 0;
+			const writer = this.blobWriter(blobs);
 			const leaves = await mapConcurrentOrdered(scan.visible, FILE_IO, async ({ path, symlink }): Promise<FileLeaf> => {
 				const { bytes, stat } = await readWorkspaceLeaf(cwd, path, symlink);
 				if (!symlink && this.exactFileModes && (stat.mode & 0o7000n) !== 0n) {
 					throw new SnapshotStoreError("capture_failed", `文件具有不受支持的特殊权限位：${path}`);
 				}
 				const blobId = checksum(bytes);
-				if (!buffered.has(blobId)) {
-					let ready = published.get(blobId);
-					if (ready === undefined && buffered.size < BUFFERED_BLOB_COUNT && bytes.length + bufferedBytes <= BUFFERED_BLOB_BYTES) {
-						buffered.set(blobId, bytes);
-						bufferedBytes += bytes.length;
-					} else {
-						if (ready === undefined) {
-							ready = publishObject(blobs, blobId, bytes);
-							published.set(blobId, ready);
-						}
-						await ready;
-					}
-				}
+				await writer.add(blobId, bytes);
 				return {
 					relativePath: path, kind: symlink ? "symlink" : "file",
 					mode: symlink ? 0o120000 : this.exactFileModes ? 0o100000 | Number(stat.mode & 0o777n)
@@ -182,7 +221,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			options.onWorkspaceObserved?.();
 			const persistObjects = async () => {
 				const persistBlobs = async () => {
-					await mapConcurrentOrdered([...buffered], BUFFERED_PUBLISH_IO, ([id, bytes]) => publishObject(blobs, id, bytes));
+					await writer.flush();
 					// 包含读取循环内已发布的对象。上次可能止于 link，重试时即便对象全在也要确认目录耐久。
 					if (leaves.length) await fsyncDirectory(blobs);
 				};
@@ -219,18 +258,19 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			const { root, directory, leaves } = await this.tree(baseline.manifestId);
 			const result = new Map(leaves.map((e) => [e.relativePath, e]));
 			const blobs = join(directory, "blobs");
+			const writer = this.blobWriter(blobs);
 			for (const [path, image] of images) {
 				safeFilePath(topology.workspaceIdentity, path);
 				if (image === null) { result.delete(path); continue; }
 				const blobId = checksum(image.bytes);
-				await publishObject(blobs, blobId, image.bytes);
+				await writer.add(blobId, image.bytes);
 				result.set(path, { relativePath: path, kind: "file", mode: image.mode, size: image.bytes.length, blobId });
 			}
 			const sorted = validateLeaves([...result.values()].sort((a, b) => a.relativePath < b.relativePath ? -1 : 1), topology.workspaceIdentity);
 			const tree = Buffer.from(canonicalJson(sorted)), treeId = checksum(tree);
 			const trees = join(directory, "trees");
 			return this.publishManifest(topology, [{ ...root, treeId, objectClosure: treeId }], "complete", async () => {
-				await allCompleted([fsyncDirectory(blobs), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
+				await allCompleted([writer.flush().then(() => fsyncDirectory(blobs)), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
 			});
 		});
 	}

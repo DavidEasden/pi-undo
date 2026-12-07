@@ -6,6 +6,8 @@ mod file_batch;
 mod scan_directories;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod serve;
+#[cfg(target_os = "macos")]
+mod small_objects;
 #[cfg(unix)]
 use file_batch::{
     ParentDirectory, assert_parent_bindings, capture_source, create_target, install_target, verify_installed,
@@ -132,7 +134,7 @@ fn run() -> Result<(), String> {
             // 增量变更探测目前只在 macOS 的 FSEvents 监听上提供；
             // Linux 继续使用 inotify 的目录缓存路径，避免把未验证语义当成完整覆盖。
             #[cfg(target_os = "macos")]
-            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3"]}"#;
+            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3","publish-small-blobs-v1"]}"#;
             #[cfg(target_os = "linux")]
             let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","restore-files-v2","restore-files-v3"]}"#;
             println!("{capabilities}");
@@ -155,6 +157,10 @@ fn run() -> Result<(), String> {
     if first == "--scan-directories" {
         let path = std::env::args().nth(2).ok_or("缺少目录扫描 request path")?;
         return scan_directories::run(Path::new(&path));
+    }
+    #[cfg(target_os = "macos")]
+    if first == "--publish-small-blobs-v1" {
+        return small_objects::run(std::env::args().skip(2));
     }
     if first == "--inspect-batches" {
         let request_path = std::env::args()

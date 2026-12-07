@@ -49,7 +49,10 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			}));
 		}
 		if (!existingFiles) await createVisibleFiles();
+		// 独立诊断组：仅去掉离线模型逐块的定时器，仍发送同样的工具参数和 SDK 事件。
+		const modelDelayDisabled = process.env.PI_UNDO_BENCH_NO_MODEL_DELAY === "1";
 		const harness = await createHarness({
+			...(modelDelayDisabled ? { tokensPerSecond: 0 } : {}),
 			workspace: temp.workspace, agentDir: temp.agentDir,
 			sessionManager: SessionManager.create(temp.workspace, temp.sessionDir),
 		});
@@ -69,6 +72,10 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			});
 			// 从普通输入开始计时，包含输入基线、离线工具执行、结算与首次撤销。
 			const inputStarted = performance.now();
+			let firstToolStartMs: number | undefined;
+			const unsubscribe = harness.session.subscribe((event) => {
+				if (event.type === "tool_execution_start" && firstToolStartMs === undefined) firstToolStartMs = Math.round(performance.now() - inputStarted);
+			});
 			let promptMs: number;
 			let inputToUndoMs: number | undefined;
 			let inputToFinalizedMs: number | undefined;
@@ -77,7 +84,8 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 				promptMs = Math.round(performance.now() - inputStarted);
 				expect(controller.listCheckpoints().at(-1)?.changedPaths).toEqual([...paths].sort());
 				expect(checkpointMs).toBeDefined();
-			} finally { timer.mockRestore(); }
+				expect(firstToolStartMs).toBeDefined();
+			} finally { unsubscribe(); timer.mockRestore(); }
 			// 可选等待计入完整周期，不计入命令耗时；默认立即撤销，不给后台物化额外时间。
 			const delayMs = Number(process.env.PI_UNDO_BENCH_DELAY_MS ?? "0");
 			expect(Number.isFinite(delayMs) && delayMs >= 0).toBe(true);
@@ -139,7 +147,8 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 				expect(scan).toBeLessThanOrEqual(maxScans);
 			}
 			const report = JSON.stringify({
-				packages, changedFiles, roots, existingFiles, distinctContents, gitBacked, snapshotBackend, delayMs, promptMs, inputToUndoMs,
+				packages, changedFiles, roots, existingFiles, distinctContents, gitBacked, snapshotBackend, modelDelayDisabled, firstToolStartMs,
+				delayMs, promptMs, inputToUndoMs,
 				inputToFinalizedMs: Math.round(inputToFinalizedMs!), checkpointMs,
 				timingsMs: timings, finalizedTimingsMs: finalizedTimings, redoTimingsMs: redoTimings, scans,
 				nativeDisabled: process.env.PI_UNDO_DISABLE_NATIVE === "1",

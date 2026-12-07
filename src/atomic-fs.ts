@@ -155,11 +155,18 @@ async function targetMode(file: string, mode: number | undefined): Promise<numbe
 	}
 }
 
+/** 专供批量同步：只准备临时名字，发布方必须在统一的耐久屏障之后才能创建对象名。 */
+export function stageObjectBytes(directory: string, digest: string, bytes: Uint8Array): Promise<string> {
+	if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("对象摘要无效");
+	return writeTemporary(directory, digest, bytes, 0o600, false);
+}
+
 async function writeTemporary(
 	directory: string,
 	fileName: string,
 	bytes: Uint8Array,
 	mode: number,
+	sync = true,
 ): Promise<string> {
 	const temporary = join(
 		directory,
@@ -170,13 +177,15 @@ async function writeTemporary(
 		handle = await open(temporary, "wx", mode);
 		await handle.writeFile(Buffer.from(bytes));
 		await handle.chmod(mode);
-		await handle.sync();
+		if (sync) await handle.sync();
 		await handle.close();
 		handle = undefined;
 		return temporary;
 	} catch (error) {
-		await handle?.close().catch(() => {});
-		await rm(temporary, { force: true }).catch(() => {});
+		if (handle !== undefined) {
+			await handle.close().catch(() => {});
+			await rm(temporary, { force: true }).catch(() => {});
+		}
 		throw error;
 	}
 }
