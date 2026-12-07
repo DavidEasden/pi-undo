@@ -38,6 +38,11 @@ const MAX_CACHED_DIRECTORIES = 200_000;
 export class DirectoryListingCache {
 	private readonly listings = new Map<string, CachedListing>();
 
+	/** 仅用于估计复用成本；是否仍可采信必须由 list 现场复核。 */
+	hasListing(path: string): boolean {
+		return this.listings.has(path);
+	}
+
 	/** 目录不存在、不是目录或是 symlink 时返回 undefined。 */
 	async list(path: string): Promise<DirectoryListing | undefined> {
 		const before = await lstat(path, { bigint: true }).catch(() => undefined);

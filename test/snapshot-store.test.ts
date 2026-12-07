@@ -844,6 +844,35 @@ describe("SnapshotStore", () => {
 		}
 	});
 
+	it("大量冷父目录直接批量核验叶子，不临时填充目录缓存；无 helper 仍取得完整证明", async () => {
+		const workspace = await temporaryRoot("pi-undo-cold-parents-");
+		await createGitRepo(workspace);
+		await writeFixtureFile(workspace, ".gitignore", "deps/\n");
+		const paths = Array.from({ length: 80 }, (_, index) => `deps/p${index}/leaf`);
+		await Promise.all(paths.map((path) => writeFixtureFile(workspace, path, "x")));
+		const git = new RecordingGitRunner();
+		const discovery = new RootDiscovery(git, { scan: async () => undefined });
+		const topology = await discovery.discover(workspace);
+		discovery.listingCache.clear();
+		const list = vi.spyOn(discovery.listingCache, "list");
+		const inspected: string[] = [];
+		const store = new SnapshotStore({
+			storeRoot: await temporaryRoot("pi-undo-store-"), discovery, git,
+			nativeMetadata: { inspect: async (_cwd, batch) => {
+				inspected.push(...batch.filter((path) => path.startsWith("deps/")));
+				return undefined;
+			} },
+		});
+		try {
+			const captured = await store.capture(topology, undefined, {
+				topologyAlreadyValidated: true, skipPostTopologyCheck: true,
+			});
+			expect(captured.roots[0]?.ignoredPresentPaths).toEqual([...paths].sort());
+			expect(inspected.sort()).toEqual([...paths].sort());
+			expect(list).not.toHaveBeenCalled();
+		} finally { list.mockRestore(); await discovery.dispose(); }
+	});
+
 	it("目录项列表稳定时复用缓存证明忽略叶子类型，不启动 metadata 进程", async () => {
 		const workspace = await temporaryRoot("pi-undo-ignored-kinds-");
 		await createGitRepo(workspace);
@@ -1325,16 +1354,32 @@ describe("SnapshotStore", () => {
 			.rejects.toThrow();
 	});
 
-	it("Git-backed 轻量枚举排除 index 中已删除叶子并保留 untracked 叶子", async () => {
-		const repository = await createGitRepo();
-		temporaryRoots.push(repository.root);
+	it("一次 Git 可见性查询排除已删除项，保留已跟踪的忽略项及名称类似状态的未跟踪项", async () => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
 		const storeRoot = await temporaryRoot("pi-undo-store-");
-		await rm(join(repository.root, "README.md"));
-		await writeFixtureFile(repository.root, "untracked.txt", "visible\n");
-		const topology = await new RootDiscovery().discover(repository.root);
-		const store = new SnapshotStore({ storeRoot });
+		await writeFixtureFile(root, ".gitignore", "*.log\n");
+		await writeFixtureFile(root, "tracked.log", "保留");
+		await runGit(root, ["add", "-f", "tracked.log"]);
+		await writeFixtureFile(root, "untracked.log", "忽略");
+		await rm(join(root, "README.md"));
+		const unusual = process.platform === "win32" ? "R 带空格" : "R 带空格\n换行";
+		await writeFixtureFile(root, unusual, "可见");
+		const topology = await new RootDiscovery().discover(root);
+		const git = new RecordingGitRunner();
+		const store = new SnapshotStore({ storeRoot, git });
+		const options = { topologyAlreadyValidated: true, skipPostTopologyCheck: true };
+		expect(await store.listVisibleLeafPaths(topology, options)).toEqual([".gitignore", unusual, "tracked.log"].sort());
+		const queries = git.calls.filter(({ args }) => args.includes("ls-files"));
+		expect(queries).toHaveLength(1);
+		expect(queries[0]?.args).toEqual(expect.arrayContaining(["--cached", "--others", "--deleted", "-t", "-z"]));
 
-		expect(await store.listVisibleLeafPaths(topology)).toEqual(["untracked.txt"]);
+		const run = git.run.bind(git);
+		const malformed = vi.spyOn(git, "run").mockImplementation((args, opts) => args.includes("-t")
+			? Promise.resolve(successfulGitResult(Buffer.from("X 无效状态\0"))) : run(args, opts));
+		try {
+			await expect(store.listVisibleLeafPaths(topology, options)).rejects.toMatchObject({ code: "capture_failed" });
+		} finally { malformed.mockRestore(); }
 	});
 
 	it("scoped tree 与 blob 读取严格绑定 manifest 内特殊路径", async () => {
@@ -1516,11 +1561,13 @@ describe("SnapshotStore", () => {
 			const store = new SnapshotStore({ storeRoot });
 			const manifest = await store.capture(await new RootDiscovery().discover(workspace));
 			const path = (await filesBelow(storeRoot)).find((name) => name.endsWith(`/manifests/${manifest.manifestId}.json`))!;
-			return { store, manifest, manifestPath: join(storeRoot, path) };
+			return { store, storeRoot, manifest, manifestPath: join(storeRoot, path) };
 		}
 
 		it("相同字节只完整校验一次，每次返回独立对象；仅空白变化也重新校验", async () => {
-			const { store, manifest, manifestPath } = await fixture();
+			const { storeRoot, manifest, manifestPath } = await fixture();
+			// 新实例没有发布时的字节摘要，首次读取必须完整校验。
+			const store = new SnapshotStore({ storeRoot });
 			const validate = vi.spyOn(await import("../src/encoding.ts"), "assertManifest");
 			try {
 				const first = await store.loadManifest(manifest.manifestId);
@@ -1539,6 +1586,7 @@ describe("SnapshotStore", () => {
 			const { store, manifest } = await fixture();
 			const id = manifest.manifestId;
 			const frozen = await store.loadManifest(id, { immutable: true });
+			expect(frozen).toBe(manifest);
 			expect(await store.loadManifest(id, { immutable: true })).toBe(frozen);
 			for (const value of [frozen, frozen.roots, frozen.roots[0], frozen.roots[0]!.ignoredPresentPaths]) {
 				expect(Object.isFrozen(value)).toBe(true);
@@ -1613,6 +1661,59 @@ describe("SnapshotStore", () => {
 			blobId: entry.blobId!,
 			relativePath: entry.relativePath,
 		})))).rejects.toMatchObject({ code: "manifest_invalid" });
+	});
+
+	it.each([false, true])("跨仓库元数据最多四路，冷内容逐根读取，失败等候在途校验（失败=%s）", async (fail) => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		for (let i = 0; i < 4; i++) await createNestedRepo(root, `nested/r${i}`);
+		const git = new RecordingGitRunner();
+		const store = new SnapshotStore({ storeRoot: await temporaryRoot("pi-undo-store-"), git });
+		const manifest = await store.capture(await new RootDiscovery().discover(root));
+		const start = deferred(), drain = deferred();
+		let checks = 0, active = 0, maxChecks = 0, payloads = 0, activePayloads = 0, maxPayloads = 0;
+		const run = git.run.bind(git);
+		const runner = vi.spyOn(git, "run").mockImplementation(async (args, opts) => {
+			if (args[0] === "cat-file" && args[1] === "--batch-check") {
+				const ordinal = ++checks;
+				maxChecks = Math.max(maxChecks, ++active);
+				try {
+					await start.promise;
+					if (fail && ordinal === 1) throw new Error("注入根校验失败");
+					await drain.promise;
+					return await run(args, opts);
+				} finally { active--; }
+			}
+			if (args[0] !== "cat-file" || args[1] !== "--batch") return run(args, opts);
+			payloads++;
+			maxPayloads = Math.max(maxPayloads, ++activePayloads);
+			try { return await run(args, opts); } finally { activePayloads--; }
+		});
+		let finished = false;
+		const outcome = store.assertComplete(manifest.manifestId, ["."]).catch((error: unknown) => error)
+			.finally(() => { finished = true; });
+		try {
+			await vi.waitFor(() => expect(active).toBe(4));
+			start.resolve();
+			if (fail) {
+				await vi.waitFor(() => expect(active).toBe(3));
+				expect(finished).toBe(false);
+			}
+			drain.resolve();
+			if (fail) {
+				expect(await outcome).toMatchObject({ code: "object_missing" });
+				expect(checks).toBe(4);
+				expect(payloads).toBe(0);
+			} else {
+				expect(await outcome).toBeUndefined();
+				expect(checks).toBe(5);
+				expect(maxChecks).toBe(4);
+				expect(payloads).toBe(5);
+				expect(maxPayloads).toBe(1);
+			}
+		} finally {
+			start.resolve(); drain.resolve(); await outcome; runner.mockRestore();
+		}
 	});
 
 	it("assertComplete 对每个 root 使用一次 batch-check", async () => {

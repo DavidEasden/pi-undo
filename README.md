@@ -187,13 +187,13 @@ recovery_required
 
 本机 macOS arm64 的三次 undo 中位数：3,000 包／1 文件从 1,976 ms 降至 924 ms，10,000 包／1 文件从 5,857 ms 降至 2,755 ms；100 文件的子目录撤销从 517 ms 降至 180 ms，混合撤销从 711 ms 降至 186 ms。测量方法和限制见 [原生性能验证记录](docs/native-performance.md)。
 
-可通过真实 Pi SDK（夹具固定为 1.4.0）和离线 faux provider 运行大型工作区基准；它覆盖 3,000／10,000 个依赖包、修改 1／100 个文件，每组撤回三次并验证重做：
+可通过真实 Pi SDK（版本见 `package-lock.json`）和离线 faux provider 运行大型工作区基准；它覆盖 3,000／10,000 个依赖包、修改 1／100 个文件，每组撤回三次并验证重做：
 
 ```bash
 PI_UNDO_LARGE_WORKSPACE=1 npx vitest run test/large-workspace.test.ts
 ```
 
-输出包含扫描次数、每次耗时、进程峰值 RSS 和事件循环延迟；常规测试以扫描次数作为性能门槛，避免使用易受机器负载影响的墙钟阈值。
+基准分别记录从普通输入、从 `/undo` 命令输入开始，到文件已恢复和后台事务收尾的时间；同时输出扫描次数、进程峰值 RSS 和事件循环延迟。见 [macOS 完整撤销周期实测](docs/native-performance.md#macos-从输入到撤销完成)。常规测试使用调用次数与并发上限做回归断言，不依赖易受机器负载影响的墙钟阈值。
 
 Real-world measurements from a 104-file undo operation before optimizations:
 

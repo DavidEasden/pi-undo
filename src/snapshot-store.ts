@@ -49,6 +49,7 @@ const ROOT_CAPTURE_CONCURRENCY = 4;
 const FILE_SYSTEM_INSPECTION_CONCURRENCY = 32;
 const METADATA_BATCH_MAX_PATHS = 2_048;
 const IGNORED_SCAN_MIN_PATHS = 1_024;
+const IGNORED_COLD_PARENT_LIMIT = 64;
 const IGNORED_QUERY_ARGS = ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"] as const;
 const METADATA_BATCH_HARD_MAX_PATHS = 8_192;
 const METADATA_BATCH_MAX_PATH_BYTES = 1 * 1024 * 1024;
@@ -93,6 +94,11 @@ interface StoreGcRecord {
 	readonly schemaVersion: 1;
 	readonly lastUsedAt: number;
 	readonly cleanupPending?: boolean;
+}
+
+interface ValidatedManifestDigest {
+	readonly digest: string;
+	immutable?: WeakRef<SnapshotManifest>;
 }
 
 interface CapturedTreeEntry {
@@ -352,7 +358,7 @@ export class SnapshotStore {
 	private readonly blobCacheMaxBytes: number;
 	private lastCompactCheckAt: number | undefined;
 	private readonly manifestLocations = new Map<ManifestId, string>();
-	private readonly validatedManifestDigests = new Map<ManifestId, { digest: string; immutable?: WeakRef<SnapshotManifest> }>();
+	private readonly validatedManifestDigests = new Map<ManifestId, ValidatedManifestDigest>();
 	private readonly validatedManifests = new WeakSet<SnapshotManifest>();
 	// Tree 与 blob 都由 object ID 内容寻址；缓存只复用已从私有 ODB 读取的不可变内容。
 	private readonly treeEntriesCache = new Map<string, Promise<CapturedTreeEntry[]>>();
@@ -589,7 +595,8 @@ export class SnapshotStore {
 
 			const manifestPath = join(storeDirectory, "manifests", `${manifestId}${MANIFEST_SUFFIX}`);
 			await this.touchStore(storeDirectory);
-			await writeContentAddressed(manifestPath, Buffer.from(canonicalJson(manifest), "utf8"));
+			const bytes = Buffer.from(canonicalJson(manifest), "utf8");
+			await writeContentAddressed(manifestPath, bytes);
 			this.manifestLocations.set(manifestId, manifestPath);
 			for (const update of cacheUpdates) this.rememberVisibleLeaves(update);
 			// 指纹缓存落盘：让下一个进程（新会话）的首次 capture 跳过全量内容 hash。
@@ -601,6 +608,8 @@ export class SnapshotStore {
 			}
 			Object.freeze(roots);
 			this.validatedManifests.add(Object.freeze(manifest));
+			// 首次撤销会立刻加载刚发布的清单。可复用已校验原件，但每次加载仍须重读、比对磁盘字节。
+			this.rememberManifestDigest(manifestId, { digest: checksum(bytes), immutable: new WeakRef(manifest) });
 			return manifest;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError) {
@@ -925,7 +934,7 @@ export class SnapshotStore {
 				// 可见文件失配时已退出；命中时，私有对象库与工作区忽略证明独立读取。
 				if (baselineRoot.objectClosure !== treeObjectClosure(treeId, entries)) return false;
 				const [, ignoredPresentPaths] = await allCompleted([
-					this.assertObjectsComplete(gitDirectory, treeId, entries),
+					this.checkStoredObjects(gitDirectory, treeId, entries),
 					this.captureIgnoredPresentPaths(absoluteRoot, environment, root.gitBacked, inclusions,
 						exclusions, exactExclusions, transactionDirectory),
 				] as const);
@@ -1068,12 +1077,7 @@ export class SnapshotStore {
 					entry.immutable = new WeakRef(manifest);
 				}
 			}
-			this.validatedManifestDigests.delete(id);
-			this.validatedManifestDigests.set(id, entry);
-			if (this.validatedManifestDigests.size > MANIFEST_DIGEST_CACHE_LIMIT) {
-				const oldest = this.validatedManifestDigests.keys().next().value;
-				if (oldest !== undefined) this.validatedManifestDigests.delete(oldest);
-			}
+			this.rememberManifestDigest(id, entry);
 			return manifest;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError) {
@@ -1083,12 +1087,21 @@ export class SnapshotStore {
 		}
 	}
 
+	private rememberManifestDigest(id: ManifestId, entry: ValidatedManifestDigest): void {
+		this.validatedManifestDigests.delete(id);
+		this.validatedManifestDigests.set(id, entry);
+		if (this.validatedManifestDigests.size > MANIFEST_DIGEST_CACHE_LIMIT) {
+			const oldest = this.validatedManifestDigests.keys().next().value;
+			if (oldest !== undefined) this.validatedManifestDigests.delete(oldest);
+		}
+	}
+
 	async assertComplete(id: ManifestId, scopePaths?: readonly string[]): Promise<void> {
 		const manifestPath = await this.findManifestPath(id);
 		const manifest = await this.loadManifest(id, { immutable: true });
 		const storeDirectory = dirname(dirname(manifestPath));
 		try {
-			for (const root of manifest.roots) {
+			const checkRoot = async (root: SnapshotRoot) => {
 				// loadManifest 已验证原始字节摘要及 manifest closure；这里只验证 scope 对应的 Git 对象闭包。
 				if (
 					root.ignorePolicy !== IGNORE_POLICY ||
@@ -1100,10 +1113,10 @@ export class SnapshotStore {
 					if (root.objectClosure !== inactiveRootClosure(root)) {
 						throw new SnapshotStoreError("object_missing", "非活动 root 的对象闭包校验失败");
 					}
-					continue;
+					return;
 				}
 				const rootScope = rootRelativeScope(root.relativeRoot, scopePaths);
-				if (rootScope !== undefined && rootScope.length === 0) continue;
+				if (rootScope !== undefined && rootScope.length === 0) return;
 				const gitDirectory = this.rootGitDirectory(storeDirectory, root);
 				await this.assertNoAlternates(gitDirectory);
 				const entries = await this.readTreeEntries(gitDirectory, root.treeId, rootScope);
@@ -1114,9 +1127,20 @@ export class SnapshotStore {
 				if (overlaps) {
 					throw new SnapshotStoreError("object_missing", "ignored-present proof 与 root tree 冲突");
 				}
-				await this.assertObjectsComplete(gitDirectory, root.treeId, entries, scopePaths !== undefined);
+				const blobs = await this.checkStoredObjects(gitDirectory, root.treeId, entries, scopePaths !== undefined);
 				if (rootScope === undefined && root.objectClosure !== treeObjectClosure(root.treeId, entries)) {
 					throw new SnapshotStoreError("object_missing", "root tree 对象闭包校验失败");
+				}
+				return blobs.length === 0 ? undefined : { gitDirectory, blobs };
+			};
+			// 只保留一批根的冷对象列表；元数据并行查，内容逐根读，不放大在途 blob 预算。
+			for (let i = 0; i < manifest.roots.length; i += ROOT_CAPTURE_CONCURRENCY) {
+				checkOperation();
+				const coldReads = await allCompleted(manifest.roots.slice(i, i + ROOT_CAPTURE_CONCURRENCY).map(checkRoot));
+				for (const read of coldReads) {
+					if (read === undefined) continue;
+					await this.assertNoAlternates(read.gitDirectory);
+					await this.readBlobBatches(read.gitDirectory, read.blobs);
 				}
 			}
 		} catch (error) {
@@ -1541,7 +1565,7 @@ export class SnapshotStore {
 			throw new SnapshotStoreError("capture_failed", "git write-tree 未返回有效对象 ID");
 		}
 		const entries = await this.readTreeEntries(gitDirectory, treeId);
-		await this.assertObjectsComplete(gitDirectory, treeId, entries);
+		await this.checkStoredObjects(gitDirectory, treeId, entries);
 		return {
 			treeId,
 			coverage,
@@ -1614,7 +1638,7 @@ export class SnapshotStore {
 			}
 			await this.assertVisibleLeavesUnchanged(cwd, staged.leaves, transactionDirectory, staged.objectIds, environment);
 		}
-		await this.assertObjectsComplete(gitDirectory, treeId, entries);
+		await this.checkStoredObjects(gitDirectory, treeId, entries);
 		return {
 			treeId, coverage: COMPLETE_COVERAGE,
 			...ignoredPresentProof(COMPLETE_COVERAGE, ignoredPresentPaths),
@@ -1815,16 +1839,18 @@ export class SnapshotStore {
 		paths: readonly string[],
 	): Promise<readonly (NativeMetadataEntry["kind"] | "directory")[] | undefined> {
 		if (paths.length === 0) return [];
-		const namesByDirectory = new Map<string, string[]>();
+		const parents = new Set<string>();
+		let coldParents = 0;
 		for (const relativePath of paths) {
 			const separator = relativePath.lastIndexOf("/");
 			const directory = separator < 0 ? "" : relativePath.slice(0, separator);
-			const name = separator < 0 ? relativePath : relativePath.slice(separator + 1);
-			const names = namesByDirectory.get(directory);
-			if (names === undefined) namesByDirectory.set(directory, [name]);
-			else names.push(name);
+			if (parents.has(directory)) continue;
+			parents.add(directory);
+			// 原生拓扑扫描不会填充 TS 目录缓存。不要为了“复用”它而逐一枚举数千个冷目录。
+			if (!this.discovery.listingCache.hasListing(this.absolutePath(cwd, directory)) &&
+				++coldParents >= IGNORED_COLD_PARENT_LIMIT) return undefined;
 		}
-		const directories = [...namesByDirectory.keys()];
+		const directories = [...parents];
 		// 祖先链按目录粒度检查一次；父目录自身由 list() 的 lstat 拒绝 symlink。
 		// 根目录（空键）没有相对路径形式，不能传给路径校验。
 		const guardedDirectories = directories.filter((directory) => directory !== "");
@@ -2248,32 +2274,14 @@ export class SnapshotStore {
 		const pathspecs = inclusions.length === 0 ? ["."] : inclusions.map(literalPathspec);
 		for (const excluded of exclusions) pathspecs.push(excludeLiteralPathspec(excluded));
 		const queryEnvironment = gitBacked ? sourceGitEnvironment() : environment;
-		const [output, deletedOutput] = await allCompleted([
-			this.runGitBytes([
-				...(gitBacked ? ["-c", "core.fsmonitor=false"] : []),
-				"ls-files",
-				...(gitBacked ? ["--cached"] : []),
-				"--others",
-				"--exclude-standard",
-				"-z",
-				"--",
-				...pathspecs,
-			], { cwd, env: queryEnvironment }),
-			gitBacked && excludeDeleted
-				? this.runGitBytes([
-					"-c",
-					"core.fsmonitor=false",
-					"ls-files",
-					"--deleted",
-					"-z",
-					"--",
-					...pathspecs,
-				], { cwd, env: queryEnvironment })
-				: Promise.resolve(new Uint8Array()),
-		]);
-		const deletedPaths = new Set(parseNulPaths(deletedOutput));
-		return parseNulPaths(output).filter((relativePath) =>
-			!deletedPaths.has(relativePath) &&
+		// 同一次 index 查询返回可见项和已删除项；-t 的 R 记录会抵消同名的缓存项。
+		const tagged = gitBacked && excludeDeleted;
+		const output = await this.runGitBytes([
+			...(gitBacked ? ["-c", "core.fsmonitor=false"] : []),
+			"ls-files", ...(gitBacked ? ["--cached"] : []), "--others", "--exclude-standard",
+			...(tagged ? ["--deleted", "-t"] : []), "-z", "--", ...pathspecs,
+		], { cwd, env: queryEnvironment });
+		return parseNulPaths(output, tagged).filter((relativePath) =>
 			!exclusions.some((excluded) => isPathAtOrBelow(excluded, relativePath)) &&
 			!exactExclusions.has(relativePath));
 	}
@@ -2547,12 +2555,13 @@ export class SnapshotStore {
 		return [...compacted].sort(comparePaths);
 	}
 
-	private async assertObjectsComplete(
+	/** 默认检查全部对象；预读模式返回仍须从磁盘读取并校验的冷 blob。 */
+	private async checkStoredObjects(
 		gitDirectory: string,
 		treeId: string,
 		entries: readonly CapturedTreeEntry[],
 		preloadBlobs = false,
-	): Promise<void> {
+	): Promise<CapturedTreeEntry[]> {
 		const unique = new Map(entries.map((entry) => [entry.objectId, entry]));
 		const toRead: CapturedTreeEntry[] = [];
 		const toCheck: string[] = [];
@@ -2587,8 +2596,8 @@ export class SnapshotStore {
 				throw new Error(`Git object batch-check 校验失败：${object.objectId}`);
 			}
 		}
-		// 不重新按 cache 过滤：并行请求可能在分组后填入缓存，仍须完成本次读取校验。
-		await this.readBlobBatches(gitDirectory, toRead);
+		// 调用方不能再次按缓存过滤：即使其他请求已填入缓存，仍须完成这次磁盘校验。
+		return toRead;
 	}
 
 	private async preloadBlobBytes(
@@ -3520,17 +3529,23 @@ function parseTreeEntries(output: Uint8Array): CapturedTreeEntry[] {
 	return entries.sort((left, right) => comparePaths(left.relativePath, right.relativePath));
 }
 
-function parseNulPaths(output: Uint8Array): string[] {
+function parseNulPaths(output: Uint8Array, tagged = false): string[] {
 	const paths: string[] = [];
+	const deleted = tagged ? new Set<string>() : undefined;
 	for (const record of splitNulRecords(output)) {
-		const path = decodeUtf8(record);
+		const text = decodeUtf8(record);
+		if (tagged && !/^[HSMR?] /.test(text)) {
+			throw new SnapshotStoreError("capture_failed", "git ls-files 路径状态无效");
+		}
+		const path = tagged ? text.slice(2) : text;
 		// git 在嵌套仓库边界会输出折叠的目录项（如 "dir/"）；该目录由 root discovery
 		// 作为独立 root 捕获，不属于本仓库的路径枚举，直接跳过。
 		if (path.endsWith("/")) continue;
 		relativeSafePath("/", path);
-		paths.push(path);
+		if (deleted !== undefined && text[0] === "R") deleted.add(path);
+		else paths.push(path);
 	}
-	return paths;
+	return deleted === undefined || deleted.size === 0 ? paths : paths.filter((path) => !deleted.has(path));
 }
 
 function splitNulRecords(output: Uint8Array): Uint8Array[] {

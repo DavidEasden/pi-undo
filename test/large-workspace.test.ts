@@ -65,16 +65,23 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 				await settle();
 				checkpointMs = Math.round(performance.now() - started);
 			});
+			// 从普通输入开始计时，包含输入基线、离线工具执行、结算与首次撤销。
+			const inputStarted = performance.now();
+			let promptMs: number;
+			let inputToUndoMs: number | undefined;
+			let inputToFinalizedMs: number | undefined;
 			try {
 				await harness.session.prompt("更新测试文件");
+				promptMs = Math.round(performance.now() - inputStarted);
 				expect(controller.listCheckpoints().at(-1)?.changedPaths).toEqual([...paths].sort());
 				expect(checkpointMs).toBeDefined();
 			} finally { timer.mockRestore(); }
-			// 等待发生在计时前，用于单独测量后台 after 已有机会完成的首次 undo。
+			// 可选等待计入完整周期，不计入命令耗时；默认立即撤销，不给后台物化额外时间。
 			const delayMs = Number(process.env.PI_UNDO_BENCH_DELAY_MS ?? "0");
 			expect(Number.isFinite(delayMs) && delayMs >= 0).toBe(true);
 			if (delayMs > 0) await delay(delayMs);
 			const timings: number[] = [];
+			const finalizedTimings: number[] = [];
 			const redoTimings: number[] = [];
 			const scans: number[] = [];
 			let peakRss = process.memoryUsage().rss;
@@ -87,7 +94,9 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 					const started = performance.now();
 					try {
 						await harness.session.prompt("/undo");
-						timings.push(Math.round(performance.now() - started));
+						const finished = performance.now();
+						timings.push(Math.round(finished - started));
+						if (attempt === 0) inputToUndoMs = Math.round(finished - inputStarted);
 						scans.push(discovery.mock.calls.length);
 					} finally {
 						discovery.mockRestore();
@@ -95,6 +104,10 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 					for (const path of paths) expect(await readFile(join(temp.workspace, path), "utf8")).toBe("before\n");
 					expect(harness.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
 					await waitForRecoveryDrain(temp.sessionDir);
+					// 此时既已核验文件和历史栈，也已等到磁盘事务收尾，不把后台工作漏算为提速。
+					const finalized = performance.now();
+					finalizedTimings.push(Math.round(finalized - started));
+					if (attempt === 0) inputToFinalizedMs = Math.round(finalized - inputStarted);
 					const redoStarted = performance.now();
 					await harness.session.prompt("/redo");
 					redoTimings.push(Math.round(performance.now() - redoStarted));
@@ -115,7 +128,8 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 				expect(scan).toBeLessThanOrEqual(maxScans);
 			}
 			const report = JSON.stringify({
-				packages, changedFiles, roots, existingFiles, gitBacked, delayMs, checkpointMs, timingsMs: timings, redoTimingsMs: redoTimings, scans,
+				packages, changedFiles, roots, existingFiles, gitBacked, delayMs, promptMs, inputToUndoMs, inputToFinalizedMs, checkpointMs,
+				timingsMs: timings, finalizedTimingsMs: finalizedTimings, redoTimingsMs: redoTimings, scans,
 				nativeDisabled: process.env.PI_UNDO_DISABLE_NATIVE === "1",
 				medianMs: [...timings].sort((a, b) => a - b)[1],
 				peakRssMiB: Math.round(peakRss / 1024 / 1024),
