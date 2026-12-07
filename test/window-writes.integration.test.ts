@@ -7,10 +7,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as atomic from "../src/atomic-fs.ts";
 import { hasDurablePack } from "../src/durable-pack.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
+import { FileVersions } from "../src/file-versions.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import { JournalStore } from "../src/journal.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { workspaceLockPath } from "../src/workspace-lock.ts";
+import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
 import { closeHarness, createHarness, createTempRoot, setUpRun, waitForRecoveryDrain, type SdkHarness } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
@@ -55,7 +57,79 @@ async function refuses(h: SdkHarness, action: "undo" | "redo", code: string) {
 	} finally { prepare.mockRestore(); }
 }
 
+it("文件基线在工具写入之后才报错，不重采新现场、不漏报、重启不误撤上一轮", async () => {
+	const t = await setup("files");
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	let task: Promise<void> | undefined;
+	try {
+		let h = await t.open();
+		await write(h, "A", "上一轮");
+		await writeFile(join(t.workspace, "A"), "个人的中间态");
+		const original = atomic.writeContentAddressed;
+		const fault = vi.spyOn(atomic, "writeContentAddressed").mockImplementation(async (...args) => {
+			if (args[0].endsWith(join("blobs", checksum("个人的中间态")))) {
+				await gate;
+				throw Object.assign(new Error("模拟迟到的输入快照错误"), { name: "SnapshotStoreError", code: "capture_failed" });
+			}
+			await original(...args);
+		});
+		task = write(h, "A", "本轮");
+		await vi.waitFor(async () => expect(await t.disk("A")).toBe("本轮"), { timeout: 5_000 });
+		const entries = h.session.sessionManager.getEntries();
+		const start = entries.filter((e) => e.type === "custom" && e.customType === "pi-undo:start").at(-1)!;
+		expect(start).toMatchObject({ data: { inputCapturePending: true } });
+		expect(entries.some((e) => e.parentId === start.id && e.type === "message" && e.message.role === "user")).toBe(true);
+		release(); await task; fault.mockRestore();
+		expect(h.notices.filter((n) => n.text.includes("模拟迟到的输入快照错误"))).toHaveLength(1);
+		await refuses(h, "undo", "history_paused");
+		const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+		await refuses(h, "undo", "history_paused");
+		expect(await t.disk("A")).toBe("本轮");
+	} finally { release(); await task?.catch(() => {}); await t.dispose(); }
+});
+
 describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
+	it.each([false, true])("跨目录版本尚未刷完可做结算取证，不能发布检查点或让另一窗口写入；失败=%s", async (fail) => {
+		const t = await setup(backend);
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		let first: Promise<void> | undefined, other: Promise<void> | undefined;
+		try {
+			const a = await t.open(), b = await t.open();
+			await write(a, "A", "上一轮");
+			const original = FileVersions.prototype.record;
+			vi.spyOn(FileVersions.prototype, "record").mockImplementation(async function (this: FileVersions, writes) {
+				if (writes.length === 2) {
+					await gate;
+					if (fail) throw new Error("模拟落盘失败");
+				}
+				return original.call(this, writes);
+			});
+			const claim = vi.spyOn(WorkspaceOwnership.prototype, "claim");
+			a.faux.setResponses([fauxAssistantMessage(["A", "sub/B"].map((path) =>
+				fauxToolCall("write", { path, content: "甲" })), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+			first = a.session.prompt("一起修改两个目录");
+			await vi.waitFor(() => expect(claim).toHaveBeenCalled(), { timeout: 5_000 });
+			expect(a.runtime().controller.history().undoCount).toBe(1);
+			const fence = vi.spyOn(WorkspaceOwnership.prototype, "acquireToolFence");
+			other = write(b, "B", "乙");
+			await vi.waitFor(() => expect(fence).toHaveBeenCalled(), { timeout: 5_000 });
+			expect(await t.disk("B")).toBe("0");
+			expect((await lstat(workspaceLockPath(join(t.agentDir, "pi-undo-workspaces-v1", "locks"), "tool-writes-v1"))).isDirectory()).toBe(true);
+			release(); await Promise.all([first, other]);
+			if (fail) {
+				await refuses(a, "undo", "history_paused");
+				expect(await Promise.all([t.disk("A"), t.disk("sub/B")])).toEqual(["甲", "甲"]);
+			} else {
+				expect(paths(a)).toEqual(["A", "sub/B"]);
+				await a.session.prompt("/undo");
+				expect(await Promise.all([t.disk("A"), t.disk("sub/B")])).toEqual(["上一轮", "0"]);
+			}
+			expect(await t.disk("B")).toBe("乙");
+		} finally { release(); await Promise.allSettled([first, other]); await t.dispose(); }
+	});
+
 	it("同根两个窗口交错修改不同文件；各自撤销、重做、树导航都不碰对方或个人笔记", async () => {
 		const t = await setup(backend);
 		try {

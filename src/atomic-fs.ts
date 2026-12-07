@@ -44,7 +44,11 @@ export async function writeBytesAtomic(file: string, bytes: Uint8Array, mode?: n
 	}
 }
 
-export async function writeContentAddressed(file: string, bytes: Uint8Array, mode?: number): Promise<void> {
+/** 可先刷临时文件，首次发布名字前必须等依赖耐久；调用方也须等待整批任务退出。 */
+export async function writeContentAddressed(
+	file: string, bytes: Uint8Array, mode?: number,
+	options: { readonly beforeLink?: () => Promise<unknown>; readonly deferDirectorySync?: boolean } = {},
+): Promise<void> {
 	const expected = Buffer.from(bytes);
 	try {
 		const existing = await readFile(file);
@@ -63,23 +67,21 @@ export async function writeContentAddressed(file: string, bytes: Uint8Array, mod
 	const temporary = await writeTemporary(directory, basename(file), expected, await targetMode(file, mode));
 	let linked = false;
 	try {
-		await link(temporary, file);
-		linked = true;
-	} catch (error) {
-		if (!hasErrorCode(error, "EEXIST")) {
-			throw error;
-		}
-		const published = await readFile(file);
-		if (!published.equals(expected)) {
-			throw new AtomicFileError("content_mismatch", "内容寻址文件已存在但内容不同");
+		if (options.beforeLink) await options.beforeLink();
+		try {
+			await link(temporary, file);
+			linked = true;
+		} catch (error) {
+			if (!hasErrorCode(error, "EEXIST")) throw error;
+			const published = await readFile(file);
+			if (!published.equals(expected)) throw new AtomicFileError("content_mismatch", "内容寻址文件已存在但内容不同");
 		}
 	} finally {
 		await rm(temporary, { force: true }).catch(() => {});
 	}
 
-	if (linked) {
-		await fsyncDirectory(directory);
-	}
+	// 批量发布者可合并父目录同步；各 inode 的内容仍在 link 之前独立刷盘。
+	if (linked && !options.deferDirectorySync) await fsyncDirectory(directory);
 }
 
 export async function fsyncFile(file: string): Promise<void> {

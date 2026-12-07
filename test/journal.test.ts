@@ -130,11 +130,10 @@ describe("JournalStore", () => {
 		const started = new Promise<void>((resolve) => { entered = resolve; });
 		const gate = new Promise<void>((resolve) => { release = resolve; });
 		const injected = new Error("注入 descriptor 持久化失败");
-		const mock = vi.spyOn(atomicFs, "writeContentAddressed").mockImplementation(async (file, bytes, mode) => {
+		const mock = vi.spyOn(atomicFs, "writeContentAddressed").mockImplementation(async (file, bytes, mode, options) => {
 			if (file.endsWith("descriptor.json")) throw injected;
-			entered();
-			await gate;
-			await write(file, bytes, mode);
+			if (file.endsWith("restore-plan.json")) { entered(); await gate; }
+			await write(file, bytes, mode, options);
 		});
 		let finished = false;
 		const preparation = store.prepare(operation, { paths: [], planDigest: operation.planDigest })
@@ -142,6 +141,7 @@ describe("JournalStore", () => {
 		try {
 			await started;
 			expect(finished).toBe(false);
+			await expect(readFile(join(directory, "state.json"))).rejects.toMatchObject({ code: "ENOENT" });
 			release();
 			expect(await preparation).toBe(injected);
 			await expect(readFile(join(directory, "restore-plan.json"), "utf8")).resolves.toContain(operation.planDigest);
@@ -166,6 +166,9 @@ describe("JournalStore", () => {
 
 		const [pending] = await store.loadPending();
 		expect(pending?.state).toMatchObject({ phase: "APPLYING", revision: 3, observedLogicalLeaf: "summary-leaf" });
+		// 重复 prepare 可校验旧控制文件，但不能重新发布初始状态。
+		await store.prepare(operation, { paths: [], planDigest: operation.planDigest });
+		expect((await store.load(operation.opId)).state).toEqual(pending!.state);
 	});
 
 	it("相邻 phase group 一次发布并保留逻辑 revision", async () => {

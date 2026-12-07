@@ -17,6 +17,10 @@ import {
 type FileLeaf = Omit<RestorePath, "rootHash" | "kind" | "blobId"> & { kind: "file" | "symlink"; blobId: string };
 const DIGEST = /^[a-f0-9]{64}$/;
 const FILE_IO = 4;
+// 只暂存一批独有内容；大文件或超额对象仍在读取循环内逐项落盘。
+const BUFFERED_BLOB_BYTES = 4 * 1024 * 1024;
+const BUFFERED_BLOB_COUNT = 128;
+const BUFFERED_PUBLISH_IO = 16;
 
 function fail(message: string): never { throw new SnapshotStoreError("object_missing", message); }
 
@@ -67,13 +71,14 @@ async function readObject(path: string, digest: string, size?: number): Promise<
 	} finally { await handle.close(); }
 }
 
+/** 调用方一次同步同目录中的所有名字；函数返回前，新 inode 自身已独立刷盘。 */
 async function publishObject(directory: string, id: string, bytes: Buffer): Promise<void> {
 	const path = join(directory, id);
 	try {
 		await readObject(path, id, bytes.length);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		await writeContentAddressed(path, bytes, 0o600);
+		await writeContentAddressed(path, bytes, 0o600, { deferDirectorySync: true });
 	}
 }
 
@@ -134,21 +139,32 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		const selection = new FileScope(cwd, scope);
 		const excluded = new Set(captureExclusions(cwd, options.excludePaths));
 		return this.withCaptureStoreLock(cwd, async () => {
-			const directory = await this.directory(topology, true);
-			const scan = await scanFileWorkspace(cwd, selection, excluded, true);
+			const [directory, scan] = await allCompleted([
+				this.directory(topology, true), scanFileWorkspace(cwd, selection, excluded, true),
+			]);
+			const blobs = join(directory, "blobs");
 			const published = new Map<string, Promise<void>>();
+			const buffered = new Map<string, Buffer>();
+			let bufferedBytes = 0;
 			const leaves = await mapConcurrentOrdered(scan.visible, FILE_IO, async ({ path, symlink }): Promise<FileLeaf> => {
 				const { bytes, stat } = await readWorkspaceLeaf(cwd, path, symlink);
 				if (!symlink && this.exactFileModes && (stat.mode & 0o7000n) !== 0n) {
 					throw new SnapshotStoreError("capture_failed", `文件具有不受支持的特殊权限位：${path}`);
 				}
 				const blobId = checksum(bytes);
-				let ready = published.get(blobId);
-				if (ready === undefined) {
-					ready = publishObject(join(directory, "blobs"), blobId, bytes);
-					published.set(blobId, ready);
+				if (!buffered.has(blobId)) {
+					let ready = published.get(blobId);
+					if (ready === undefined && buffered.size < BUFFERED_BLOB_COUNT && bytes.length + bufferedBytes <= BUFFERED_BLOB_BYTES) {
+						buffered.set(blobId, bytes);
+						bufferedBytes += bytes.length;
+					} else {
+						if (ready === undefined) {
+							ready = publishObject(blobs, blobId, bytes);
+							published.set(blobId, ready);
+						}
+						await ready;
+					}
 				}
-				await ready;
 				return {
 					relativePath: path, kind: symlink ? "symlink" : "file",
 					mode: symlink ? 0o120000 : this.exactFileModes ? 0o100000 | Number(stat.mode & 0o777n)
@@ -162,7 +178,17 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			const tree = Buffer.from(canonicalJson(leaves));
 			if (tree.length > MAX_FILE_BYTES) fail("文件树超过读取上限");
 			const treeId = checksum(tree);
-			await publishObject(join(directory, "trees"), treeId, tree);
+			// 扫描、绑定复核和全部现场读取都已结束。后续落盘只消费独立 Buffer，不再读取工作区。
+			options.onWorkspaceObserved?.();
+			const persistObjects = async () => {
+				const persistBlobs = async () => {
+					await mapConcurrentOrdered([...buffered], BUFFERED_PUBLISH_IO, ([id, bytes]) => publishObject(blobs, id, bytes));
+					// 包含读取循环内已发布的对象。上次可能止于 link，重试时即便对象全在也要确认目录耐久。
+					if (leaves.length) await fsyncDirectory(blobs);
+				};
+				const trees = join(directory, "trees");
+				await allCompleted([persistBlobs(), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
+			};
 			const coverage = captureCoverage(cwd, scope);
 			const proof = { coverage, ignorePolicy: FILES_IGNORE_POLICY, ignoredPresentPaths: scan.ignored };
 			const root: SnapshotRoot = {
@@ -175,12 +201,12 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				const disk = await this.loadManifest(baseline.manifestId, { immutable: true });
 				if (disk.topologyFingerprint === topology.fingerprint && disk.roots[0]?.treeId === treeId &&
 					disk.coverage === coverage && disk.roots[0].ignoreClosure === root.ignoreClosure) {
-					await this.touchStore(directory);
+					await allCompleted([persistObjects(), this.touchStore(directory)]);
 					return disk;
 				}
 			}
 			checkOperation();
-			return this.publishManifest(topology, [root], coverage);
+			return this.publishManifest(topology, [root], coverage, persistObjects);
 		});
 	}
 
@@ -192,17 +218,20 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
 			const { root, directory, leaves } = await this.tree(baseline.manifestId);
 			const result = new Map(leaves.map((e) => [e.relativePath, e]));
+			const blobs = join(directory, "blobs");
 			for (const [path, image] of images) {
 				safeFilePath(topology.workspaceIdentity, path);
 				if (image === null) { result.delete(path); continue; }
 				const blobId = checksum(image.bytes);
-				await publishObject(join(directory, "blobs"), blobId, image.bytes);
+				await publishObject(blobs, blobId, image.bytes);
 				result.set(path, { relativePath: path, kind: "file", mode: image.mode, size: image.bytes.length, blobId });
 			}
 			const sorted = validateLeaves([...result.values()].sort((a, b) => a.relativePath < b.relativePath ? -1 : 1), topology.workspaceIdentity);
 			const tree = Buffer.from(canonicalJson(sorted)), treeId = checksum(tree);
-			await publishObject(join(directory, "trees"), treeId, tree);
-			return this.publishManifest(topology, [{ ...root, treeId, objectClosure: treeId }], "complete");
+			const trees = join(directory, "trees");
+			return this.publishManifest(topology, [{ ...root, treeId, objectClosure: treeId }], "complete", async () => {
+				await allCompleted([fsyncDirectory(blobs), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
+			});
 		});
 	}
 

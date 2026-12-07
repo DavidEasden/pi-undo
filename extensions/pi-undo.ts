@@ -348,6 +348,12 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			},
 		});
 
+		const notifyCaptureFailure = (active: PiUndoRuntime, context: ExtensionContext): void => {
+			if (!active.controller.captureFailed() || captureFailureNotified) return;
+			captureFailureNotified = true;
+			const reason = active.controller.captureFailureReason();
+			context.ui.notify(`输入前快照失败${reason ? `（${reason}）` : ""}，本轮不可撤回。若工作区身份已变化，请运行 /undo-recover。`, "warning");
+		};
 		pi.on("session_start", async (_event: unknown, context: ExtensionContext) => { await initialize(context); });
 		pi.on("input", async (event: InputEvent, context: ExtensionContext) => {
 			const active = runtime;
@@ -393,16 +399,9 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 					}
 				}
 			}
-			if (
-				active.controller.beginInput === undefined &&
-				result.action === "continue" && active.controller.captureFailed() && !captureFailureNotified
-			) {
-				captureFailureNotified = true;
-				const reason = active.controller.captureFailureReason();
-				context.ui.notify(
-					`pi-undo: pre-input snapshot failed${reason === undefined || reason.length === 0 ? "" : ` (${reason})`}; 本次 run 不可撤回。若原因包含 workspace_identity_changed，请运行 /undo-recover 重建 runtime`,
-					"warning",
-				);
+			if (result.action === "continue" && event.text.length > 0 && !inputContext.streaming) {
+				captureFailureNotified = false;
+				if (active.controller.beginInput === undefined) notifyCaptureFailure(active, context);
 			}
 			return result;
 		});
@@ -413,14 +412,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			if (active === undefined || active.controller.commitInput === undefined) return;
 			await active.controller.commitInput(context.signal);
 			if (runtime !== active || generation !== messageGeneration) return;
-			if (active.controller.captureFailed() && !captureFailureNotified) {
-				captureFailureNotified = true;
-				const reason = active.controller.captureFailureReason();
-				context.ui.notify(
-					`pi-undo: pre-input snapshot failed${reason === undefined || reason.length === 0 ? "" : ` (${reason})`}; 本次 run 不可撤回。若原因包含 workspace_identity_changed，请运行 /undo-recover 重建 runtime`,
-					"warning",
-				);
-			}
+			notifyCaptureFailure(active, context);
 		});
 		pi.on("before_agent_start", async (event: BeforeAgentStartEvent) => {
 			// pi 1.2+ 还会为 extension-triggered custom run 派发此事件；这种 run
@@ -454,6 +446,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			if (active === undefined) return;
 			const finishSettled = (): void => {
 				if (runtime !== active || generation !== settledGeneration) return;
+				notifyCaptureFailure(active, context);
 				if (activeCommands.size === 0) resumeDeferredPrompts(
 					active,
 					settledGeneration,

@@ -62,6 +62,8 @@ export interface ControllerDependencies {
 	readonly appendControl: (customType: string, data?: unknown) => Promise<string | null>;
 	readonly appendCursor: (cursor: CursorState) => Promise<CursorAppendResult>;
 	readonly capture: (scopePaths?: readonly string[]) => Promise<SnapshotManifest>;
+	/** 能证明不再读取工作区的后端，可在私有快照落盘期间让模型开始输出。 */
+	readonly captureObservedInput?: (baseline: SnapshotManifest | undefined, observed: () => void) => Promise<SnapshotManifest>;
 	readonly captureBaseline?: (
 		baseline: SnapshotManifest,
 		onDiagnostics?: (diagnostic: CaptureDiagnostic) => void,
@@ -232,7 +234,7 @@ export interface UndoController {
 	prepareInput(text: string, context: InputContext): Promise<InputEventResult>;
 	/** 在 input hook 中启动快照，但不等待，供 message_end 前的快速路径使用。 */
 	beginInput?(text: string, context: InputContext): InputEventResult;
-	/** 在用户 message_end 后等待快照并写入 start entry；取消时立即退出等待。 */
+	/** 用户消息入树前固定 start；等待工作区观察完成或完整快照，取消时立即退出等待。 */
 	commitInput?(signal?: AbortSignal): Promise<void>;
 	beforeAgentStart(): Promise<void>;
 	agentSettled(): Promise<void>;
@@ -262,7 +264,7 @@ export interface UndoController {
 
 interface RunCompletion {
 	started: boolean;
-	/** Esc 提前放行用户消息时固定的物理边界，后台快照完成后仍归属本轮。 */
+	/** 快照尚未发布就放行用户消息时固定的物理边界，结算仍须等完整快照。 */
 	inputBoundary?: { readonly startEntryId: string; readonly sourceLogicalLeaf: string | null };
 	settlement?: SettlementDiagnostic;
 	readonly promise: Promise<void>;
@@ -339,6 +341,7 @@ export class UndoControllerImpl implements UndoController {
 	private pendingInputCapture: {
 		readonly token: symbol;
 		readonly promise: Promise<void>;
+		readonly observed?: Promise<void>;
 	} | undefined;
 	private keepAliveTimer: ReturnType<typeof setInterval> | undefined;
 	private deferAgentStartUntilMessageEnd = false;
@@ -540,8 +543,11 @@ export class UndoControllerImpl implements UndoController {
 		this.lastCaptureFailureMessage = undefined;
 		this.deferAgentStartUntilMessageEnd = true;
 		const token = Symbol("input-capture");
-		const promise = this.runBackground(() => this.captureInputForToken(text, token), true);
-		this.pendingInputCapture = { token, promise };
+		let notifyObserved: (() => void) | undefined;
+		const observed = this.dependencies.captureObservedInput && this.dependencies.requiresToolProof?.()
+			? new Promise<void>((resolve) => { notifyObserved = resolve; }) : undefined;
+		const promise = this.runBackground(() => this.captureInputForToken(text, token, notifyObserved), true);
+		this.pendingInputCapture = { token, promise, observed };
 		void promise.then(() => {
 			if (this.pendingInputCapture?.token === token) this.pendingInputCapture = undefined;
 		});
@@ -560,6 +566,7 @@ export class UndoControllerImpl implements UndoController {
 		const run = this.runCompletion;
 		if (run !== undefined) run.started = true;
 		const pending = this.pendingInputCapture;
+		let observedOnly = false;
 		if (pending !== undefined) {
 			let cancel!: () => void;
 			const aborted = new Promise<void>((resolve) => {
@@ -570,14 +577,16 @@ export class UndoControllerImpl implements UndoController {
 			else signal?.addEventListener("abort", cancel, { once: true });
 			try {
 				// 文件系统或共享预热可能尚未退出；Pi 的事件队列不能等待它们清理完毕。
-				await Promise.race([pending.promise, aborted]);
+				observedOnly = await Promise.race([
+					pending.promise, aborted, ...(pending.observed ? [pending.observed.then(() => true)] : []),
+				]) === true;
 			} finally {
 				signal?.removeEventListener("abort", cancel);
 			}
 		}
 		if (this.disposed || this.runCompletion !== run) return;
 		this.deferAgentStartUntilMessageEnd = false;
-		if (signal?.aborted && this.staged === undefined && run !== undefined) {
+		if ((signal?.aborted || observedOnly) && this.staged === undefined && run !== undefined) {
 			// message_end 钩子返回后 Pi 才追加用户消息；现在固定其直接父节点，
 			// 不等待磁盘扫描，也不在后台把 start 追加到 assistant 后面。
 			const sourceLogicalLeaf = this.dependencies.getLogicalLeafId();
@@ -690,7 +699,7 @@ export class UndoControllerImpl implements UndoController {
 		}
 	}
 
-	private async captureInputBaseline(): Promise<{ manifest: SnapshotManifest; changeCursor?: SettledChangeCursor }> {
+	private async captureInputBaseline(onObserved?: () => void): Promise<{ manifest: SnapshotManifest; changeCursor?: SettledChangeCursor }> {
 		checkOperation();
 		// 新 run 的输入快照必须在 pending after 物化之后执行，避免把下一轮修改误当成上一轮 after。
 		await this.materializePendingBeforeCapture();
@@ -704,9 +713,16 @@ export class UndoControllerImpl implements UndoController {
 		const warmUpManifest = this.warmUpManifest;
 		this.warmUpManifest = undefined;
 		if (this.warmUpInFlight === warmUp) this.warmUpInFlight = undefined;
-		const capture = (): Promise<SnapshotManifest> => warmUpManifest !== undefined && this.dependencies.captureBaseline !== undefined
-			? this.captureBaselineWithWorkspaceLock(warmUpManifest)
-			: this.captureWithWorkspaceLock();
+		let observed = false;
+		const capture = (): Promise<SnapshotManifest> => {
+			if (onObserved && this.dependencies.captureObservedInput) {
+				return this.withCaptureLock(() => this.dependencies.captureObservedInput!(warmUpManifest, () => {
+					observed = true; onObserved();
+				}));
+			}
+			return warmUpManifest !== undefined && this.dependencies.captureBaseline !== undefined
+				? this.captureBaselineWithWorkspaceLock(warmUpManifest) : this.captureWithWorkspaceLock();
+		};
 		// 在捕获前固定游标：后台 durable prepare 可能在捕获期间触发新的 discovery；
 		// 若用捕获后的游标，会把基线读取之后、该扫描之前的变化误算进基线。
 		const changeCursor = this.dependencies.changeCursor?.();
@@ -716,16 +732,17 @@ export class UndoControllerImpl implements UndoController {
 			return completed(await capture());
 		} catch (error) {
 			// 输入前捕获也可能撞上短暂的工作区竞态；重试一次后仍失败才放弃本轮历史。
-			if (!isTransientCaptureFailure(error)) throw error;
+			// 观察完成后工具可能已经写入；私有落盘失败绝不能再用新现场重采一个 before。
+			if (observed || !isTransientCaptureFailure(error)) throw error;
 			await sleep(INPUT_CAPTURE_RETRY_DELAY_MS);
 			checkOperation();
 			return completed(await capture());
 		}
 	}
 
-	private async captureInputForToken(text: string, token: symbol): Promise<void> {
+	private async captureInputForToken(text: string, token: symbol, onObserved?: () => void): Promise<void> {
 		try {
-			const captured = await this.captureInputBaseline();
+			const captured = await this.captureInputBaseline(onObserved);
 			if (this.pendingInputCapture?.token !== token) return;
 			this.stageInput(text, captured.manifest, captured.changeCursor);
 		} catch (error) {
@@ -771,7 +788,11 @@ export class UndoControllerImpl implements UndoController {
 		if (this.disposed) return Promise.resolve();
 		if (this.settling !== undefined) return this.settling;
 		const run = this.runCompletion;
-		const settled = this.runBackground(() => this.settleRun(run), true);
+		const settled = this.runBackground(async () => {
+			const writes = await this.dependencies.takeToolWrites?.();
+			try { await this.settleRun(run, writes); }
+			finally { await writes?.versionsReady; }
+		}, true);
 		this.settling = settled.finally(() => {
 			this.settling = undefined;
 			// settleRun 成功或失败后都结束本轮等待凭据。
@@ -780,8 +801,7 @@ export class UndoControllerImpl implements UndoController {
 		return this.settling;
 	}
 
-	private async settleRun(run?: RunCompletion): Promise<void> {
-		const toolWrites = await this.dependencies.takeToolWrites?.();
+	private async settleRun(run?: RunCompletion, toolWrites?: RunWrites): Promise<void> {
 		if (run?.inputBoundary !== undefined) {
 			await this.pendingInputCapture?.promise;
 			if (this.disposed || this.runCompletion !== run || this.locked) return;
@@ -911,6 +931,11 @@ export class UndoControllerImpl implements UndoController {
 						changedPaths = owned;
 					}
 				}
+			}
+			if (toolWrites?.versionsReady !== undefined) {
+				failureStage = "settled.writeProof";
+				await toolWrites.versionsReady;
+				if (toolWrites.failure !== undefined) throw new Error(toolWrites.failure);
 			}
 			changedFiles = changedPaths.length;
 			const endLeafId = this.dependencies.getLogicalLeafId() ?? staged.startEntryId;

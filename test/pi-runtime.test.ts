@@ -83,8 +83,8 @@ describe("Pi runtime restart", () => {
 		expect(await runtime.controller.undo()).toEqual({ code: "history_paused", changedFiles: 0 });
 	});
 
-	it("取消输入的后台基线未完成就退出，重启后不得误撤上一轮", async () => {
-		const fixture = await runtimeFixture("pending-input");
+	it.each(["pending-input", "durable-start"] as const)("新输入尚未结算就退出，重启后不得误撤上一轮：%s", async (scenario) => {
+		const fixture = await runtimeFixture(scenario);
 		const runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
 
 		expect(await runtime.controller.undo()).toEqual({ code: "history_paused", changedFiles: 0 });
@@ -514,7 +514,7 @@ async function liveOperationFixture() {
 }
 
 async function runtimeFixture(
-	scenario: "checkpoint" | "cursor" | "barrier" | "pending-input" | "pending-input-then-run" | "two-cursors" | "foreign-cursor" | "redo-cursor" | "redo-cursor-then-run",
+	scenario: "checkpoint" | "cursor" | "barrier" | "pending-input" | "durable-start" | "pending-input-then-run" | "two-cursors" | "foreign-cursor" | "redo-cursor" | "redo-cursor-then-run",
 ) {
 	const root = await mkdtemp(join(tmpdir(), "pi-undo-runtime-"));
 	temporaryRoots.push(root);
@@ -555,11 +555,12 @@ async function runtimeFixture(
 			data: { reason: "settled_capture_failed" },
 		});
 		leafId = "barrier-entry";
-	} else if (scenario === "pending-input" || scenario === "pending-input-then-run") {
+	} else if (scenario === "pending-input" || scenario === "pending-input-then-run" || scenario === "durable-start") {
 		entries.push(
 			{
 				type: "custom", id: "start-pending", parentId: "checkpoint-entry", customType: "pi-undo:start",
-				data: { schemaVersion: 1, sourceLogicalLeaf: "assistant-1", inputCapturePending: true },
+				data: { schemaVersion: 1, sourceLogicalLeaf: "assistant-1",
+					...(scenario === "durable-start" ? { beforeManifestId: checkpoint.beforeManifestId } : { inputCapturePending: true }) },
 			},
 			{ type: "message", id: "user-pending", parentId: "start-pending", message: { role: "user", content: "取消输入" } },
 			{ type: "message", id: "assistant-pending", parentId: "user-pending", message: { role: "assistant", content: [], stopReason: "aborted" } },

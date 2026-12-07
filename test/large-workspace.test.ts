@@ -32,7 +32,9 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			const prefix = index % roots === 0 ? "" : `repositories/root-${index % roots}/`;
 			return `${prefix}value-${index}.txt`;
 		});
-		const createVisibleFiles = () => Promise.all(paths.map((path) => writeFile(join(temp.workspace, path), "before\n")));
+		const distinctContents = process.env.PI_UNDO_BENCH_DISTINCT_CONTENTS === "1";
+		const contents = (path: string, version: "before" | "after") => distinctContents ? `${version}:${path}\n` : version + "\n";
+		const createVisibleFiles = () => Promise.all(paths.map((path) => writeFile(join(temp.workspace, path), contents(path, "before"))));
 		const existingFiles = process.env.PI_UNDO_BENCH_EXISTING_FILES === "1";
 		if (existingFiles) {
 			await createVisibleFiles();
@@ -53,7 +55,7 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 		});
 		try {
 			harness.faux.setResponses([
-				fauxAssistantMessage(paths.map((path) => fauxToolCall("write", { path, content: "after\n" })), { stopReason: "toolUse" }),
+				fauxAssistantMessage(paths.map((path) => fauxToolCall("write", { path, content: contents(path, "after") })), { stopReason: "toolUse" }),
 				fauxAssistantMessage("完成"),
 			]);
 			// 单独记录 agent_settled 到检查点发布的等待，不把工具执行或后续 undo 算进来。
@@ -101,7 +103,7 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 					} finally {
 						discovery.mockRestore();
 					}
-					for (const path of paths) expect(await readFile(join(temp.workspace, path), "utf8")).toBe("before\n");
+					for (const path of paths) expect(await readFile(join(temp.workspace, path), "utf8")).toBe(contents(path, "before"));
 					expect(harness.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
 					await waitForRecoveryDrain(temp.sessionDir);
 					if (attempt === 0) {
@@ -118,7 +120,7 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 					const redoStarted = performance.now();
 					await harness.session.prompt("/redo");
 					redoTimings.push(Math.round(performance.now() - redoStarted));
-					for (const path of paths) expect(await readFile(join(temp.workspace, path), "utf8")).toBe("after\n");
+					for (const path of paths) expect(await readFile(join(temp.workspace, path), "utf8")).toBe(contents(path, "after"));
 					expect(harness.runtime().controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
 					await waitForRecoveryDrain(temp.sessionDir);
 				}
@@ -137,7 +139,7 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 				expect(scan).toBeLessThanOrEqual(maxScans);
 			}
 			const report = JSON.stringify({
-				packages, changedFiles, roots, existingFiles, gitBacked, snapshotBackend, delayMs, promptMs, inputToUndoMs,
+				packages, changedFiles, roots, existingFiles, distinctContents, gitBacked, snapshotBackend, delayMs, promptMs, inputToUndoMs,
 				inputToFinalizedMs: Math.round(inputToFinalizedMs!), checkpointMs,
 				timingsMs: timings, finalizedTimingsMs: finalizedTimings, redoTimingsMs: redoTimings, scans,
 				nativeDisabled: process.env.PI_UNDO_DISABLE_NATIVE === "1",

@@ -69,24 +69,25 @@ export class JournalStore {
 			throw new Error("restore plan 与 descriptor 不匹配");
 		}
 		const directory = this.operationDirectory(descriptor.opId);
-		// 两个不可变控制文件可并行持久化；全部完成后才能发布 PREPARED。
-		// 失败时也等待另一项结束，避免释放 workspace lease 后仍有迟到写入。
-		await allCompleted([
-			writeContentAddressed(join(directory, "descriptor.json"), Buffer.from(canonicalJson(descriptor), "utf8")),
-			writeContentAddressed(join(directory, "restore-plan.json"), Buffer.from(canonicalJson(plan), "utf8")),
-		]);
 		const statePath = join(directory, "state.json");
+		let needsState = false;
 		try {
 			const existing = assertJournalState(JSON.parse(await readFile(statePath, "utf8")));
 			if (existing.opId !== descriptor.opId || existing.descriptorChecksum !== descriptor.checksum) {
 				throw new Error("已存在 journal state 与 descriptor 不匹配");
 			}
 		} catch (error) {
-			if (!hasErrorCode(error, "ENOENT")) {
-				throw error;
-			}
-			await writeJsonAtomic(statePath, makeState(descriptor, "PREPARED", 1));
+			if (!hasErrorCode(error, "ENOENT")) throw error;
+			needsState = true;
 		}
+		const controls = allCompleted([
+			writeContentAddressed(join(directory, "descriptor.json"), Buffer.from(canonicalJson(descriptor))),
+			writeContentAddressed(join(directory, "restore-plan.json"), Buffer.from(canonicalJson(plan))),
+		]);
+		if (!needsState) { await controls; return; }
+		// 三份内容可以同时写临时 inode；只有两份不可变控制文件均已落盘，才能发布 PREPARED。
+		const bytes = Buffer.from(canonicalJson(makeState(descriptor, "PREPARED", 1)));
+		await allCompleted([controls, writeContentAddressed(statePath, bytes, 0o600, { beforeLink: () => controls })]);
 	}
 
 	async setPhase(opId: string, phase: JournalPhase, options: JournalPhaseOptions = {}): Promise<void> {

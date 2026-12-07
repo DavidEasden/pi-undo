@@ -82,7 +82,7 @@ export class WorkspaceOwnership {
 		this.claimed = true;
 	}
 
-	/** 同一配置目录的实际工具批次共享栅栏；等待模型输出或用户输入时不持锁。 */
+	/** 同一配置目录的实际工具批次共享栅栏；仅持有至版本发布完毕，不等待模型输出或下一条输入。 */
 	acquireToolFence(): Promise<WorkspaceLockLease> { return this.locks.acquire("tool-writes-v1"); }
 
 	async withToolFence<T>(operation: () => Promise<T>): Promise<T> {

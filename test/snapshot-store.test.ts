@@ -2738,6 +2738,40 @@ describe("SnapshotStore", () => {
 		expect(released).toBe(true);
 	});
 
+	it.each([false, true])("一对清单共刷一次 GC，失败不移除已有 reason；原来有同名引用=%s", async (existing) => {
+		const workspace = await temporaryRoot("pi-undo-pair-"), storeRoot = await temporaryRoot("pi-undo-pair-store-");
+		const topology = await new RootDiscovery().discover(workspace);
+		const store = new SnapshotStore({ storeRoot });
+		await writeFixtureFile(workspace, "a", "1"); const first = (await store.capture(topology)).manifestId;
+		await writeFixtureFile(workspace, "a", "2"); const second = (await store.capture(topology)).manifestId;
+		const write = atomicFs.writeJsonAtomic;
+		const calls = vi.spyOn(atomicFs, "writeJsonAtomic");
+		try {
+			await SnapshotStore.pinPair(store, first, second, "保留");
+			expect(calls.mock.calls.filter(([path]) => basename(path) === "gc.json")).toHaveLength(1);
+			if (existing) await store.pin(first, "本批");
+			calls.mockImplementation(async (path, value) => {
+				if (basename(dirname(path)) === "pins" && basename(path) === second + ".json") throw new Error("第二份固定失败");
+				await write(path, value);
+			});
+			await expect(SnapshotStore.pinPair(store, first, second, "本批")).rejects.toThrow("第二份固定失败");
+			const pins = (await filesBelow(storeRoot)).filter((path) => path.includes("/pins/"));
+			expect(pins).toHaveLength(2);
+			for (const path of pins) {
+				const record = JSON.parse(await readFile(join(storeRoot, path), "utf8"));
+				expect(record.reasons).toEqual(record.manifestId === first && existing ? ["保留", "本批"] : ["保留"]);
+			}
+		} finally { calls.mockRestore(); }
+	});
+
+	it("自定义存储仍按自己的接口固定和清理清单", async () => {
+		const first = "a".repeat(64) as ManifestId, second = "b".repeat(64) as ManifestId;
+		const port = { pin: vi.fn(async (id: ManifestId) => { if (id === second) throw new Error("固定失败"); }), unpin: vi.fn(async () => {}) };
+		await expect(SnapshotStore.pinPair(port, first, second, "测试")).rejects.toThrow("固定失败");
+		expect(port.pin.mock.calls).toEqual([[first, "测试"], [second, "测试"]]);
+		expect(port.unpin).toHaveBeenCalledExactlyOnceWith(first, "测试");
+	});
+
 	it("最后一个 reason 的 unpin 刷新 GC 元数据失败时保留 pin", async () => {
 		const workspace = await temporaryRoot("pi-undo-snapshot-");
 		await writeFixtureFile(workspace, "file.txt", "content\n");

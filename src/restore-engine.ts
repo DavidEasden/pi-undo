@@ -548,14 +548,9 @@ export class RestoreEngine {
 		}, options);
 		const pinStarted = performance.now();
 		const pinReason = `durable-cache:${plan.planDigest}`;
-		const pinned: ManifestId[] = [];
 		try {
-			for (const manifestId of new Set([current.manifestId, target.manifestId])) {
-				await this.store.pin(manifestId, pinReason);
-				pinned.push(manifestId);
-			}
+			await SnapshotStore.pinPair(this.store, current.manifestId, target.manifestId, pinReason);
 		} catch (error) {
-			await Promise.all(pinned.map((manifestId) => this.store.unpin(manifestId, pinReason).catch(() => {})));
 			await rm(dirname(pack.storagePath), { recursive: true, force: true }).catch(() => {});
 			throw error;
 		}
@@ -960,20 +955,8 @@ export class RestoreEngine {
 		const recoveryReason = `restore:${plan.planDigest}`;
 		const attemptReason = `${recoveryReason}:attempt:${randomUUID()}`;
 		const pinned = [...new Set([plan.currentManifestId, target.manifestId])];
-		const acquired: ManifestId[] = [];
-		try {
-			if (!pinsDeferred) {
-				for (const manifestId of pinned) {
-					await this.store.pin(manifestId, attemptReason);
-					acquired.push(manifestId);
-				}
-			}
-		} catch (error) {
-			await Promise.all(acquired.map(
-				(manifestId) => this.store.unpin(manifestId, attemptReason).catch(() => {}),
-			));
-			throw error;
-		}
+		const acquired = pinsDeferred ? [] : pinned;
+		if (!pinsDeferred) await SnapshotStore.pinPair(this.store, plan.currentManifestId, target.manifestId, attemptReason);
 
 		try {
 			const result = await this.applyPinned(

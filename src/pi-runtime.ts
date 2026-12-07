@@ -108,14 +108,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		}
 		return topology;
 	};
-	const capture = async (scopePaths?: readonly string[]) => {
+	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void) => {
 		await ownership.checkIdentity();
 		const topology = rememberTopology(await discovery.discover(context.cwd));
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
 		return store.capture(topology, scopePaths, {
-			topologyAlreadyValidated: true,
+			onWorkspaceObserved, topologyAlreadyValidated: true,
 			// captureWithWorkspaceLock 已持有工作区独占锁，且此处刚完成 discover；
 			// post-capture topology 校验在锁内是冗余的，跳过以节省一次全量目录扫描。
 			skipPostTopologyCheck: true,
@@ -126,6 +126,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		onDiagnostics?: (diagnostic: CaptureDiagnostic) => void,
 		onTiming?: (phase: string, durationMs: number) => void,
 		options: CaptureBaselineOptions = {},
+		onWorkspaceObserved?: () => void,
 	) => {
 		await ownership.checkIdentity();
 		const discoveryStartedAt = performance.now();
@@ -140,7 +141,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		}
 		rememberTopology(topology);
 		return store.captureBaseline(topology, baseline, undefined, {
-			topologyAlreadyValidated: true,
+			onWorkspaceObserved, topologyAlreadyValidated: true,
 			deferMaintenance: true,
 			...(options.skipBaselineProbe === true ? { skipBaselineProbe: true } : {}),
 			// captureBaselineWithWorkspaceLock 已持有工作区独占锁，且此处刚完成 discover；
@@ -381,6 +382,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return run;
 		},
 		requiresToolProof: () => proofEnabled,
+		captureObservedInput: backend !== "files" ? undefined : (baseline, observed) =>
+			baseline ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(undefined, observed),
 		settleToolWrites: async (before, after, run) => {
 			const topology = captureTopologies.get(after.topologyFingerprint);
 			if (topology === undefined) throw new Error("结算拓扑已失效");
@@ -657,7 +660,7 @@ function rebuildControllerState(
 	});
 	const lastBarrier = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:barrier");
 	const lastCheckpoint = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:checkpoint");
-	// Esc 后输入已落盘但后台基线尚未完成就退出时，不能恢复成可撤回上一轮。
+	// 已接受的输入若未结算就退出（包括基线或版本索引仍在落盘），不能恢复成可撤回上一轮。
 	// 只检查最后可信边界之后的输入：redo 的 checkpoint 可能不在物理 branch 上，
 	// 后续成功 run 的 checkpoint 也已经重新建立了安全基线。
 	const lastCursor = cursor === null ? -1 : findLastIndex(branch, (entry) => entry.type === "custom" &&
@@ -665,7 +668,8 @@ function rebuildControllerState(
 	const lastBoundary = Math.max(lastCheckpoint, lastCursor);
 	const incompleteInput = branch.some((entry, index) => index > lastBoundary &&
 		entry.type === "custom" && entry.customType === "pi-undo:start" &&
-		isRecord(entry.data) && entry.data.inputCapturePending === true && typeof entry.id === "string" &&
+		isRecord(entry.data) && (entry.data.inputCapturePending === true || typeof entry.data.beforeManifestId === "string") &&
+		typeof entry.id === "string" &&
 		branch.some((child) => child.parentId === entry.id && child.type === "message" &&
 			isRecord(child.message) && child.message.role === "user"));
 	const historyPaused = lastBarrier > lastCheckpoint || incompleteInput;

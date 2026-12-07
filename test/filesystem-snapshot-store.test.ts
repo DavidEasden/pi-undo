@@ -1,8 +1,9 @@
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as atomic from "../src/atomic-fs.ts";
 import { checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
@@ -59,6 +60,73 @@ describe("文件快照后端", () => {
 		const blobs = await readdir(join(stores, (await readdir(stores))[0]!, "blobs"));
 		for (const content of ["外部元数据", "嵌套元数据", "忽略子树", "忽略", "根忽略"]) expect(blobs).not.toContain(checksum(content));
 		expect(git).not.toHaveBeenCalled();
+	});
+
+	it.each([false, true])("现场读完即可放行，但对象耐久前没有可见清单；注入失败=%s", async (fail) => {
+		const { cwd, topology, store, privateRoot } = await fixture();
+		const large = Buffer.alloc(4 * 1024 * 1024 + 1, 7);
+		await writeFile(join(cwd, "large"), large);
+		await fixtureFile(cwd, "a", "观察时的内容");
+		let release!: () => void;
+		const gate = new Promise<void>((done) => { release = done; });
+		const original = atomic.writeContentAddressed;
+		const observed = vi.fn();
+		const blocked = vi.fn();
+		const failure = Object.assign(new Error("模拟对象发布失败"), { code: "EEXIST" });
+		vi.spyOn(atomic, "writeContentAddressed").mockImplementation(async (...args) => {
+			if (args[0].endsWith(join("blobs", checksum("观察时的内容")))) {
+				blocked(); await gate;
+				if (fail) throw failure;
+			}
+			await original(...args);
+		});
+		const captured = store.capture(topology, undefined, { onWorkspaceObserved: observed });
+		try {
+			await vi.waitFor(() => expect(blocked).toHaveBeenCalledOnce());
+			expect(observed).toHaveBeenCalledOnce();
+			await fixtureFile(cwd, "a", "工具已经写入");
+			const stores = join(privateRoot, "files-v1", "stores");
+			const directory = join(stores, (await readdir(stores))[0]!);
+			const published = async () => (await readdir(join(directory, "manifests"))).filter((name) => name.endsWith(".json"));
+			expect(await published()).toEqual([]);
+			expect(await lstat(join(directory, "blobs", checksum(large)))).toMatchObject({ size: large.length });
+			release();
+			if (fail) {
+				await expect(captured).rejects.toBe(failure);
+				expect(await readdir(join(directory, "manifests"))).toEqual([]);
+			} else {
+				const m = await captured;
+				expect(await published()).toEqual([m.manifestId + ".json"]);
+				expect(Buffer.from(await store.readBlob(m.manifestId, ".", checksum("观察时的内容"), "a")).toString()).toBe("观察时的内容");
+				await store.assertComplete(m.manifestId);
+			}
+		} finally { release(); await captured.catch(() => {}); }
+	});
+
+	it.each(["blobs", "trees"])("批量目录 %s 刷盘失败不能发布清单，即使重试时所有对象均已存在", async (failedDir) => {
+		const { cwd, topology, store, privateRoot } = await fixture();
+		await Promise.all(Array.from({ length: 24 }, (_, i) => fixtureFile(cwd, "a" + i, String(i))));
+		const original = atomic.fsyncDirectory;
+		const fault = vi.spyOn(atomic, "fsyncDirectory").mockImplementation(async (path) => {
+			if (basename(path) === failedDir) throw new Error("模拟对象目录刷盘失败");
+			await original(path);
+		});
+		const write = vi.spyOn(atomic, "writeContentAddressed");
+		const stores = join(privateRoot, "files-v1", "stores");
+		await expect(store.capture(topology)).rejects.toThrow("模拟对象目录刷盘失败");
+		const directory = join(stores, (await readdir(stores))[0]!);
+		expect(await readdir(join(directory, "blobs"))).toHaveLength(24);
+		expect(await readdir(join(directory, "trees"))).toHaveLength(1);
+		expect(await readdir(join(directory, "manifests"))).toEqual([]);
+		expect(write.mock.calls.filter(([path, , , opts]) => path.startsWith(join(directory, "blobs")) && opts?.deferDirectorySync)).toHaveLength(24);
+		write.mockClear(); fault.mockClear();
+		await expect(store.capture(topology)).rejects.toThrow("模拟对象目录刷盘失败");
+		expect(write.mock.calls.filter(([path]) => path.startsWith(join(directory, "blobs")) || path.startsWith(join(directory, "trees")))).toHaveLength(0);
+		for (const name of ["blobs", "trees"]) expect(fault.mock.calls.filter(([path]) => path === join(directory, name))).toHaveLength(1);
+		expect(await readdir(join(directory, "manifests"))).toEqual([]);
+		fault.mockRestore();
+		const manifest = await store.capture(topology);
+		await store.assertComplete(manifest.manifestId);
 	});
 
 	it("忽略目录变为可见时只撤回规则和受管兄弟，不接管子树内容", async () => {

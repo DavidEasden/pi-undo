@@ -1,4 +1,4 @@
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { createEditTool, createWriteTool, type EditToolInput, type ToolCallEvent, type ToolResultEvent, type WriteToolInput } from "@earendil-works/pi-coding-agent";
 
 import { canonicalJson, checksum } from "./encoding.ts";
@@ -10,7 +10,15 @@ import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 
 export interface FileImage { readonly bytes: Buffer; readonly mode: number }
 export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage }
-export interface RunWrites { readonly files: Map<string, ToolWrite>; readonly versions: Map<string, PathVersion>; opaque: boolean; aliasedWrite?: boolean; failure?: string }
+export interface RunWrites {
+	readonly files: Map<string, ToolWrite>;
+	readonly versions: Map<string, PathVersion>;
+	/** 多目录批次已取完现场证据；刷盘和释放跨窗口栅栏都完成后才可发布检查点。 */
+	versionsReady?: Promise<void>;
+	opaque: boolean;
+	aliasedWrite?: boolean;
+	failure?: string;
+}
 interface Call { readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer }
 const READ_ONLY = new Set(["read", "ls", "grep", "find"]);
 const BYTE_LIMIT = 128 * 1024 * 1024;
@@ -25,6 +33,7 @@ export class SessionFileWrites {
 	private readonly calls = new Map<string, Call>();
 	private fence?: Promise<WorkspaceLockLease>;
 	private batch: { path: string; before: FileImage | null; after: FileImage; run: RunWrites }[] = [];
+	private readonly draining = new Set<Promise<void>>();
 	private opaqueRuns = new Set<RunWrites>();
 	private opaqueBefore?: Promise<SnapshotManifest | undefined>;
 	private unknownPaths = new Set<string>();
@@ -156,6 +165,18 @@ export class SessionFileWrites {
 		this.fence = undefined;
 		const batch = this.batch, opaque = this.opaqueRuns, baseline = this.opaqueBefore, unknown = this.unknownPaths;
 		this.batch = []; this.opaqueRuns = new Set(); this.opaqueBefore = undefined; this.unknownPaths = new Set();
+		const run = this.run;
+		if (run && run.failure === undefined && baseline === undefined && !unknown.size && !opaque.size &&
+			batch.length > 1 && batch.every((b) => b.run === run) &&
+			batch.some((b) => dirname(b.path) !== dirname(batch[0]!.path))) {
+			// 只放行模型；下一批工具以及其他窗口仍须取得同一把栅栏，不能越过本批版本发布。
+			const ready = this.recordBatch(batch).finally(async () => { await (await lease)?.release(); })
+				.catch(() => { run.failure = "不能持久化窗口写入凭据或释放写入锁"; });
+			this.draining.add(ready);
+			run.versionsReady = ready;
+			void ready.then(() => this.draining.delete(ready));
+			return;
+		}
 		try {
 			if (baseline !== undefined) {
 				try {
@@ -171,18 +192,22 @@ export class SessionFileWrites {
 				} catch { for (const run of opaque) run.failure = "无法核验不明工具的文件变化"; }
 			}
 			if (unknown.size) await this.ownership.versions.invalidate([...unknown]);
-			const versions = await this.ownership.versions.record(batch.map((b) => ({ ...b,
-				collapse: sameImage(b.run.files.get(b.path)!.before, b.after) ? b.run.versions.get(b.path) : undefined,
-			})));
-			for (const { path, run } of batch) {
-				const v = versions.get(path)!, old = run.versions.get(path);
-				if (old !== undefined && old.after !== v.before) run.failure = "本轮写入之间出现其他窗口的文件版本";
-				run.versions.set(path, old ? { ...v, before: old.before } : v);
-			}
+			await this.recordBatch(batch);
 		} catch (error) {
 			for (const { run } of batch) run.failure = "不能持久化窗口写入凭据";
 			throw error;
 		} finally { await (await lease)?.release(); }
+	}
+
+	private async recordBatch(batch: typeof this.batch): Promise<void> {
+		const versions = await this.ownership.versions.record(batch.map((b) => ({ ...b,
+			collapse: sameImage(b.run.files.get(b.path)!.before, b.after) ? b.run.versions.get(b.path) : undefined,
+		})));
+		for (const { path, run } of batch) {
+			const v = versions.get(path)!, old = run.versions.get(path);
+			if (old !== undefined && old.after !== v.before) run.failure = "本轮写入之间出现其他窗口的文件版本";
+			run.versions.set(path, old ? { ...v, before: old.before } : v);
+		}
 	}
 
 	async take(): Promise<RunWrites | undefined> {
@@ -196,6 +221,7 @@ export class SessionFileWrites {
 
 	async dispose(): Promise<void> {
 		if (this.calls.size !== 0) throw new Error("仍有文件工具尚未结束，不能提前释放其写入锁");
+		await Promise.all(this.draining);
 		this.run = undefined;
 	}
 }

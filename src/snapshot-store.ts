@@ -271,6 +271,8 @@ export interface SnapshotStoreOptions {
 
 export interface CaptureOptions {
 	readonly excludePaths?: readonly string[];
+	/** 文件后端已经固定全部工作区字节并复核目录；此后仅写私有对象，尚不能使用清单。 */
+	readonly onWorkspaceObserved?: () => void;
 	/**
 	 * 调用方刚完成 topology discovery 时跳过重复的入口校验；枚举或捕获结束后的校验仍然执行，
 	 * 因此校验窗口内出现的漂移依然会被拒绝。仅限调用方与本次枚举之间没有文件变更时使用。
@@ -1444,13 +1446,39 @@ export class SnapshotStore {
 		return this.lock.withLock(lockIdentity, () => this.pinLocked(id, reason));
 	}
 
-	private async pinLocked(id: ManifestId, reason: string): Promise<void> {
+	/** 原生存储在同一锁内固定一对清单；自定义 pin 仍走原有的逐项接口。 */
+	static async pinPair(store: Pick<SnapshotStore, "pin" | "unpin">, first: ManifestId, second: ManifestId, reason: string): Promise<void> {
+		if (first === second) return store.pin(first, reason);
+		if (!(store instanceof SnapshotStore) || store.pin !== SnapshotStore.prototype.pin || store.unpin !== SnapshotStore.prototype.unpin) {
+			await store.pin(first, reason);
+			try { await store.pin(second, reason); }
+			catch (error) { await store.unpin(first, reason).catch(() => {}); throw error; }
+			return;
+		}
+		const lockIdentity = `snapshot-store:${await prospectiveCanonicalPath(store.storesRoot)}`;
+		await store.lock.withLock(lockIdentity, async () => {
+			const batch = { touches: new Map<string, Promise<void>>(), added: new Set<ManifestId>() };
+			try {
+				await allCompleted([store.pinLocked(first, reason, batch), store.pinLocked(second, reason, batch)]);
+			} catch (error) {
+				// 只回收本批确已写入的新 reason；清理失败宁可留 pin，不能收走原有引用。
+				for (const id of batch.added) await store.unpinLocked(id, reason).catch(() => {});
+				throw error;
+			}
+		});
+	}
+
+	private async pinLocked(id: ManifestId, reason: string,
+		batch?: { touches: Map<string, Promise<void>>; added: Set<ManifestId> }): Promise<void> {
 		assertPinReason(reason);
 		const manifestPath = await this.findManifestPath(id);
 		await this.loadManifest(id, { immutable: true });
 		const pinPath = join(dirname(dirname(manifestPath)), "pins", `${id}${MANIFEST_SUFFIX}`);
 		const current = await readPin(pinPath, id);
 		const reasons = [...new Set([...(current?.reasons ?? []), reason])].sort(comparePaths);
+		const directory = dirname(dirname(manifestPath));
+		const touch = batch?.touches.get(directory) ?? this.touchStore(directory);
+		batch?.touches.set(directory, touch);
 		// 两项写入全部结束后才释放 store 锁；失败可能遗留 pin，不能留下迟到写入。
 		await allCompleted([
 			writeJsonAtomic(pinPath, {
@@ -1458,8 +1486,10 @@ export class SnapshotStore {
 				manifestId: id,
 				reasons,
 				updatedAt: new Date(this.clock()).toISOString(),
-			} satisfies PinRecord),
-			this.touchStore(dirname(dirname(manifestPath))),
+			} satisfies PinRecord).then(() => {
+				if (batch && !current?.reasons.includes(reason)) batch.added.add(id);
+			}),
+			touch,
 		]);
 	}
 
@@ -2905,7 +2935,8 @@ export class SnapshotStore {
 		return this.lock.withLock(`snapshot-store:${await prospectiveCanonicalPath(this.storesRoot)}`, capture);
 	}
 
-	protected async publishManifest(topology: RootTopology, roots: SnapshotRoot[], coverage: string): Promise<SnapshotManifest> {
+	protected async publishManifest(topology: RootTopology, roots: SnapshotRoot[], coverage: string,
+		persistObjects?: () => Promise<void>): Promise<SnapshotManifest> {
 		const storeDirectory = this.storeDirectory(topology);
 		const content = {
 			schemaVersion: SCHEMA_VERSION as 1,
@@ -2920,9 +2951,15 @@ export class SnapshotStore {
 		assertManifest(manifest);
 
 		const manifestPath = join(storeDirectory, "manifests", `${manifestId}${MANIFEST_SUFFIX}`);
-		await this.touchStore(storeDirectory);
 		const bytes = Buffer.from(canonicalJson(manifest), "utf8");
-		await writeContentAddressed(manifestPath, bytes);
+		if (persistObjects === undefined) {
+			await this.touchStore(storeDirectory);
+			await writeContentAddressed(manifestPath, bytes);
+		} else {
+			// 清单临时 inode 可以先刷盘；依赖对象和 GC 元数据均已耐久后才发布可见名字。
+			const ready = allCompleted([persistObjects(), this.touchStore(storeDirectory)]);
+			await allCompleted([ready, writeContentAddressed(manifestPath, bytes, 0o600, { beforeLink: () => ready })]);
+		}
 		this.manifestLocations.set(manifestId, manifestPath);
 		// 只冻结 capture 自建的清单及其嵌套容器；弱集合不会延长路径列表的生命周期。
 		for (const root of roots) {
