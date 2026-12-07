@@ -639,7 +639,7 @@ describe("SnapshotStore", () => {
 
 		expect(changed.manifestId).not.toBe(baseline.manifestId);
 		expect(git.calls.some((call) => call.args[0] === "hash-object")).toBe(true);
-		expect(git.calls.some((call) => call.args[0] === "write-tree")).toBe(true);
+		expect(git.calls.some((call) => call.args[0] === "write-tree" || call.args[0] === "mktree")).toBe(true);
 	});
 
 	it("只对本实例捕获的不可变清单复用内容校验，同 ID 的副本仍须重验", async () => {
@@ -686,7 +686,7 @@ describe("SnapshotStore", () => {
 
 		expect(changed.manifestId).not.toBe(baseline.manifestId);
 		expect(changed.roots.some((root) => root.relativeRoot === "nested-repository")).toBe(true);
-		expect(git.calls.some((call) => call.args[0] === "write-tree")).toBe(true);
+		expect(git.calls.some((call) => call.args[0] === "write-tree" || call.args[0] === "mktree")).toBe(true);
 	});
 
 	it("多 root baseline 未变化时各 root 都命中快路径", async () => {
@@ -1053,7 +1053,7 @@ describe("SnapshotStore", () => {
 		expect(git.missing).toBe(false);
 	});
 
-	it("无变化时跳过 leaf-cache 原子写，且私有 Git 配置只执行一次", async () => {
+	it("私有 Git 配置经模板一次初始化，且无变化时跳过 leaf-cache 原子写", async () => {
 		const workspace = await temporaryRoot("pi-undo-snapshot-");
 		const storeRoot = await temporaryRoot("pi-undo-store-");
 		await writeFixtureFile(workspace, "file.txt", "stable\n");
@@ -1068,8 +1068,14 @@ describe("SnapshotStore", () => {
 		const storeDirectory = join(storesDirectory, (await readdir(storesDirectory))[0]!);
 		const cachePath = join(storeDirectory, "leaf-cache.json");
 		const before = await stat(cachePath, { bigint: true });
-		const configCalls = git.calls.filter((call) => call.args.includes("gc.auto")).length;
-		expect(configCalls).toBeGreaterThan(0);
+		const rootStores = await readdir(join(storeDirectory, "roots"));
+		expect(rootStores).toHaveLength(1);
+		const gitDirectory = join(storeDirectory, "roots", rootStores[0]!, "git");
+		expect(await runGit(workspace, ["--git-dir", gitDirectory, "config", "--get", "gc.auto"])).toBe("0\n");
+		expect(await runGit(workspace, ["--git-dir", gitDirectory, "config", "--get", "maintenance.auto"])).toBe("false\n");
+		const init = git.calls.find((call) => call.args[0] === "init");
+		expect(init?.args.some((arg) => arg.startsWith("--template="))).toBe(true);
+		expect(git.calls.filter((call) => call.args.includes("gc.auto") || call.args.includes("maintenance.auto"))).toEqual([]);
 
 		git.calls.length = 0;
 		await new Promise((resolve) => setTimeout(resolve, 20));
@@ -1982,6 +1988,28 @@ describe("SnapshotStore", () => {
 		await expect(store.assertComplete(manifest.manifestId)).rejects.toMatchObject({ code: "object_missing" });
 	});
 
+	it("batch-check 拒绝与清单不符的 blob 大小", async () => {
+		const workspace = await temporaryRoot("pi-undo-snapshot-");
+		const storeRoot = await temporaryRoot("pi-undo-store-");
+		await writeFixtureFile(workspace, "file.txt", "content\n");
+		const git = new RecordingGitRunner();
+		const store = new SnapshotStore({ storeRoot, git });
+		const manifest = await store.capture(await new RootDiscovery().discover(workspace));
+		const run = git.run.bind(git);
+		const runner = vi.spyOn(git, "run").mockImplementation(async (args, options) => {
+			const result = await run(args, options);
+			if (args[0] !== "cat-file" || args[1] !== "--batch-check") return result;
+			const lines = result.stdout.trimEnd().split("\n");
+			const last = lines.length - 1;
+			lines[last] = lines[last]!.replace(/ (\d+)$/, (_match, size: string) => ` ${Number(size) + 1}`);
+			const stdout = `${lines.join("\n")}\n`;
+			return { ...result, stdout, stdoutBytes: Buffer.from(stdout) };
+		});
+		try {
+			await expect(store.assertComplete(manifest.manifestId)).rejects.toMatchObject({ code: "object_missing" });
+		} finally { runner.mockRestore(); }
+	});
+
 	it("capture 只排除指定的 exact artifact，不按名称前缀扩大范围", async () => {
 		const workspace = await temporaryRoot("pi-undo-snapshot-");
 		const storeRoot = await temporaryRoot("pi-undo-store-");
@@ -2730,6 +2758,47 @@ describe("SnapshotStore", () => {
 		const forged = await publishManifestWithIgnoredPath(storeRoot, manifest, ["unrelated.txt", ignoredPath].sort());
 
 		await expect(store.assertComplete(forged.manifestId)).rejects.toMatchObject({ code: "object_missing" });
+	});
+
+	it.skipIf(process.platform === "win32")("小型平坦 Git tree 直接构造并按 Git tree 顺序验证条目", async () => {
+		const repository = await createGitRepo();
+		temporaryRoots.push(repository.root);
+		for (const name of ["zeta.txt", "file-10.txt", "file-2.txt", "alpha.txt"]) {
+			await writeFixtureFile(repository.root, name, name);
+		}
+		const storeRoot = await temporaryRoot("pi-undo-store-");
+		const git = new RecordingGitRunner();
+		const store = new SnapshotStore({ storeRoot, git, discovery: new RootDiscovery(git) });
+		const topology = await new RootDiscovery(git).discover(repository.root);
+		const manifest = await store.capture(topology);
+		const mktree = git.calls.find((call) => call.args[0] === "mktree");
+		expect(git.calls.filter((call) => call.args[0] === "mktree")).toHaveLength(1);
+		expect(mktree?.args).toEqual(["mktree", "-z"]);
+		const records = Buffer.from(mktree?.options?.stdin as Uint8Array).toString("utf8").split("\0").filter(Boolean);
+		expect(records.map((record) => record.slice(record.indexOf("\t") + 1)).sort())
+			.toEqual(["README.md", "alpha.txt", "file-10.txt", "file-2.txt", "zeta.txt"]);
+		expect(records.every((record) => /^100644 blob [0-9a-f]{40,64}\t/.test(record))).toBe(true);
+		expect(git.calls.some((call) => ["read-tree", "write-tree", "update-index"].includes(call.args[0] ?? ""))).toBe(false);
+		const entries = await store.listTree(manifest.manifestId, ".");
+		expect(entries.filter((entry) => entry.kind === "file").map((entry) => entry.relativePath).sort())
+			.toEqual(["README.md", "alpha.txt", "file-10.txt", "file-2.txt", "zeta.txt"]);
+		await expect(store.assertComplete(manifest.manifestId)).resolves.toBeUndefined();
+	});
+
+	it("嵌套或符号链接路径继续走 Git index 构树", async () => {
+		const repository = await createGitRepo();
+		temporaryRoots.push(repository.root);
+		await writeFixtureFile(repository.root, "target.txt", "target\n");
+		await writeFixtureFile(repository.root, "nested/file.txt", "nested\n");
+		await symlink("target.txt", join(repository.root, "link.txt"));
+		const storeRoot = await temporaryRoot("pi-undo-store-");
+		const git = new RecordingGitRunner();
+		const store = new SnapshotStore({ storeRoot, git, discovery: new RootDiscovery(git) });
+		const topology = await new RootDiscovery(git).discover(repository.root);
+		const manifest = await store.capture(topology);
+		expect(git.calls.some((call) => call.args[0] === "mktree")).toBe(false);
+		expect(git.calls.filter((call) => call.args[0] === "write-tree")).toHaveLength(1);
+		await expect(store.assertComplete(manifest.manifestId)).resolves.toBeUndefined();
 	});
 
 	it("私有 Git 命令显式清除继承的 repository、index 与 worktree 环境", async () => {

@@ -48,8 +48,14 @@ describe("GitRunner", () => {
 		const records: ProcessDiagnostic[] = [];
 		const scope = createOperationScope({ onProcess: (record) => records.push(record) });
 		try {
-			await runWithOperationContext(scope.context, () => new GitRunner().run(["cat-file", "blob", "私密参数"], { env: fake.env }));
-			expect(records).toEqual([{ command: "git:cat-file", durationMs: expect.any(Number), outcome: "exit", exitCode: 0 }]);
+			await runWithOperationContext(scope.context, async () => {
+				await new GitRunner().run(["cat-file", "blob", "私密参数"], { env: fake.env });
+				await new GitRunner().run(["mktree", "-z"], { env: fake.env });
+			});
+			expect(records).toEqual([
+				{ command: "git:cat-file", durationMs: expect.any(Number), outcome: "exit", exitCode: 0 },
+				{ command: "git:mktree", durationMs: expect.any(Number), outcome: "exit", exitCode: 0 },
+			]);
 			expect(JSON.stringify(records)).not.toContain("私密");
 		} finally {
 			scope.dispose();

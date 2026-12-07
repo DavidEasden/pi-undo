@@ -25,7 +25,7 @@ class CountingGitRunner extends GitRunner {
 
 	override async run(args: readonly string[], options: GitRunOptions = {}): Promise<GitRunResult> {
 		this.calls.push([...args]);
-		if (this.failNextWriteTree && args.includes("write-tree")) {
+		if (this.failNextWriteTree && (args.includes("write-tree") || args[0] === "mktree")) {
 			this.failNextWriteTree = false;
 			throw new Error("injected write-tree failure");
 		}
@@ -46,7 +46,7 @@ class FailingRootGitRunner extends CountingGitRunner {
 	failRoot: string | undefined;
 
 	override async run(args: readonly string[], options: GitRunOptions = {}): Promise<GitRunResult> {
-		if (this.failRoot !== undefined && options.cwd === this.failRoot && args.includes("write-tree")) {
+		if (this.failRoot !== undefined && options.cwd === this.failRoot && (args.includes("write-tree") || args[0] === "mktree")) {
 			this.failRoot = undefined;
 			throw new Error("injected root failure");
 		}
@@ -59,7 +59,7 @@ class RootConcurrencyGitRunner extends CountingGitRunner {
 	maxActiveRootCaptures = 0;
 
 	override async run(args: readonly string[], options: GitRunOptions = {}): Promise<GitRunResult> {
-		if (args[0] !== "read-tree") return super.run(args, options);
+		if (args[0] !== "write-tree" && args[0] !== "mktree") return super.run(args, options);
 		this.activeRootCaptures += 1;
 		this.maxActiveRootCaptures = Math.max(this.maxActiveRootCaptures, this.activeRootCaptures);
 		try {

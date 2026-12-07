@@ -65,7 +65,7 @@ export class GitRunner {
 	async run(args: readonly string[], options: GitRunOptions = {}): Promise<GitRunResult> {
 		const started = performance.now();
 		// 仅记录已知子命令名，不保留路径、环境、stdin 或 stderr。
-		const commands = new Set(["cat-file", "ls-files", "ls-tree", "hash-object", "read-tree", "write-tree", "update-index", "rev-parse", "check-ignore", "config", "init"]);
+		const commands = new Set(["cat-file", "ls-files", "ls-tree", "hash-object", "mktree", "read-tree", "write-tree", "update-index", "rev-parse", "check-ignore", "config", "init"]);
 		const command = `git:${args.find((argument) => commands.has(argument)) ?? "other"}`;
 		let outcome = "failed";
 		let exitCode: number | null = null;

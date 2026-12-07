@@ -46,6 +46,7 @@ const HASH_BATCH_MAX_PATHS = process.platform === "win32" ? 128 : 2_048;
 const HASH_BATCH_MAX_ARGUMENT_BYTES = process.platform === "win32" ? 24 * 1024 : 128 * 1024;
 const HASH_BATCH_CONCURRENCY = 4;
 const ROOT_CAPTURE_CONCURRENCY = 4;
+const SMALL_TREE_MAX_ENTRIES = 128;
 const FILE_SYSTEM_INSPECTION_CONCURRENCY = 32;
 const METADATA_BATCH_MAX_PATHS = 2_048;
 const IGNORED_SCAN_MIN_PATHS = 1_024;
@@ -547,6 +548,8 @@ export class SnapshotStore {
 			await mkdir(transactionsRoot, { recursive: true });
 			transactionDirectory = await mkdtemp(join(transactionsRoot, "capture-"));
 			const activeTransactionDirectory = transactionDirectory;
+			let template: Promise<string> | undefined;
+			const getTemplate = () => template ??= createPrivateTemplate(activeTransactionDirectory);
 
 			// 每个 root 使用独立私有 ODB、index 与 worktree；结果保持输入顺序，缓存仍在整个 capture
 			// 持久化成功后统一发布，因此可并行缩短 nested-repository workspace 的关键路径。
@@ -566,7 +569,7 @@ export class SnapshotStore {
 						};
 					}
 					const captured = incremental === undefined
-						? await this.captureRoot(topology, root, activeTransactionDirectory, scope, artifactExclusions, diagnostic)
+						? await this.captureRoot(topology, root, activeTransactionDirectory, scope, artifactExclusions, getTemplate, diagnostic)
 						: await this.captureIncrementalRoot(topology, root, activeTransactionDirectory, scope!, artifactExclusions,
 							incremental.baseline.roots.find((candidate) => candidate.relativeRoot === root.relativeRoot)!, diagnostic);
 					return {
@@ -1517,6 +1520,7 @@ export class SnapshotStore {
 		transactionDirectory: string,
 		scope: readonly string[] | undefined,
 		artifactExclusions: readonly string[],
+		getTemplate: () => Promise<string>,
 		diagnostic?: MutableCaptureDiagnostic,
 	): Promise<CapturedRootResult> {
 		const gitDirectory = this.rootGitDirectory(this.storeDirectory(topology), root);
@@ -1529,18 +1533,15 @@ export class SnapshotStore {
 			.map((candidate) => rootRelativePath(root.relativeRoot, candidate.relativeRoot));
 		const exactExclusions = ownedArtifactExclusions(topology.roots, root.relativeRoot, artifactExclusions);
 		const inclusions = ownedRootInclusions(requestedInclusions, exclusions);
-		const captureTree = async () => {
-			await this.ensurePrivateRepository(gitDirectory);
+		const captureTree = async (retry = false) => {
+			await this.ensurePrivateRepository(gitDirectory, getTemplate);
 			await this.assertNoAlternates(gitDirectory);
-			await this.runGit(["read-tree", "--empty"], { cwd: absoluteRoot, env: environment });
+			// mkdtemp 下从未创建的私有 index 就是空索引；只有分区失效重建时可能已有条目。
+			if (retry) await this.runGit(["read-tree", "--empty"], { cwd: absoluteRoot, env: environment });
 			await this.validateIgnoreQuery(absoluteRoot, environment, root.gitBacked);
 			const staged = await this.stageWorktree(absoluteRoot, environment, root.gitBacked, inclusions, exclusions,
 				exactExclusions, this.visibleLeafCache.get(gitDirectory), transactionDirectory, diagnostic);
-			for (const input of indexInfoBatches(staged.leaves, staged.objectIds)) {
-				await this.runGit(["update-index", "-z", "--index-info"], { cwd: absoluteRoot, env: environment, stdin: input });
-			}
-			const treeId = (await this.runGit(["write-tree"], { cwd: absoluteRoot, env: environment })).trim();
-			if (!isObjectId(treeId)) throw new SnapshotStoreError("capture_failed", "git write-tree 未返回有效对象 ID");
+			const treeId = await this.writeSnapshotTree(absoluteRoot, environment, root.gitBacked, staged.leaves, staged.objectIds);
 			const entries = await this.readTreeEntries(gitDirectory, treeId);
 			await this.checkStoredObjects(gitDirectory, treeId, entries);
 			return { staged, treeId, entries };
@@ -1555,7 +1556,7 @@ export class SnapshotStore {
 		const [candidate, ignoredPresentPaths] = overlap ? await allCompleted([captureTree(), captureIgnored()] as const)
 			: [await captureTree(), await captureIgnored()] as const;
 		// 分区前后发现规则/index/目录已变时，精确 Git 查询取得了新的忽略集合；不能拼上旧的可见 tree。
-		const { staged, treeId, entries } = partitionChanged ? await captureTree() : candidate;
+		const { staged, treeId, entries } = partitionChanged ? await captureTree(true) : candidate;
 		if (overlap) {
 			const census = await this.queryVisibleLeafPaths(absoluteRoot, environment, true, inclusions, exclusions, exactExclusions, true);
 			if (!samePathList([...new Set(census)].sort(comparePaths), entries.map((entry) => entry.relativePath))) {
@@ -1592,7 +1593,6 @@ export class SnapshotStore {
 		const before = await this.readTreeEntries(gitDirectory, baseline.treeId);
 		const cwd = workspaceRootPath(topology.workspaceIdentity, root.relativeRoot);
 		const environment = privateGitEnvironment(gitDirectory, cwd, join(transactionDirectory, `${rootStoreId(root)}.merge.index`));
-		await this.runGit(["read-tree", "--empty"], { cwd, env: environment });
 		const exactExclusions = ownedArtifactExclusions(topology.roots, root.relativeRoot, artifactExclusions);
 		let staged: StagedWorktree | undefined;
 		if (inclusions !== null) {
@@ -1624,11 +1624,7 @@ export class SnapshotStore {
 		if (staged !== undefined) {
 			const objectIds = new Map(retained.map((entry) => [entry.relativePath, entry.objectId]));
 			for (const [path, id] of staged.objectIds) objectIds.set(path, id);
-			for (const input of indexInfoBatches(leaves, objectIds)) {
-				await this.runGit(["update-index", "-z", "--index-info"], { cwd, env: environment, stdin: input });
-			}
-			treeId = (await this.runGit(["write-tree"], { cwd, env: environment })).trim();
-			if (!isObjectId(treeId)) throw new SnapshotStoreError("capture_failed", "增量 write-tree ID 无效");
+			treeId = await this.writeSnapshotTree(cwd, environment, root.gitBacked, leaves, objectIds);
 			entries = await this.readTreeEntries(gitDirectory, treeId);
 			if (entries.length !== leaves.length || entries.some((entry, index) =>
 				entry.relativePath !== expectedPaths[index] || entry.mode !== leaves[index]!.mode ||
@@ -1644,6 +1640,29 @@ export class SnapshotStore {
 			objectClosure: treeObjectClosure(treeId, entries),
 			...(staged === undefined ? {} : { cacheUpdate: { gitDirectory, staged, inclusions } }),
 		};
+	}
+
+	private async writeSnapshotTree(
+		cwd: string, env: GitRunOptions["env"], gitBacked: boolean,
+		leaves: readonly Pick<VisibleLeaf, "relativePath" | "mode">[], objectIds: ReadonlyMap<string, string>,
+	): Promise<string> {
+		// 仅直建小型平坦 Git 根的普通文件树。合成根的忽略查询会读私有 index；
+		// 特殊名字、同名项、符号链接和子树保留 Git 索引自己的路径校验与合并语义。
+		const flat = process.platform !== "win32" && gitBacked && leaves.length > 0 && leaves.length <= SMALL_TREE_MAX_ENTRIES &&
+			leaves.every(({ relativePath, mode }) => (mode === 0o100644 || mode === 0o100755) &&
+				(relativePath === ".gitignore" || /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(relativePath)) &&
+				!relativePath.endsWith(".")) && new Set(leaves.map((leaf) => leaf.relativePath.toLowerCase())).size === leaves.length;
+		const batches = indexInfoBatches(leaves, objectIds, flat);
+		let output: string;
+		if (flat && batches.length === 1) {
+			output = await this.runGit(["mktree", "-z"], { cwd, env, stdin: batches[0] });
+		} else {
+			for (const input of batches) await this.runGit(["update-index", "-z", "--index-info"], { cwd, env, stdin: input });
+			output = await this.runGit(["write-tree"], { cwd, env });
+		}
+		const treeId = output.trim();
+		if (!isObjectId(treeId)) throw new SnapshotStoreError("capture_failed", "私有 Git tree ID 无效");
+		return treeId;
 	}
 
 	private async captureIgnoredPresentPaths(
@@ -2390,7 +2409,7 @@ export class SnapshotStore {
 		this.validatedIgnoreQueries.add(cacheKey);
 	}
 
-	private async ensurePrivateRepository(gitDirectory: string): Promise<void> {
+	private async ensurePrivateRepository(gitDirectory: string, getTemplate?: () => Promise<string>): Promise<void> {
 		try {
 			const metadata = await lstat(join(gitDirectory, "objects"));
 			if (metadata.isDirectory()) {
@@ -2403,9 +2422,19 @@ export class SnapshotStore {
 			}
 		}
 		await mkdir(dirname(gitDirectory), { recursive: true });
-		await this.runGit(["init", "--bare", "--quiet", gitDirectory], { env: cleanGitEnvironment() });
+		// Git 不覆盖旧库配置；只有排他建成的新目录才可依靠模板一次装好两个配置项。
+		const fresh = getTemplate !== undefined && await mkdir(gitDirectory, { mode: 0o700 }).then(() => true, (error) => {
+			if (hasErrorCode(error, "EEXIST")) return false;
+			throw error;
+		});
+		const template = fresh ? [`--template=${await getTemplate!()}`] : [];
+		await this.runGit(["init", "--bare", "--quiet", ...template, gitDirectory], { env: cleanGitEnvironment() });
 		this.visibleLeafCache.delete(gitDirectory);
-		await this.configurePrivateRepository(gitDirectory);
+		if (fresh) this.configuredPrivateRepositories.add(gitDirectory);
+		else {
+			this.configuredPrivateRepositories.delete(gitDirectory);
+			await this.configurePrivateRepository(gitDirectory);
+		}
 	}
 
 	private async configurePrivateRepository(gitDirectory: string): Promise<void> {
@@ -2608,12 +2637,14 @@ export class SnapshotStore {
 		if (lines.length !== expected.length) throw new Error("Git object batch-check 输出数量不匹配");
 		for (let index = 0; index < expected.length; index += 1) {
 			const object = expected[index]!;
+			const expectedSize = unique.get(object.objectId)?.size;
 			const match = lines[index]!.match(/^([0-9a-f]{40,64}) (blob|tree) ([0-9]+)$/);
 			if (
 				match === null ||
 				match[1] !== object.objectId ||
 				match[2] !== object.type ||
-				!Number.isSafeInteger(Number(match[3]))
+				!Number.isSafeInteger(Number(match[3])) ||
+				(expectedSize !== undefined && Number(match[3]) !== expectedSize)
 			) {
 				throw new Error(`Git object batch-check 校验失败：${object.objectId}`);
 			}
@@ -3017,6 +3048,13 @@ function workspaceRelativePath(rootPath: string, relativePath: string): string {
 	return rootPath === "." ? relativePath : `${rootPath}/${relativePath}`;
 }
 
+async function createPrivateTemplate(transactionDirectory: string): Promise<string> {
+	const template = join(transactionDirectory, "git-template");
+	await mkdir(template, { mode: 0o700 });
+	await writeFile(join(template, "config"), "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n", { flag: "wx", mode: 0o600 });
+	return template;
+}
+
 function rootStoreId(root: RootTopologyIdentity): string {
 	return checksum(canonicalJson({
 		relativeRoot: root.relativeRoot,
@@ -3230,6 +3268,7 @@ function parseBatchBlobOutputByOrder(
 function indexInfoBatches(
 	leaves: readonly Pick<VisibleLeaf, "relativePath" | "mode">[],
 	objectIds: ReadonlyMap<string, string>,
+	explicitBlobType = false,
 ): Buffer[] {
 	const result: Buffer[] = [];
 	let records: string[] = [];
@@ -3239,7 +3278,7 @@ function indexInfoBatches(
 		if (objectId === undefined) {
 			throw new SnapshotStoreError("capture_failed", `文件对象 materialize 结果缺失：${leaf.relativePath}`);
 		}
-		const record = `${leaf.mode.toString(8)} ${objectId}\t${leaf.relativePath}\0`;
+		const record = `${leaf.mode.toString(8)} ${explicitBlobType ? "blob " : ""}${objectId}\t${leaf.relativePath}\0`;
 		const recordBytes = Buffer.byteLength(record, "utf8");
 		if (
 			records.length > 0 &&
