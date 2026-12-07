@@ -329,7 +329,17 @@ export class SnapshotStoreError extends Error {
 	}
 }
 
+export interface SnapshotMutationPath {
+	readonly path: string;
+	readonly directory: boolean;
+	readonly removing: boolean;
+	readonly fileModes: readonly number[];
+}
+
 export interface SnapshotStore {
+	readonly exactFileModes?: boolean;
+	/** 按文件后端的现场忽略规则复核拟修改的路径；历史快照不能授权接管刚被排除的文件。 */
+	assertMutablePaths?(topology: RootTopology, paths: readonly SnapshotMutationPath[]): Promise<void>;
 	capture(topology: RootTopology, scope?: readonly string[], options?: CaptureOptions): Promise<SnapshotManifest>;
 	captureBaseline(
 		topology: RootTopology,
@@ -588,35 +598,10 @@ export class SnapshotStore {
 				await this.assertTopology(topology, "捕获期间 topology 已变化", "safety-snapshot");
 			}
 			await incremental?.verifyChanges();
-			const content = {
-				schemaVersion: SCHEMA_VERSION as 1,
-				workspaceIdentity: topology.workspaceIdentity,
-				topologyFingerprint: topology.fingerprint,
-				coverage,
-				roots,
-				createdAt: new Date(this.clock()).toISOString(),
-			};
-			const manifestId = checksum(canonicalJson(content)) as ManifestId;
-			const manifest: SnapshotManifest = { ...content, manifestId };
-			assertManifest(manifest);
-
-			const manifestPath = join(storeDirectory, "manifests", `${manifestId}${MANIFEST_SUFFIX}`);
-			await this.touchStore(storeDirectory);
-			const bytes = Buffer.from(canonicalJson(manifest), "utf8");
-			await writeContentAddressed(manifestPath, bytes);
-			this.manifestLocations.set(manifestId, manifestPath);
+			const manifest = await this.publishManifest(topology, roots, coverage);
 			for (const update of cacheUpdates) this.rememberVisibleLeaves(update);
 			// 指纹缓存落盘：让下一个进程（新会话）的首次 capture 跳过全量内容 hash。
 			if (options.persistLeafCache !== false && options.deferMaintenance !== true) await this.persistLeafCache(storeDirectory);
-			// 只冻结 capture 自建的清单及其嵌套容器；弱集合不会延长路径列表的生命周期。
-			for (const root of roots) {
-				Object.freeze(root.ignoredPresentPaths);
-				Object.freeze(root);
-			}
-			Object.freeze(roots);
-			this.validatedManifests.add(Object.freeze(manifest));
-			// 首次撤销会立刻加载刚发布的清单。可复用已校验原件，但每次加载仍须重读、比对磁盘字节。
-			this.rememberManifestDigest(manifestId, { digest: checksum(bytes), immutable: new WeakRef(manifest) });
 			return manifest;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError) {
@@ -1064,6 +1049,10 @@ export class SnapshotStore {
 		return this.loadManifestFromPath(id, await this.findManifestPath(id), options.immutable === true);
 	}
 
+	protected validateStoredManifest(value: unknown): SnapshotManifest {
+		return assertManifest(value);
+	}
+
 	private async loadManifestFromPath(id: ManifestId, manifestPath: string, immutable = true): Promise<SnapshotManifest> {
 		try {
 			const bytes = await readFile(manifestPath);
@@ -1074,7 +1063,7 @@ export class SnapshotStore {
 			let manifest = immutable ? entry.immutable?.deref() : undefined;
 			if (manifest === undefined) {
 				const value: unknown = JSON.parse(bytes.toString("utf8"));
-				manifest = entry === cached ? value as SnapshotManifest : assertManifest(value);
+				manifest = entry === cached ? value as SnapshotManifest : this.validateStoredManifest(value);
 				if (manifest.manifestId !== id) {
 					throw new SnapshotStoreError("manifest_invalid", "manifest 文件名与内容 ID 不一致");
 				}
@@ -1282,7 +1271,7 @@ export class SnapshotStore {
 		return this.readBlobOperation(id, requests, true);
 	}
 
-	private async readBlobOperation(
+	protected async readBlobOperation(
 		id: ManifestId,
 		requests: readonly SnapshotBlobRequest[],
 		revalidateManifest: boolean,
@@ -2870,7 +2859,44 @@ export class SnapshotStore {
 		}
 	}
 
-	private storeDirectory(topology: RootTopology): string {
+	/** Git 与文件后端共用清单格式、原子发布、持久 pin 和 GC 锁。 */
+	protected async withCaptureStoreLock<T>(workspace: string, capture: () => Promise<T>): Promise<T> {
+		await this.assertPrivateStore(workspace);
+		return this.lock.withLock(`snapshot-store:${await prospectiveCanonicalPath(this.storesRoot)}`, capture);
+	}
+
+	protected async publishManifest(topology: RootTopology, roots: SnapshotRoot[], coverage: string): Promise<SnapshotManifest> {
+		const storeDirectory = this.storeDirectory(topology);
+		const content = {
+			schemaVersion: SCHEMA_VERSION as 1,
+			workspaceIdentity: topology.workspaceIdentity,
+			topologyFingerprint: topology.fingerprint,
+			coverage,
+			roots,
+			createdAt: new Date(this.clock()).toISOString(),
+		};
+		const manifestId = checksum(canonicalJson(content)) as ManifestId;
+		const manifest: SnapshotManifest = { ...content, manifestId };
+		assertManifest(manifest);
+
+		const manifestPath = join(storeDirectory, "manifests", `${manifestId}${MANIFEST_SUFFIX}`);
+		await this.touchStore(storeDirectory);
+		const bytes = Buffer.from(canonicalJson(manifest), "utf8");
+		await writeContentAddressed(manifestPath, bytes);
+		this.manifestLocations.set(manifestId, manifestPath);
+		// 只冻结 capture 自建的清单及其嵌套容器；弱集合不会延长路径列表的生命周期。
+		for (const root of roots) {
+			Object.freeze(root.ignoredPresentPaths);
+			Object.freeze(root);
+		}
+		Object.freeze(roots);
+		this.validatedManifests.add(Object.freeze(manifest));
+		// 首次撤销会立刻加载刚发布的清单。可复用已校验原件，但每次加载仍须重读、比对磁盘字节。
+		this.rememberManifestDigest(manifestId, { digest: checksum(bytes), immutable: new WeakRef(manifest) });
+		return manifest;
+	}
+
+	protected storeDirectory(topology: { workspaceIdentity: string; roots: readonly RootTopologyIdentity[] }): string {
 		const outer = topology.roots.find((root) => root.relativeRoot === ".");
 		if (outer === undefined) {
 			throw new SnapshotStoreError("capture_failed", "topology 缺少 workspace root");
@@ -2922,7 +2948,7 @@ export class SnapshotStore {
 		throw new SnapshotStoreError("manifest_not_found", "manifest 不存在");
 	}
 
-	private async touchStore(storeDirectory: string): Promise<void> {
+	protected async touchStore(storeDirectory: string): Promise<void> {
 		await writeJsonAtomic(join(storeDirectory, GC_METADATA_FILE), {
 			schemaVersion: SCHEMA_VERSION,
 			lastUsedAt: this.clock(),
@@ -2938,7 +2964,7 @@ function freezeParsedJson(value: object): void {
 	Object.freeze(value);
 }
 
-function captureCoverage(workspaceIdentity: string, scope: readonly string[] | undefined): string {
+export function captureCoverage(workspaceIdentity: string, scope: readonly string[] | undefined): string {
 	if (scope === undefined) {
 		return COMPLETE_COVERAGE;
 	}
@@ -2949,7 +2975,7 @@ function captureCoverage(workspaceIdentity: string, scope: readonly string[] | u
 	return `paths:${checksum(canonicalJson(paths))}`;
 }
 
-function captureExclusions(
+export function captureExclusions(
 	workspaceIdentity: string,
 	excludePaths: readonly string[] | undefined,
 ): string[] {
@@ -3464,7 +3490,7 @@ function visibleLeafMetadataCacheable(metadata: VisibleLeafMetadata): boolean {
 	return metadata.dev !== 0n && metadata.ino !== 0n && metadata.ctimeNs > 0n;
 }
 
-async function mapConcurrentOrdered<T, R>(
+export async function mapConcurrentOrdered<T, R>(
 	values: readonly T[],
 	concurrency: number,
 	operation: (value: T) => Promise<R>,
@@ -3840,12 +3866,12 @@ function isStrictRootAncestor(parent: string, child: string): boolean {
 	return parent === "." ? child !== "." : child.startsWith(`${parent}/`);
 }
 
-function isWithin(parent: string, candidate: string): boolean {
+export function isWithin(parent: string, candidate: string): boolean {
 	const value = relative(parent, candidate);
 	return value.length === 0 || (!value.startsWith(`..${sep}`) && value !== ".." && !isAbsolute(value));
 }
 
-async function prospectiveCanonicalPath(path: string): Promise<string> {
+export async function prospectiveCanonicalPath(path: string): Promise<string> {
 	const target = resolve(path);
 	let ancestor = target;
 	while (true) {

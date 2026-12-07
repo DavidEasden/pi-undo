@@ -128,14 +128,16 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			}
 			// 直接 source 核验跳过 safety capture；原生保留 restore-pre/restore-post，
 			// TypeScript 回退的异步 settled baseline 至多再做一次完整发现。
-			const maxScans = process.env.PI_UNDO_DISABLE_NATIVE === "1" ? 3 : 2;
-			const minScans = 2;
+			const snapshotBackend = process.env.PI_UNDO_SNAPSHOT_BACKEND ?? "git";
+			// 此计数器只观察 Git 根发现；文件后端仍复核 workspace 身份，但不应做任何 Git 根发现。
+			const maxScans = snapshotBackend === "files" ? 0 : process.env.PI_UNDO_DISABLE_NATIVE === "1" ? 3 : 2;
+			const minScans = snapshotBackend === "files" ? 0 : 2;
 			for (const scan of scans) {
 				expect(scan).toBeGreaterThanOrEqual(minScans);
 				expect(scan).toBeLessThanOrEqual(maxScans);
 			}
 			const report = JSON.stringify({
-				packages, changedFiles, roots, existingFiles, gitBacked, delayMs, promptMs, inputToUndoMs,
+				packages, changedFiles, roots, existingFiles, gitBacked, snapshotBackend, delayMs, promptMs, inputToUndoMs,
 				inputToFinalizedMs: Math.round(inputToFinalizedMs!), checkpointMs,
 				timingsMs: timings, finalizedTimingsMs: finalizedTimings, redoTimingsMs: redoTimings, scans,
 				nativeDisabled: process.env.PI_UNDO_DISABLE_NATIVE === "1",

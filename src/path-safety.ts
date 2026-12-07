@@ -214,11 +214,16 @@ export function sortedHasPath(sorted: readonly string[], path: string): boolean 
 	return sorted[lowerBound(sorted, path)] === path;
 }
 
-/** 两侧路径已校验，清单的 ignored 叶子按 UTF-16 码元严格排序。 */
-export function sortedPathOverlaps(sorted: readonly string[], path: string): boolean {
-	if (sortedHasPath(sorted, path) || sortedStartsWith(sorted, `${path}/`)) return true;
+/** path 等于某条已排序边界或位于它之下，不匹配相邻的同名前缀。 */
+export function sortedPathIsCovered(sorted: readonly string[], path: string): boolean {
+	if (sortedHasPath(sorted, path)) return true;
 	for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1)) {
 		if (sortedHasPath(sorted, path.slice(0, end))) return true;
 	}
 	return false;
+}
+
+/** 两侧路径已校验，清单的 ignored 叶子按 UTF-16 码元严格排序。 */
+export function sortedPathOverlaps(sorted: readonly string[], path: string): boolean {
+	return sortedStartsWith(sorted, `${path}/`) || sortedPathIsCovered(sorted, path);
 }

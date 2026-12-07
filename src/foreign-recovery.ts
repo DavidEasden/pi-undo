@@ -13,6 +13,7 @@ export async function recoverForeignJournal(
 	dependencies: JournalRecoveryDependencies,
 	journal: JournalStore,
 	onBackup: (path: string) => void,
+	exactFileModes = false,
 ): Promise<JournalRecoveryResult> {
 	const retired = await journal.retireCleanedTransaction(pending);
 	if (retired !== undefined) {
@@ -87,7 +88,7 @@ export async function recoverForeignJournal(
 				if (record.state !== "CLEANED") continue;
 				await assertNoSymlinkEscape(transaction.descriptor.workspaceIdentity, record.path);
 				const expected = decision === "roll_forward" ? record.targetFingerprint : record.sourceFingerprint;
-				if (await fingerprintLeaf(join(transaction.descriptor.workspaceIdentity, record.path), record.path) !== expected) {
+				if (await fingerprintLeaf(join(transaction.descriptor.workspaceIdentity, record.path), record.path, exactFileModes) !== expected) {
 					conflicts += 1;
 				}
 			}

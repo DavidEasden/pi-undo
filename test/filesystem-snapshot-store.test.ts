@@ -1,0 +1,186 @@
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { checksum } from "../src/encoding.ts";
+import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
+import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
+import { GitRunner } from "../src/git-runner.ts";
+import { RestoreEngine } from "../src/restore-engine.ts";
+import { RootDiscovery } from "../src/root-discovery.ts";
+import { bindSnapshotBackend } from "../src/snapshot-backend.ts";
+import { SnapshotStore } from "../src/snapshot-store.ts";
+import { writeFile as fixtureFile } from "./fixtures.ts";
+
+const roots: string[] = [];
+afterEach(async () => {
+	vi.restoreAllMocks();
+	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+async function fixture() {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "pi-undo-files-test-")));
+	roots.push(root);
+	const cwd = join(root, "workspace");
+	const privateRoot = join(root, "private");
+	await mkdir(cwd);
+	const discovery = new FilesystemDiscovery();
+	const topology = await discovery.discover(cwd);
+	const store = new FilesystemSnapshotStore(privateRoot, discovery);
+	const engine = new RestoreEngine({ workspaceRoot: cwd, discovery, store });
+	return { root, cwd, privateRoot, discovery, topology, store, engine };
+}
+
+describe("文件快照后端", () => {
+	it("只认一个工作区，遵守分层忽略与否定规则，范围外和 .git 永不写入对象库", async () => {
+		const git = vi.spyOn(GitRunner.prototype, "run").mockRejectedValue(new Error("不应该运行 git"));
+		const { cwd, topology, store, privateRoot } = await fixture();
+		const files = {
+			".gitignore": "*.log\nvendor/\n/cache\n", ".git/HEAD": "外部元数据", "nested/.GiT/config": "嵌套元数据",
+			"nested/.gitignore": "!keep.log\n", "nested/keep.log": "保留", "nested/drop.log": "忽略",
+			"nested/cache": "局部文件", "visible": "可见", "vendor/a/b": "忽略子树", "cache": "根忽略",
+		};
+		for (const [name, bytes] of Object.entries(files)) await fixtureFile(cwd, name, bytes);
+		const full = await store.capture(topology);
+		expect(full.roots.map((root) => root.relativeRoot)).toEqual(["."]);
+		expect(full.roots[0]!.ignoredPresentPaths).toEqual(["cache", "nested/drop.log", "vendor"]);
+		expect((await store.listTree(full.manifestId, ".")).map((entry) => entry.relativePath)).toEqual([
+			".gitignore", "nested", "nested/.gitignore", "nested/cache", "nested/keep.log", "visible",
+		]);
+		const scope = ["nested/keep.log", "vendor/a/b", "missing"];
+		const scoped = await store.capture(topology, scope);
+		expect(scoped.coverage).toMatch(/^paths:/);
+		expect(scoped.roots[0]!.ignoredPresentPaths).toEqual(["vendor"]);
+		expect(await store.listVisibleLeafPaths(topology, { includePaths: scope })).toEqual(["nested/keep.log"]);
+		expect(await store.listVisibleLeafPaths(topology, { includePaths: [] })).toEqual([]);
+		await expect(store.capture(topology, ["nested/.git/config"])).rejects.toThrow();
+		const stores = join(privateRoot, "files-v1", "stores");
+		const blobs = await readdir(join(stores, (await readdir(stores))[0]!, "blobs"));
+		for (const content of ["外部元数据", "嵌套元数据", "忽略子树", "忽略", "根忽略"]) expect(blobs).not.toContain(checksum(content));
+		expect(git).not.toHaveBeenCalled();
+	});
+
+	it("忽略目录变为可见时只撤回规则和受管兄弟，不接管子树内容", async () => {
+		const { cwd, topology, store, engine } = await fixture();
+		await fixtureFile(cwd, ".gitignore", "private/\n");
+		await fixtureFile(cwd, "private/old", "原本不受管");
+		await fixtureFile(cwd, "private-sibling", "旧");
+		const before = await store.capture(topology);
+		await fixtureFile(cwd, ".gitignore", "");
+		await fixtureFile(cwd, "private/new", "新内容也不能被误删");
+		await fixtureFile(cwd, "private-sibling", "新");
+		const after = await store.capture(topology);
+		const paths = [".gitignore", "private-sibling"];
+		expect((await engine.plan(before, after)).writePaths).toEqual(paths);
+		const undo = await engine.plan(after, before, paths);
+		expect(undo.deletePaths).toEqual([]);
+		await fixtureFile(cwd, "private/old", "外部编辑");
+		expect((await engine.apply(undo, before)).code).toBe("ok");
+		expect((await engine.apply(await engine.plan(before, after, paths), after)).code).toBe("ok");
+		expect(await readFile(join(cwd, "private/old"), "utf8")).toBe("外部编辑");
+		expect(await readFile(join(cwd, "private/new"), "utf8")).toBe("新内容也不能被误删");
+	});
+
+	it("清单之后的现场规则可阻止覆盖，也可阻止重建尚不存在的文件", async () => {
+		const { cwd, topology, store, engine } = await fixture();
+		await fixtureFile(cwd, "dir/value", "旧");
+		const target = await store.capture(topology);
+		for (const exists of [true, false]) {
+			await rm(join(cwd, ".gitignore"), { force: true });
+			if (exists) await fixtureFile(cwd, "dir/value", "新");
+			else await rm(join(cwd, "dir/value"));
+			const current = await store.capture(topology);
+			const plan = await engine.plan(current, target, ["dir/value"]);
+			expect(plan.writePaths).toEqual(["dir/value"]);
+			await fixtureFile(cwd, ".gitignore", "dir/\n");
+			expect((await engine.apply(plan, target)).code).toBe("restore_failed_safe");
+			if (exists) expect(await readFile(join(cwd, "dir/value"), "utf8")).toBe("新");
+			else await expect(lstat(join(cwd, "dir/value"))).rejects.toMatchObject({ code: "ENOENT" });
+		}
+	});
+
+	it.skipIf(process.platform === "win32")("恢复二进制、普通权限位和链接文本，不沿外部链接读取或写入", async () => {
+		const { root, cwd, topology, store, engine } = await fixture();
+		const file = join(cwd, "bin");
+		const outside = join(root, "outside");
+		await writeFile(outside, "外部");
+		await writeFile(file, new Uint8Array([0, 255, 2]));
+		await chmod(file, 0o750);
+		await symlink(outside, join(cwd, "link"));
+		const before = await store.capture(topology);
+		await rm(join(cwd, "link"));
+		await symlink("bin", join(cwd, "link"));
+		await chmod(file, 0o600);
+		await writeFile(file, "修改");
+		const after = await store.capture(topology);
+		expect((await engine.apply(await engine.plan(after, before), before)).code).toBe("ok");
+		expect((await lstat(file)).mode & 0o777).toBe(0o750);
+		expect([...await readFile(file)]).toEqual([0, 255, 2]);
+		expect(await readlink(join(cwd, "link"))).toBe(outside);
+		expect(await readFile(outside, "utf8")).toBe("外部");
+	});
+
+	it.skipIf(process.platform === "win32")("计划之后仅收紧权限也不能被覆盖成 0644", async () => {
+		const { cwd, topology, store, engine } = await fixture();
+		await fixtureFile(cwd, "a", "旧");
+		await chmod(join(cwd, "a"), 0o644);
+		const before = await store.capture(topology);
+		await fixtureFile(cwd, "a", "新");
+		const after = await store.capture(topology);
+		const plan = await engine.plan(after, before, ["a"]);
+		await chmod(join(cwd, "a"), 0o600);
+		expect((await engine.apply(plan, before)).code).toBe("restore_failed_safe");
+		expect((await lstat(join(cwd, "a"))).mode & 0o777).toBe(0o600);
+		expect(await readFile(join(cwd, "a"), "utf8")).toBe("新");
+	});
+
+	it("读取按清单、根、路径和摘要绑定，缓存不能掩盖同长度对象或树损坏", async () => {
+		const { cwd, topology, store, privateRoot } = await fixture();
+		await fixtureFile(cwd, "a", "aaa");
+		await fixtureFile(cwd, "b", "bbb");
+		const m = await store.capture(topology);
+		const blobId = checksum("aaa");
+		await expect(store.readBlob(m.manifestId, ".", blobId, "b")).rejects.toThrow();
+		await expect(store.readBlob(m.manifestId, "nested", blobId)).rejects.toThrow();
+		await expect(store.readBlob(m.manifestId, ".", "../escape")).rejects.toThrow();
+		await expect(store.readBlob(m.manifestId, ".", blobId, ".git/a")).rejects.toThrow();
+		expect(Buffer.from(await store.readBlob(m.manifestId, ".", blobId, "a")).toString()).toBe("aaa");
+		const stores = join(privateRoot, "files-v1", "stores");
+		const directory = join(stores, (await readdir(stores))[0]!);
+		await writeFile(join(directory, "blobs", blobId), "bad");
+		await expect(store.assertComplete(m.manifestId, ["b"])).resolves.toBeUndefined();
+		await expect(store.assertComplete(m.manifestId)).rejects.toThrow();
+		await expect(store.readBlob(m.manifestId, ".", blobId, "a")).rejects.toThrow();
+		await writeFile(join(directory, "trees", m.roots[0]!.treeId!), "[]");
+		await expect(store.listTree(m.manifestId, ".")).rejects.toThrow();
+	});
+
+	it("Git 与文件清单不串库，旧会话不能通过环境变量改写历史格式", async () => {
+		const { cwd, topology, store, privateRoot } = await fixture();
+		await fixtureFile(cwd, "a", "旧");
+		const old = new SnapshotStore({ storeRoot: privateRoot });
+		const git = await old.capture(await new RootDiscovery().discover(cwd));
+		const file = await store.capture(topology);
+		await expect(old.loadManifest(file.manifestId)).rejects.toMatchObject({ code: "manifest_not_found" });
+		await expect(store.loadManifest(git.manifestId)).rejects.toMatchObject({ code: "manifest_not_found" });
+		const identity = { path: join(privateRoot, "session"), headerChecksum: checksum("会话") };
+		const start = { type: "custom", customType: "pi-undo:start", data: { beforeManifestId: git.manifestId } };
+		await expect(bindSnapshotBackend(privateRoot, cwd, identity, [start], "files")).rejects.toThrow("不同格式");
+		expect(await bindSnapshotBackend(privateRoot, cwd, identity, [start], "git")).toBe("git");
+		await expect(bindSnapshotBackend(privateRoot, cwd, identity, [], "files")).rejects.toThrow("不同格式");
+		await expect(bindSnapshotBackend(privateRoot, cwd, identity, [], "btrfs")).rejects.toThrow("未知");
+	});
+
+	it.skipIf(process.platform === "win32")("拒绝把私有目录直接放在工作区或通过链接重定向进去", async () => {
+		const { root, cwd, topology, discovery, privateRoot } = await fixture();
+		await expect(new FilesystemSnapshotStore(join(cwd, "store"), discovery).capture(topology)).rejects.toThrow();
+		await mkdir(privateRoot);
+		await symlink(cwd, join(privateRoot, "files-v1"), "dir");
+		await expect(new FilesystemSnapshotStore(privateRoot, discovery).capture(topology)).rejects.toThrow();
+		await symlink(cwd, join(root, "alias"), "dir");
+		const id = { path: join(root, "session"), headerChecksum: checksum("s") };
+		await expect(bindSnapshotBackend(join(root, "alias", "store"), cwd, id, [], "files")).rejects.toThrow();
+		expect(await readdir(cwd)).toEqual([]);
+	});
+});

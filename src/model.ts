@@ -1,3 +1,6 @@
+/** 文件后端的 ignoredPresentPaths 是实存的保护边界，而 Git 后端的证明是精确叶子。 */
+export const FILES_IGNORE_POLICY = "files-opaque-gitignore-v1";
+
 export type RootState = "active" | "uninitialized" | "broken";
 
 export type ManifestId = string & {

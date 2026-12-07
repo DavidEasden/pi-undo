@@ -19,6 +19,7 @@ export async function preserveStaleTransaction(
 	pending: PendingJournal,
 	journal: JournalStore,
 	persistBoundary: () => Promise<void>,
+	exactFileModes = false,
 ): Promise<string> {
 	const descriptor = pending.descriptor;
 	const workspace = descriptor.workspaceIdentity;
@@ -86,7 +87,7 @@ export async function preserveStaleTransaction(
 	const cleanup: Array<() => Promise<void>> = [];
 	const save = async (path: string, role: "workspace" | "artifact", logicalPath = path, expected?: string): Promise<void> => {
 		const absolute = join(workspace, path);
-		const entry = await snapshotLeaf(absolute, logicalPath, () => assertNoSymlinkEscape(workspace, path));
+		const entry = await snapshotLeaf(absolute, logicalPath, () => assertNoSymlinkEscape(workspace, path), exactFileModes);
 		if (expected !== undefined && entry.kind !== "absent" && entry.fingerprint !== expected) {
 			throw new Error("隔离文件内容已被外部修改");
 		}
@@ -142,7 +143,7 @@ export async function preserveStaleTransaction(
 	return backup;
 }
 
-async function snapshotLeaf(file: string, logicalPath: string, assertPath: () => Promise<void>) {
+async function snapshotLeaf(file: string, logicalPath: string, assertPath: () => Promise<void>, exactFileModes = false) {
 	await assertPath();
 	const stat = async (): Promise<BigIntStats | null> => lstat(file, { bigint: true }).catch((error) => {
 		if (error?.code === "ENOENT") return null;
@@ -169,7 +170,7 @@ async function snapshotLeaf(file: string, logicalPath: string, assertPath: () =>
 		const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
 		try { bytes = await handle.readFile(); }
 		finally { await handle.close(); }
-		fingerprint = fingerprintBytes(logicalPath, bytes, Number(before.mode));
+		fingerprint = fingerprintBytes(logicalPath, bytes, Number(before.mode), exactFileModes);
 	} else if (before !== null) {
 		throw new Error("保留现场仅支持普通文件与符号链接");
 	}

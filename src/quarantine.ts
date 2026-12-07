@@ -75,6 +75,7 @@ export class QuarantineManager {
 	private readonly afterRestoreSourceCleanup: (() => void | Promise<void>) | undefined;
 	private readonly beforeTargetCreate: (() => void | Promise<void>) | undefined;
 	private readonly syncTargetArtifacts: boolean;
+	private readonly exactFileModes: boolean;
 
 	constructor(options: {
 		readonly workspaceRoot: string;
@@ -88,6 +89,8 @@ export class QuarantineManager {
 		readonly afterRestoreSourceCleanup?: () => void | Promise<void>;
 		readonly beforeTargetCreate?: () => void | Promise<void>;
 		readonly syncTargetArtifacts?: boolean;
+		/** 文件后端恢复完整 rwx 位；旧 Git WAL 仍按原来的可执行位解释。 */
+		readonly exactFileModes?: boolean;
 	}) {
 		this.requestedWorkspaceRoot = resolve(options.workspaceRoot);
 		this.workspaceRoot = realpathSync(this.requestedWorkspaceRoot);
@@ -101,6 +104,7 @@ export class QuarantineManager {
 		this.afterRestoreSourceCleanup = options.afterRestoreSourceCleanup;
 		this.beforeTargetCreate = options.beforeTargetCreate;
 		this.syncTargetArtifacts = options.syncTargetArtifacts ?? true;
+		this.exactFileModes = options.exactFileModes === true;
 	}
 
 	async replaceFile(request: ReplaceFileRequest): Promise<MutationRecord> {
@@ -108,7 +112,7 @@ export class QuarantineManager {
 		await this.assertPath(request.path);
 		assertFingerprint(request.sourceFingerprint);
 		assertFingerprint(request.targetFingerprint);
-		assertMode(request.targetMode);
+		assertMode(request.targetMode, this.exactFileModes);
 		const artifacts = await this.artifactPaths(request.path, true);
 		const intent = await this.journal.begin({
 			kind: "write",
@@ -158,7 +162,7 @@ export class QuarantineManager {
 			await this.assertPath(request.path);
 			assertFingerprint(request.sourceFingerprint);
 			assertFingerprint(request.targetFingerprint);
-			assertMode(request.targetMode);
+			assertMode(request.targetMode, this.exactFileModes);
 			const artifacts = await this.artifactPaths(request.path, true);
 			prepared.push({
 				request,
@@ -466,7 +470,7 @@ export class QuarantineManager {
 		const source = this.absolute(owned.sourceArtifact);
 		const original = this.absolute(owned.path);
 		await this.assertMutationPaths(owned.path, owned.sourceArtifact);
-		const originalFingerprint = await fingerprintLeaf(original, owned.path);
+		const originalFingerprint = await fingerprintLeaf(original, owned.path, this.exactFileModes);
 		const sourceExists = await exists(source);
 		const sourceWasAbsent = owned.sourceFingerprint === fingerprintAbsent(owned.path);
 		if (owned.state === "CLEANED") {
@@ -562,7 +566,7 @@ export class QuarantineManager {
 		if (owned.state === "INTENT") {
 			const source = this.absolute(owned.sourceArtifact);
 			const original = this.absolute(owned.path);
-			const originalFingerprint = await fingerprintLeaf(original, owned.path);
+			const originalFingerprint = await fingerprintLeaf(original, owned.path, this.exactFileModes);
 			if (owned.sourceFingerprint === fingerprintAbsent(owned.path)) {
 				if (await exists(source) || originalFingerprint !== owned.sourceFingerprint) {
 					throw new QuarantineError("external_concurrency", `INTENT absent source 现场冲突：${owned.path}`);
@@ -679,7 +683,7 @@ export class QuarantineManager {
 			for (const [role, path] of artifacts) {
 				await this.assertArtifactPath(record.path, path);
 				if (!await exists(this.absolute(path))) continue;
-				const fingerprint = await fingerprintLeaf(this.absolute(path), record.path);
+				const fingerprint = await fingerprintLeaf(this.absolute(path), record.path, this.exactFileModes);
 				result.push({ path, role, fingerprint, ordinal: record.ordinal });
 			}
 		}
@@ -822,7 +826,7 @@ export class QuarantineManager {
 	}
 
 	private async assertFingerprint(absolutePath: string, logicalPath: string, expected: string): Promise<void> {
-		const actual = await fingerprintLeaf(absolutePath, logicalPath);
+		const actual = await fingerprintLeaf(absolutePath, logicalPath, this.exactFileModes);
 		if (actual !== expected) {
 			throw new QuarantineError("fingerprint_mismatch", `路径 fingerprint 不匹配：${logicalPath}`);
 		}
@@ -841,21 +845,21 @@ export class QuarantineManager {
 	}
 }
 
-export function fingerprintBytes(path: string, bytes: Uint8Array, mode: number): string {
+export function fingerprintBytes(path: string, bytes: Uint8Array, mode: number, exactFileModes = false): string {
 	return checksum(canonicalJson({
 		path,
 		kind: "file",
-		mode: (mode & 0o111) === 0 ? 0o644 : 0o755,
+		mode: exactFileModes ? mode & 0o7777 : (mode & 0o111) === 0 ? 0o644 : 0o755,
 		content: checksum(bytes),
 	}));
 }
 
-export async function fingerprintFile(file: string, logicalPath: string): Promise<string> {
+export async function fingerprintFile(file: string, logicalPath: string, exactFileModes = false): Promise<string> {
 	const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
 	try {
 		const metadata = await handle.stat();
 		if (!metadata.isFile()) throw new Error("fingerprint 目标不是普通文件");
-		return fingerprintBytes(logicalPath, await handle.readFile(), metadata.mode);
+		return fingerprintBytes(logicalPath, await handle.readFile(), metadata.mode, exactFileModes);
 	} finally {
 		await handle.close();
 	}
@@ -876,14 +880,14 @@ export function fingerprintAbsent(path: string): string {
 	return checksum(canonicalJson({ path, kind: "absent" }));
 }
 
-export async function fingerprintLeaf(file: string, logicalPath: string): Promise<string> {
+export async function fingerprintLeaf(file: string, logicalPath: string, exactFileModes = false): Promise<string> {
 	const metadata = await lstat(file).catch((error) => {
 		if (hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR")) return null;
 		throw error;
 	});
 	if (metadata === null) return fingerprintAbsent(logicalPath);
 	if (metadata.isSymbolicLink()) return fingerprintSymlink(file, logicalPath);
-	if (metadata.isFile()) return fingerprintFile(file, logicalPath);
+	if (metadata.isFile()) return fingerprintFile(file, logicalPath, exactFileModes);
 	throw new Error(`quarantine 只支持普通文件和 symlink：${logicalPath}`);
 }
 
@@ -897,7 +901,8 @@ function assertFingerprint(value: string): void {
 	if (!/^[0-9a-f]{64}$/.test(value)) throw new Error("fingerprint 无效");
 }
 
-function assertMode(mode: number): void {
+function assertMode(mode: number, exactFileModes: boolean): void {
+	if (exactFileModes && Number.isInteger(mode) && mode >= 0 && mode <= 0o777) return;
 	if (mode !== 0o644 && mode !== 0o755) throw new Error("文件 mode 必须是 0644 或 0755");
 }
 

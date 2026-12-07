@@ -1,6 +1,9 @@
 import { join, resolve } from "node:path";
 import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
+import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
+import { FilesystemDiscovery } from "./filesystem-workspace.ts";
+import { bindSnapshotBackend, recordedSnapshotBackend } from "./snapshot-backend.ts";
 import { changesNeedFullCapture, prepareSettlementScope } from "./settlement-scope.ts";
 import { writeJsonAtomic } from "./atomic-fs.ts";
 
@@ -55,12 +58,15 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const sessionState = sessionStateFor(manager);
 	const sessionIdentity = await sessionState.getSessionIdentity() ?? volatileSessionIdentity(manager, context.cwd);
 	const privateRoot = join(manager.getSessionDir(), ".pi-undo");
-	const discovery = new RootDiscovery();
+	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, manager.getEntries());
+	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
 	const initialTopology = await discovery.discover(context.cwd);
 	// 初始 topology 建立后启动常驻 helper，避免冷启动预热与首次 discovery 争用目录读取；
 	// 首次 prompt capture 会等待这次预热完成并复用同一缓存。
 	discovery.warmScanCache(initialTopology.workspaceIdentity);
-	const store = new SnapshotStore({ storeRoot: privateRoot, discovery });
+	const store: SnapshotStore = discovery instanceof FilesystemDiscovery
+		? new FilesystemSnapshotStore(privateRoot, discovery)
+		: new SnapshotStore({ storeRoot: privateRoot, discovery });
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
 	const journal = new JournalStore({ transactionsRoot: join(privateRoot, "transactions") });
@@ -137,9 +143,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		assessCompensatedTransaction: (pending) => journal.isFullyCompensated(pending),
 		...(options.recoverForeignSessions === true ? {
 			preserveStaleTransaction: async (pending: PendingJournal) => {
+				const owner = await recordedSnapshotBackend(privateRoot, pending.descriptor.sessionIdentity) ?? "git";
 				recoveryBackups.push(await preserveStaleTransaction(pending, journal, async () => {
 					await persistRecoveryBoundary(privateRoot, sessionIdentity, manager.getEntries().at(-1)?.id ?? null);
-				}));
+				}, owner === "files" && process.platform !== "win32"));
 				preservedCurrent = true;
 			},
 		} : {}),
@@ -157,6 +164,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const mutationJournal = journal.mutationJournal(pending.descriptor.opId);
 			if (await hasDurablePack(mutationJournal)) {
 				const result = await recoverPackedMutations({
+					exactFileModes: store.exactFileModes,
 					workspaceRoot: context.cwd,
 					journal: mutationJournal,
 					planDigest: pending.descriptor.planDigest,
@@ -164,8 +172,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 					retainArtifacts: decision === "roll_forward",
 				});
 				if (result.kind === "clean" && decision === "roll_forward") {
-					await finalizeDurablePack(mutationJournal, context.cwd);
+					await finalizeDurablePack(mutationJournal, context.cwd, { exactFileModes: store.exactFileModes });
 					await cleanupPackedMutations({
+						exactFileModes: store.exactFileModes,
 						workspaceRoot: context.cwd,
 						journal: mutationJournal,
 						planDigest: pending.descriptor.planDigest,
@@ -173,7 +182,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				}
 				return result;
 			}
-			const quarantine = new QuarantineManager({ workspaceRoot: context.cwd, journal: mutationJournal });
+			const quarantine = new QuarantineManager({ workspaceRoot: context.cwd, journal: mutationJournal, exactFileModes: store.exactFileModes });
 			try {
 				const loaded = await mutationJournal.load();
 				const scopePaths = pending.descriptor.scopePaths;
@@ -218,9 +227,13 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const recovery = new JournalRecovery({
 		...recoveryDependencies,
 		...(options.recoverForeignSessions === true ? {
-			recoverForeignTransaction: (pending) => recoverForeignJournal(
-				pending, recoveryDependencies, journal, (path) => recoveryBackups.push(path),
-			),
+			recoverForeignTransaction: async (pending) => {
+				const owner = await recordedSnapshotBackend(privateRoot, pending.descriptor.sessionIdentity) ?? "git";
+				if (owner !== backend) return {
+					kind: "locked" as const, operations: 0, reason: "foreign_snapshot_backend_mismatch", opId: pending.descriptor.opId,
+				};
+				return recoverForeignJournal(pending, recoveryDependencies, journal, (path) => recoveryBackups.push(path), store.exactFileModes);
+			},
 		} : {}),
 	});
 
@@ -246,12 +259,13 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				const [materialized, finalized] = await Promise.allSettled([
 					materializePackedMutationJournal(mutationJournal, pack),
 					finalizeDurablePack(mutationJournal, context.cwd, {
-						allowCleanedOwnershipWithoutMarker: false,
+						allowCleanedOwnershipWithoutMarker: false, exactFileModes: store.exactFileModes,
 					}),
 				]);
 				if (materialized.status === "rejected") throw materialized.reason;
 				if (finalized.status === "rejected") throw finalized.reason;
 				await cleanupPackedMutations({
+					exactFileModes: store.exactFileModes,
 					workspaceRoot: context.cwd,
 					journal: mutationJournal,
 					planDigest: pack.planDigest,
@@ -328,7 +342,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		resolveTreeTarget: async (targetEntryId) =>
 			resolveTreeTarget(historySource(manager, historyBoundary), sessionIdentity, targetEntryId, resolvedAfter),
-		appendControl: async (customType, data) => appendControlEntry(pi, manager, customType, data),
+		appendControl: async (customType, data) => appendControlEntry(pi, manager, customType,
+			backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: backend } : data),
 		appendCursor: async (cursor) => cursorWriter.appendCursor(cursor, pi, sourceFor(manager)),
 		capture,
 		captureBaseline,

@@ -317,6 +317,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 					const detail = active.recovery?.opId === undefined ? "" : `（op:${active.recovery.opId}）`;
 					const hint = reason === "foreign_session_unavailable" || reason === "foreign_session_invalid" || reason === "foreign_session_changed"
 						? "原会话文件缺失、损坏或已被替换，且仍有未完成的文件操作；已保留全部恢复材料，请恢复原 session JSONL 后重试"
+						: reason === "foreign_snapshot_backend_mismatch"
+							? "旧事务属于另一快照后端；请打开原会话运行 /undo-recover，不要删除恢复材料"
 						: reason === "preserve_current_failed"
 							? "保留当前文件的备份未能安全完成；请检查磁盘空间、访问权限和并发写入后再次运行 /undo-recover，旧恢复材料不会被丢弃"
 							: reason === "foreign_recovery_failed"

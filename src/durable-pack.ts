@@ -395,7 +395,7 @@ export async function publishCachedDurablePack(
 export async function finalizeDurablePack(
 	journal: MutationJournal,
 	workspaceRoot: string,
-	options: { readonly allowCleanedOwnershipWithoutMarker?: boolean } = {},
+	options: { readonly allowCleanedOwnershipWithoutMarker?: boolean; readonly exactFileModes?: boolean } = {},
 ): Promise<void> {
 	const pack = await loadDurablePack(journal, undefined, true);
 	const mutationStates = options.allowCleanedOwnershipWithoutMarker === false
@@ -423,7 +423,7 @@ export async function finalizeDurablePack(
 			}
 			const sourcePath = join(canonicalRoot, ...sourceArtifact.split("/"));
 			try {
-				if (await fingerprintFile(sourcePath, path) !== sourceFingerprint) {
+				if (await fingerprintFile(sourcePath, path, options.exactFileModes) !== sourceFingerprint) {
 					throw new Error(`durable finalization delete source fingerprint 冲突：${path}`);
 				}
 				await fsyncFile(sourcePath);
@@ -457,7 +457,7 @@ export async function finalizeDurablePack(
 				await fsyncFile(absolute);
 			}
 			// 落盘后必须从磁盘读回比对：pack bytes 只证明 pack 自身一致，不能证明工作区文件已正确写入。
-			if (await fingerprintFile(absolute, path) !== leaf.fingerprint) {
+			if (await fingerprintFile(absolute, path, options.exactFileModes) !== leaf.fingerprint) {
 				throw new Error(`durable finalization 后文件 fingerprint 冲突：${path}`);
 			}
 			return;

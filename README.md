@@ -16,14 +16,30 @@ Each completed agent run creates a checkpoint that captures both the Pi session 
 - **后台持久化故障即时锁定** — durable pack finalization 失败会立即进入 `recovery_required`，不会等到下次启动才暴露问题。
 - **Pi 1.3 生命周期兼容** — `before_agent_start` 会忽略 `pi.sendMessage(..., { triggerTurn: true })` 产生的 custom run，避免把没有用户输入边界的内部任务误记为可撤回 run。
 - **No Git workflow** — snapshots use a private object database. No `git commit`, `git stash`, `git reset`, branches, or forges are required.
-- **Nested repositories** and **initialized submodules** are handled as independent roots. Their `.git` metadata is never modified.
+- **嵌套仓库**：默认 Git 后端将仓库与已初始化子模块分别处理。可选文件后端只使用一个工作区根。两者都不修改真实的 `.git` 元数据。
 - **Performance** — batch WAL operations (up to 1,024 files per batch), scoped safety snapshots, prebuilt durable transaction packs, native Rust no-clobber file helper (macOS/Linux, arm64/x64), indexed WAL record and conflict lookups, and parallel manifest blob reads keep restore fast at scale. Unsupported platforms and failed integrity checks automatically use the TypeScript fallback.
 
 ## Requirements
 
 - Pi `1.2.0` 或更高版本（已在 1.2.0、1.3.0 和 1.4.0 上验证，见 [Pi 1.4.0 兼容验证记录](docs/pi-1.4.0-validation.md)）。`1.1.x` 及更早版本不再受支持，也不在 CI 中测试：早期版本的扩展生命周期行为不同（例如 `before_agent_start` 的触发范围与会话 busy 语义），不保证撤回语义正确。历史验证记录见 [Pi 0.86.1 撤回修复与验证记录](docs/pi-0.86.1-validation.md)。
 - Node.js `22.19.0` or later.
-- Git available on `PATH` (used internally for content-addressed snapshots).
+- 默认 `git` 后端需要在 `PATH` 中找到 Git；可选 `files` 后端不需要 Git。
+
+### 不使用 Git 的文件快照
+
+在工作区里**新开一个 Pi 会话**：
+
+```bash
+PI_UNDO_SNAPSHOT_BACKEND=files pi
+```
+
+`files` 把普通文件和符号链接保存为 SHA-256 内容寻址对象，不调用 `git`，不依赖 Git 根，也不要求 Btrfs、APFS 快照或管理员权限。它不是整卷回滚：撤销、重做和崩溃恢复继续使用原有的逐文件校验、工作区锁和持久化事务。在 macOS 上覆盖 100 个已有文件的完整周期对照见[文件后端实测](docs/native-performance.md#macos文件后端与-git-后端完整周期对照)。
+
+- **范围**：工作区是一棵目录树；嵌套仓库和已检出的子模块目录按普通目录处理。永不遍历或修改名为 `.git` 的路径，不跟随工作区符号链接。空目录不单独记录。
+- **忽略规则**：只读工作区内各层的普通 UTF-8 `.gitignore` 文件，规则区分大小写，支持否定规则。不查 Git 索引，因此被规则匹配的已跟踪文件也排除；反过来，**只靠全局 Git 配置或 `.git/info/exclude` 排除的文件可能会被快照**。有此类敏感文件时，先补上工作区规则或继续用 Git 后端。
+- **忽略目录**：只记录遇到的目录边界，不读取其中的内容。规则改变时可以撤回规则本身，但不会据此接管、覆盖或删除该轮任一侧排除的子树；要求整树一致而无法安全证明时拒绝恢复。
+- **存储与权限**：文件对象与清单位于 `<sessionDir>/.pi-undo/files-v1/`，同一工作区内按内容去重。完整捕获会读取所有可见文件；如果项目包含大量未忽略的大文件，应按实际工作负载比较两种后端。普通文件单个上限 256 MiB，不支持的特殊文件或 POSIX 特殊权限位会使捕获失败，不会静默漏记。POSIX 普通 rwx 位会保留，不把 `0600` 放宽到 `0644`；不备份所有者、ACL 或扩展属性。
+- **历史兼容**：后端按会话固定。重开已有文件会话无需再设变量；老的 Git 会话不迁移、不改写。要恢复老会话，取消该变量或指定 `PI_UNDO_SNAPSHOT_BACKEND=git`。两种后端共用事务目录，遇到另一后端尚未完成的事务，请在原会话运行 `/undo-recover`。
 
 ### Native Rust Acceleration
 
@@ -252,7 +268,7 @@ For every completed agent run, `pi-undo` captures:
 1. A **session boundary** — the logical point in Pi's session tree.
 2. A **workspace manifest** — a content-addressed snapshot of the workspace root(s).
 
-Snapshots use a private Git object database and a temporary Git index. They never touch the repository's normal history, `HEAD`, reflog, or stash.
+默认后端用私有 Git 对象库和临时 index；文件后端直接读写私有文件对象。两者都不碰仓库的正常历史、`HEAD`、reflog 或 stash。
 
 The restore flow is:
 
@@ -295,7 +311,7 @@ Ordinary files and symlinks are restored through same-directory, same-filesystem
 ## Safety and Recovery
 
 - Pi `HEAD`, index, refs, reflog, stash, config, and other repository metadata are never modified.
-- Nested repositories and submodules are restored as independent roots. Their `.git` directories are not created or deleted.
+- 默认 Git 后端按独立根恢复嵌套仓库和子模块，文件后端按工作区相对路径恢复；都不创建或删除真实的 `.git` 目录。
 - If the process stops during a restore, startup recovery reads the transaction journal:
   - **Without a trusted cursor marker**: restores the rollback manifest and marks the transaction aborted.
   - **With a trusted cursor marker**: completes cursor durability and commits the transaction.
@@ -347,7 +363,7 @@ jq -s 'group_by(.ordinal) | map(.[-1]) | map(select(.state != "CLEANED")) | .[] 
 
 ## Limitations
 
-- Git-ignored files are not included in snapshots and are not created or deleted during restore.
+- Git 后端按 Git 的可见性规则捕获；文件后端按上文的工作区规则保护忽略边界，两者的覆盖范围不一定相同。
 - Empty directories are not represented in snapshots.
 - Real `.git` metadata is never created, modified, or deleted.
 - The workspace lock prevents concurrent `pi-undo` instances, but cannot prevent editors, watchers, or other processes from writing files concurrently.

@@ -25,13 +25,15 @@ import { allCompleted, checkOperation, rethrowOperationFailure, isUnconfirmedExi
 import { allowsNativeMountFastPaths } from "./native-capabilities.ts";
 import { createNativeFileBatch, nativeRestoreCapability } from "./native-restore.ts";
 import { recoverPackedMutations } from "./packed-recovery.ts";
-import type { ManifestId, RestorePath, SnapshotManifest, SnapshotRoot } from "./model.ts";
+import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import {
 	assertNoSymlinkEscape,
 	assertNoSymlinkParents,
 	MutationPathIndex,
 	relativeSafePath,
 	sortedHasPath,
+	sortedPathIsCovered,
+	sortedPathOverlaps,
 	sortDeletePaths,
 	sortWritePaths,
 } from "./path-safety.ts";
@@ -313,11 +315,14 @@ export class RestoreEngine {
 		reportDurablePackTiming(options, "plan.paths", pathsStarted);
 		const diffStarted = performance.now();
 		const targetIgnoredProof = new IgnoredProofIndex(ignoredWorkspacePaths(target));
+		// 只在文件模式下，把任一侧明确排除的子树留给用户。恢复规则本身不等于接管其中的内容。
+		const opaque = [...current.roots, ...target.roots].filter((root) => root.ignorePolicy === FILES_IGNORE_POLICY)
+			.flatMap((root) => root.ignoredPresentPaths.map((path) => workspacePath(root.relativeRoot, path))).sort();
 		const deleteByRoot = new Map<string, string[]>();
 		const writeByRoot = new Map<string, string[]>();
 
 		for (const [path, owned] of currentPaths) {
-			if (!isScopedPath(path)) continue;
+			if (!isScopedPath(path) || (opaque.length > 0 && sortedPathOverlaps(opaque, path))) continue;
 			const targetOwned = targetPaths.get(path);
 			if (targetOwned !== undefined && !sameEntry(owned.entry, targetOwned.entry)) {
 				if (targetOwned.entry.kind !== owned.entry.kind || targetOwned.entry.kind === "symlink") {
@@ -334,7 +339,8 @@ export class RestoreEngine {
 		}
 
 		for (const [path, owned] of targetPaths) {
-			if (!isScopedPath(path)) continue;
+			if (!isScopedPath(path) || (opaque.length > 0 && (owned.entry.kind === "directory"
+				? sortedPathIsCovered(opaque, path) : sortedPathOverlaps(opaque, path)))) continue;
 			const currentOwned = currentPaths.get(path);
 			if (currentOwned === undefined || !sameEntry(currentOwned.entry, owned.entry)) {
 				appendPath(writeByRoot, owned.root.relativeRoot, path);
@@ -1072,6 +1078,7 @@ export class RestoreEngine {
 			: [prepared.currentPaths, prepared.targetPaths];
 		if (compatibilityMode) {
 			const compatibilityQuarantine = new QuarantineManager({
+				exactFileModes: this.store.exactFileModes,
 				workspaceRoot: this.requestedWorkspaceRoot,
 				journal: options.mutationJournal,
 			});
@@ -1082,7 +1089,16 @@ export class RestoreEngine {
 			return { code: "recovery_required", verifiedPaths: 0, totalPaths: currentPaths.size };
 		}
 		const t1 = performance.now();
-		const visiblePreflight = this.assertCompleteVisibleSubset(
+		const mutationPath = (path: string, removing: boolean) => ({
+			path, removing, directory: (removing ? currentPaths : targetPaths).get(path)?.entry.kind === "directory",
+			fileModes: [currentPaths.get(path), targetPaths.get(path)].flatMap((owned) =>
+				owned?.entry.kind === "file" ? [owned.entry.mode & 0o777] : []),
+		});
+		const mutationCoverage = this.store.assertMutablePaths?.(topologyBefore, [
+			...plan.deletePaths.map((path) => mutationPath(path, true)),
+			...plan.writePaths.map((path) => mutationPath(path, false)),
+		]);
+		const visiblePreflight = allCompleted([mutationCoverage, this.assertCompleteVisibleSubset(
 			topologyBefore,
 			[current, target],
 			options.mutationJournal,
@@ -1093,7 +1109,7 @@ export class RestoreEngine {
 				scopePaths: plan.scopePaths,
 				ownedPaths: [currentPaths, targetPaths],
 			},
-		).then(
+		)]).then(
 			() => true,
 			(error: unknown) => {
 				rethrowOperationFailure(error);
@@ -1209,6 +1225,7 @@ export class RestoreEngine {
 			};
 		}
 		const quarantine = new QuarantineManager({
+			exactFileModes: this.store.exactFileModes,
 			workspaceRoot: this.requestedWorkspaceRoot,
 			journal: options.mutationJournal,
 			syncTargetArtifacts: !durablePackEnabled,
@@ -1287,6 +1304,9 @@ export class RestoreEngine {
 			targetPaths.get(path)?.entry.kind === "file" &&
 			(currentPaths.get(path) === undefined || currentPaths.get(path)?.entry.kind === "file"))) return false;
 		const paths = [...plan.deletePaths, ...plan.writePaths];
+		// 原生 pack v1 只能表示 0644/0755；其他 rwx 组合交给逐项 WAL，绝不放宽权限。
+		if (this.store.exactFileModes && paths.some((path) => [currentPaths.get(path), targetPaths.get(path)].some((owned) =>
+			owned !== undefined && owned.entry.mode !== 0o100644 && owned.entry.mode !== 0o100755))) return false;
 		if (process.platform === "win32") return true;
 		if (paths.some((path) => strictPathAncestors(path).length > 128)) return false;
 		if (process.platform !== "linux") return true;
@@ -1352,6 +1372,7 @@ export class RestoreEngine {
 			if (isUnconfirmedExit(error)) throw error;
 			return withRecoveryBudget(async () => {
 				const packedRecovery = await recoverPackedMutations({
+					exactFileModes: this.store.exactFileModes,
 					workspaceRoot: this.workspaceRoot,
 					journal: options.mutationJournal,
 					planDigest: plan.planDigest,
@@ -1478,7 +1499,7 @@ export class RestoreEngine {
 		const mode = owned.entry.mode & 0o777;
 		return {
 			kind: "file",
-			fingerprint: fingerprintBytes(owned.absolutePath, bytes, mode),
+			fingerprint: fingerprintBytes(owned.absolutePath, bytes, mode, this.store.exactFileModes),
 			mode,
 			bytes,
 		};
@@ -1520,9 +1541,10 @@ export class RestoreEngine {
 	private async sourceFileMetadata(owned: OwnedPath): Promise<BigIntStats | undefined> {
 		try {
 			const metadata = await lstat(this.absolutePath(owned.absolutePath), { bigint: true });
+			const mask = this.store.exactFileModes ? 0o7777 : 0o111;
 			if (!metadata.isFile() || metadata.isSymbolicLink() || owned.entry.blobId === null ||
 				metadata.size !== BigInt(owned.entry.size) ||
-				(metadata.mode & 0o111n) !== BigInt(owned.entry.mode & 0o111)) {
+				(metadata.mode & BigInt(mask)) !== BigInt(owned.entry.mode & mask)) {
 				return undefined;
 			}
 			return metadata;
@@ -1896,7 +1918,7 @@ export class RestoreEngine {
 					targetBytes: bytes,
 					targetMode: target.entry.mode & 0o777,
 					sourceFingerprint: await this.expectedMutationFingerprint(context, path),
-					targetFingerprint: fingerprintBytes(path, bytes, target.entry.mode),
+					targetFingerprint: fingerprintBytes(path, bytes, target.entry.mode, this.store.exactFileModes),
 					beforeInstall,
 				});
 				await context.quarantine.cleanupMutation(record);
@@ -1929,6 +1951,7 @@ export class RestoreEngine {
 				sourceIgnoredPaths: ignoredWorkspacePaths(target),
 				mutationJournal: options.mutationJournal,
 				quarantine: new QuarantineManager({
+					exactFileModes: this.store.exactFileModes,
 					workspaceRoot: this.requestedWorkspaceRoot,
 					journal: options.mutationJournal,
 					syncTargetArtifacts,
@@ -1976,6 +1999,7 @@ export class RestoreEngine {
 		} catch {
 			const pendingRestored = await this.restorePendingMutations(
 				new QuarantineManager({
+					exactFileModes: this.store.exactFileModes,
 					workspaceRoot: this.requestedWorkspaceRoot,
 					journal: options.mutationJournal,
 					syncTargetArtifacts,
@@ -2146,7 +2170,7 @@ export class RestoreEngine {
 			targetBytes: bytes,
 			targetMode: target.entry.mode & 0o777,
 			sourceFingerprint: await this.expectedMutationFingerprint(context, target.absolutePath),
-			targetFingerprint: fingerprintBytes(target.absolutePath, bytes, target.entry.mode),
+			targetFingerprint: fingerprintBytes(target.absolutePath, bytes, target.entry.mode, this.store.exactFileModes),
 			...(this.beforeMutation === undefined ? {} : {
 				beforeInstall: async () => {
 					checkOperation();
@@ -2227,7 +2251,8 @@ export class RestoreEngine {
 				if (allowedManifests.some((manifest) => manifest.roots.some((root) => {
 					if (!isStrictWorkspaceAncestor(root.relativeRoot, path)) return false;
 					const relative = root.relativeRoot === "." ? path : path.slice(root.relativeRoot.length + 1);
-					return sortedHasPath(root.ignoredPresentPaths, relative);
+					return root.ignorePolicy === FILES_IGNORE_POLICY
+						? sortedPathIsCovered(root.ignoredPresentPaths, relative) : sortedHasPath(root.ignoredPresentPaths, relative);
 				}))) continue;
 			}
 			throw new Error(`complete coverage 发现 manifest 集合外路径：${path}`);
@@ -2308,7 +2333,7 @@ export class RestoreEngine {
 				owned.entry.blobId,
 				owned.entry.relativePath,
 			);
-			return fingerprintBytes(path, bytes, owned.entry.mode);
+			return fingerprintBytes(path, bytes, owned.entry.mode, this.store.exactFileModes);
 		}
 		if (await this.pathIsAbsent(path)) return fingerprintAbsent(path);
 		throw new Error(`mutation 前路径不再处于已知叶子状态：${path}`);
@@ -2391,7 +2416,8 @@ export class RestoreEngine {
 		if (!metadata.isFile() || metadata.isSymbolicLink()) {
 			throw new Error(`普通文件类型校验失败：${path}`);
 		}
-		if ((metadata.mode & 0o111n) !== BigInt(owned.entry.mode & 0o111)) {
+		const mask = this.store.exactFileModes ? 0o7777 : 0o111;
+		if ((metadata.mode & BigInt(mask)) !== BigInt(owned.entry.mode & mask)) {
 			throw new Error(`普通文件 mode 校验失败：${path}`);
 		}
 		if (owned.entry.blobId === null) {

@@ -38,6 +38,7 @@ export async function recoverPackedMutations(options: {
 	readonly planDigest: string;
 	readonly decision: "rollback" | "roll_forward";
 	readonly retainArtifacts?: boolean;
+	readonly exactFileModes?: boolean;
 }): Promise<{ readonly kind: "clean" } | { readonly kind: "conflict"; readonly paths: number }> {
 	try {
 		const workspaceRoot = resolve(options.workspaceRoot);
@@ -59,13 +60,13 @@ export async function recoverPackedMutations(options: {
 				if (record.targetArtifact !== null || source.kind !== "file" || target.kind !== "absent") {
 					throw new Error(`packed recovery delete variant 无效：${record.path}`);
 				}
-				await normalizeDeletedRecord(workspaceRoot, record, source, options.decision, options.retainArtifacts === true);
+				await normalizeDeletedRecord(workspaceRoot, record, source, options.decision, options.retainArtifacts === true, options.exactFileModes);
 				return;
 			}
 			if (record.kind !== "write" || record.targetArtifact === null || target.kind !== "file") {
 				throw new Error(`packed recovery write variant 无效：${record.path}`);
 			}
-			await normalizeRecord(workspaceRoot, record, source, target, options.decision, options.retainArtifacts === true);
+			await normalizeRecord(workspaceRoot, record, source, target, options.decision, options.retainArtifacts === true, options.exactFileModes);
 		});
 		const terminalState: MutationState = options.retainArtifacts === true ? "TARGET_VERIFIED" : "CLEANED";
 		const terminalIndex = stateOrder.indexOf(terminalState);
@@ -86,6 +87,7 @@ export async function recoverPackedMutations(options: {
 }
 
 export async function cleanupPackedMutations(options: {
+	readonly exactFileModes?: boolean;
 	readonly workspaceRoot: string;
 	readonly journal: MutationJournal;
 	readonly planDigest: string;
@@ -111,7 +113,7 @@ export async function cleanupPackedMutations(options: {
 			if (await fingerprintLeaf(original, record.path) !== fingerprintAbsent(record.path)) {
 				throw new Error(`packed cleanup delete original 不是 absent：${record.path}`);
 			}
-			await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint, cleanupDirectories);
+			await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint, options.exactFileModes, cleanupDirectories);
 			return;
 		}
 		if (record.kind !== "write" || record.targetArtifact === null) {
@@ -123,8 +125,8 @@ export async function cleanupPackedMutations(options: {
 		} else if (record.state !== "CLEANED") {
 			throw new Error(`packed cleanup target ownership 缺失：${record.path}`);
 		}
-		await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint, cleanupDirectories);
-		await cleanupArtifact(targetArtifact, record.path, record.targetFingerprint, cleanupDirectories);
+		await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint, options.exactFileModes, cleanupDirectories);
+		await cleanupArtifact(targetArtifact, record.path, record.targetFingerprint, options.exactFileModes, cleanupDirectories);
 	});
 	for (const directory of cleanupDirectories) await fsyncDirectory(directory);
 	const advances = records
@@ -192,6 +194,7 @@ async function normalizeDeletedRecord(
 	source: DurableLeaf,
 	decision: "rollback" | "roll_forward",
 	retainArtifacts: boolean,
+	exactFileModes = false,
 ): Promise<void> {
 	if (source.kind !== "file" || record.targetArtifact !== null) {
 		throw new Error(`delete mutation variant 无效：${record.path}`);
@@ -201,18 +204,18 @@ async function normalizeDeletedRecord(
 	const original = join(workspaceRoot, ...record.path.split("/"));
 	const sourceArtifact = join(workspaceRoot, ...record.sourceArtifact.split("/"));
 	const absent = fingerprintAbsent(record.path);
-	const observed = await fingerprintLeaf(original, record.path);
+	const observed = await fingerprintLeaf(original, record.path, exactFileModes);
 	if (observed !== absent && observed !== record.sourceFingerprint) {
 		throw new Error(`delete mutation original 冲突：${record.path}`);
 	}
-	await assertArtifact(sourceArtifact, record.path, record.sourceFingerprint, false);
+	await assertArtifact(sourceArtifact, record.path, record.sourceFingerprint, false, exactFileModes);
 	if (decision === "rollback") {
-		if (observed === absent) await materialize(original, record.path, source);
-		if (!retainArtifacts) await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint);
+		if (observed === absent) await materialize(original, record.path, source, exactFileModes);
+		if (!retainArtifacts) await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint, exactFileModes);
 		return;
 	}
 	if (observed !== absent) throw new Error(`delete mutation roll-forward original 未删除：${record.path}`);
-	if (!retainArtifacts) await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint);
+	if (!retainArtifacts) await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint, exactFileModes);
 }
 
 async function normalizeRecord(
@@ -222,19 +225,20 @@ async function normalizeRecord(
 	target: DurableLeaf,
 	decision: "rollback" | "roll_forward",
 	retainArtifacts: boolean,
+	exactFileModes = false,
 ): Promise<void> {
 	relativeSafePath(workspaceRoot, record.path);
 	await assertNoSymlinkEscape(workspaceRoot, record.path);
 	const original = join(workspaceRoot, ...record.path.split("/"));
 	const sourceArtifact = join(workspaceRoot, ...record.sourceArtifact.split("/"));
 	const targetArtifact = join(workspaceRoot, ...record.targetArtifact!.split("/"));
-	const observed = await fingerprintLeaf(original, record.path);
+	const observed = await fingerprintLeaf(original, record.path, exactFileModes);
 	const absent = fingerprintAbsent(record.path);
 	if (observed !== absent && observed !== record.sourceFingerprint && observed !== record.targetFingerprint) {
 		throw new Error(`packed recovery original 冲突：${record.path}`);
 	}
-	await assertArtifact(sourceArtifact, record.path, record.sourceFingerprint, source.kind === "absent");
-	await assertArtifact(targetArtifact, record.path, record.targetFingerprint, false);
+	await assertArtifact(sourceArtifact, record.path, record.sourceFingerprint, source.kind === "absent", exactFileModes);
+	await assertArtifact(targetArtifact, record.path, record.targetFingerprint, false, exactFileModes);
 	if (observed === record.targetFingerprint) {
 		if (await pathExists(targetArtifact)) {
 			await assertSameFileIdentity(original, targetArtifact, record.path);
@@ -251,14 +255,14 @@ async function normalizeRecord(
 			await unlink(original);
 			await fsyncDirectory(dirname(original));
 		}
-		await materialize(original, record.path, desired);
+		await materialize(original, record.path, desired, exactFileModes);
 		if (retainArtifacts && desired === target) {
 			await linkOwnershipMarker(original, targetArtifact, record.path);
 		}
 	}
 	if (!retainArtifacts) {
-		await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint);
-		await cleanupArtifact(targetArtifact, record.path, record.targetFingerprint);
+		await cleanupArtifact(sourceArtifact, record.path, record.sourceFingerprint, exactFileModes);
+		await cleanupArtifact(targetArtifact, record.path, record.targetFingerprint, exactFileModes);
 	}
 }
 
@@ -274,13 +278,14 @@ async function assertArtifact(
 	logicalPath: string,
 	expectedFingerprint: string,
 	mustBeAbsent: boolean,
+	exactFileModes: boolean,
 ): Promise<void> {
 	const exists = await lstat(path).then(() => true, (error) => {
 		if (hasErrorCode(error, "ENOENT")) return false;
 		throw error;
 	});
 	if (!exists) return;
-	if (mustBeAbsent || await fingerprintFile(path, logicalPath) !== expectedFingerprint) {
+	if (mustBeAbsent || await fingerprintFile(path, logicalPath, exactFileModes) !== expectedFingerprint) {
 		throw new Error(`packed recovery artifact 冲突：${logicalPath}`);
 	}
 }
@@ -311,10 +316,11 @@ async function cleanupArtifact(
 	path: string,
 	logicalPath: string,
 	expectedFingerprint: string,
+	exactFileModes = false,
 	deferredDirectories?: Set<string>,
 ): Promise<void> {
 	try {
-		if (await fingerprintFile(path, logicalPath) !== expectedFingerprint) {
+		if (await fingerprintFile(path, logicalPath, exactFileModes) !== expectedFingerprint) {
 			throw new Error(`packed recovery cleanup artifact 冲突：${logicalPath}`);
 		}
 		await unlink(path);
@@ -328,11 +334,11 @@ async function cleanupArtifact(
 	}
 }
 
-async function materialize(path: string, logicalPath: string, leaf: DurableLeaf): Promise<void> {
+async function materialize(path: string, logicalPath: string, leaf: DurableLeaf, exactFileModes: boolean): Promise<void> {
 	if (leaf.kind === "absent") return;
 	if (leaf.kind !== "file") throw new Error(`packed recovery 暂不支持 symlink：${logicalPath}`);
 	await writeBytesExclusive(path, leaf.bytes, leaf.mode);
-	if (await fingerprintFile(path, logicalPath) !== leaf.fingerprint) {
+	if (await fingerprintFile(path, logicalPath, exactFileModes) !== leaf.fingerprint) {
 		await rm(path, { force: true });
 		throw new Error(`packed recovery materialize 校验失败：${logicalPath}`);
 	}
