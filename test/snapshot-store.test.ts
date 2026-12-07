@@ -444,6 +444,41 @@ describe("SnapshotStore", () => {
 		expect(Buffer.from(await store.readBlob(after.manifestId, ".", keep.blobId!)).toString()).toBe("after\n");
 	});
 
+	it.skipIf(process.platform !== "darwin")("多根精确覆盖用两次完整普查，仍查忽略项并拒绝普查间出现的新文件", async () => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		const child = await createNestedRepo(root, "child");
+		await writeFixtureFile(child.root, ".gitignore", "*.log\n");
+		await writeFixtureFile(child.root, "keep.log", "忽略\n");
+		const topology = await new RootDiscovery().discover(root);
+		const git = new RecordingGitRunner();
+		const store = new SnapshotStore({ storeRoot: await temporaryRoot("pi-undo-store-"), git });
+		const before = await store.capture(topology);
+		const scope = ["README.md", "child/README.md"];
+		await Promise.all([root, child.root].map((path) => writeFixtureFile(path, "README.md", "修改\n")));
+		git.calls.length = 0;
+		const capture = () => store.captureIncremental(topology, before, scope, async () => {}, { topologyAlreadyValidated: true });
+		const after = await capture();
+		const queries = git.calls.filter(({ args }) => args.includes("ls-files") && args.includes("--others"));
+		expect(queries.filter(({ args }) => args.includes("--deleted"))).toHaveLength(4);
+		expect(queries.filter(({ args }) => args.includes("--ignored"))).toHaveLength(2);
+		expect(queries).toHaveLength(6);
+		expect(after.roots).toEqual((await store.capture(topology)).roots);
+
+		const run = git.run.bind(git);
+		let injected = false;
+		using drift = vi.spyOn(git, "run").mockImplementation(async (args, options) => {
+			const result = await run(args, options);
+			if (!injected && options?.cwd === topology.workspaceIdentity && args.includes("--deleted")) {
+				injected = true;
+				await writeFixtureFile(root, "unexpected.txt", "并发写入\n");
+			}
+			return result;
+		});
+		await expect(capture()).rejects.toMatchObject({ code: "capture_failed" });
+		expect(injected).toBe(true);
+	});
+
 	it("目录范围增量捕获包含旧树与新树的后代", async () => {
 		const repository = await createGitRepo();
 		temporaryRoots.push(repository.root);
@@ -1691,9 +1726,11 @@ describe("SnapshotStore", () => {
 		const { root } = await createGitRepo();
 		temporaryRoots.push(root);
 		for (let i = 0; i < 4; i++) await createNestedRepo(root, `nested/r${i}`);
+		const storeRoot = await temporaryRoot("pi-undo-store-");
+		const manifest = await new SnapshotStore({ storeRoot }).capture(await new RootDiscovery().discover(root));
+		// 用新实例确保内容仍是冷的；捕获阶段可以预填同实例的缓存。
 		const git = new RecordingGitRunner();
-		const store = new SnapshotStore({ storeRoot: await temporaryRoot("pi-undo-store-"), git });
-		const manifest = await store.capture(await new RootDiscovery().discover(root));
+		const store = new SnapshotStore({ storeRoot, git });
 		const start = deferred(), drain = deferred();
 		let checks = 0, active = 0, maxChecks = 0, payloads = 0, activePayloads = 0, maxPayloads = 0;
 		const run = git.run.bind(git);
@@ -2783,6 +2820,72 @@ describe("SnapshotStore", () => {
 		expect(entries.filter((entry) => entry.kind === "file").map((entry) => entry.relativePath).sort())
 			.toEqual(["README.md", "alpha.txt", "file-10.txt", "file-2.txt", "zeta.txt"]);
 		await expect(store.assertComplete(manifest.manifestId)).resolves.toBeUndefined();
+	});
+
+	it.skipIf(process.platform !== "darwin").each(["sha1", "sha256"])("多根平坦树批读与 Git 一致，热内容不能掩盖磁盘缺失（%s）", async (format) => {
+		vi.stubEnv("GIT_DEFAULT_HASH", format);
+		try {
+			const { root } = await createGitRepo();
+			temporaryRoots.push(root);
+			await createNestedRepo(root, "child");
+			const bytes = Buffer.from([0, 255, 10]);
+			await writeFixtureFile(root, "empty.txt", "");
+			await writeFixtureFile(root, "copy.bin", bytes);
+			await writeFixtureFile(root, "run.bin", bytes);
+			await chmod(join(root, "run.bin"), 0o755);
+			const git = new RecordingGitRunner();
+			const storeRoot = await temporaryRoot("pi-undo-store-");
+			const store = new SnapshotStore({ storeRoot, git });
+			const manifest = await store.capture(await new RootDiscovery().discover(root));
+			const batches = git.calls.filter(({ args }) => args[0] === "cat-file" && args[1] === "--batch");
+			expect(batches.map(({ options }) => String(options?.stdin).trim().split("\n").length).sort()).toEqual([2, 4]);
+			expect(git.calls.some(({ args }) => args[0] === "ls-tree" || args[1] === "--batch-check")).toBe(false);
+			const entries = await store.listTree(manifest.manifestId, ".");
+			expect(entries).toEqual(await new SnapshotStore({ storeRoot }).listTree(manifest.manifestId, "."));
+			const blob = entries.find((entry) => entry.relativePath === "run.bin")!;
+			expect(blob.mode).toBe(0o100755);
+			expect(blob.blobId).toHaveLength(format === "sha1" ? 40 : 64);
+			git.calls.length = 0;
+			await store.assertComplete(manifest.manifestId, ["run.bin"]);
+			expect(await store.readBlob(manifest.manifestId, ".", blob.blobId!, "run.bin")).toEqual(new Uint8Array(bytes));
+			expect(git.calls.filter(({ args }) => args[0] === "cat-file").map(({ args }) => args[1])).toEqual(["--batch-check"]);
+			const suffix = `/objects/${blob.blobId!.slice(0, 2)}/${blob.blobId!.slice(2)}`;
+			await rm(join(storeRoot, (await filesBelow(storeRoot)).find((path) => path.endsWith(suffix))!));
+			await expect(store.assertComplete(manifest.manifestId, ["run.bin"])).rejects.toMatchObject({ code: "object_missing" });
+		} finally { vi.unstubAllEnvs(); }
+	});
+
+	it.skipIf(process.platform !== "darwin").each(["树条目", "等长内容", "截断"])("小树批读拒绝损坏的%s，不发布清单，随后可重新捕获", async (fault) => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		await createNestedRepo(root, "child");
+		const topology = await new RootDiscovery().discover(root);
+		const git = new ScopedObjectGitRunner();
+		const storeRoot = await temporaryRoot("pi-undo-store-");
+		const store = new SnapshotStore({ storeRoot, git });
+		git.transformBatch = (output) => {
+			if (fault === "截断") return output.subarray(0, -2);
+			const index = fault === "树条目" ? output.indexOf(10) + 1 : output.length - 2;
+			output[index] = output[index]! ^ 1;
+			return output;
+		};
+		await expect(store.capture(topology)).rejects.toMatchObject({ code: "object_missing" });
+		await expectNoPublishedManifest(storeRoot);
+		git.transformBatch = undefined;
+		await expect(store.capture(topology)).resolves.toMatchObject({ coverage: "complete" });
+	});
+
+	it.skipIf(process.platform !== "darwin")("特殊路径和响应超出 64 KiB 的多根继续走原有对象检查", async () => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		const child = await createNestedRepo(root, "child");
+		await writeFixtureFile(root, "中文.txt", "特殊路径");
+		await writeFixtureFile(child.root, "large.bin", Buffer.alloc(64 * 1024 - 4));
+		const git = new RecordingGitRunner();
+		const store = new SnapshotStore({ storeRoot: await temporaryRoot("pi-undo-store-"), git });
+		await store.capture(await new RootDiscovery().discover(root));
+		expect(git.calls.filter(({ args }) => args[0] === "ls-tree")).toHaveLength(2);
+		expect(git.calls.filter(({ args }) => args[0] === "cat-file").map(({ args }) => args[1])).toEqual(["--batch-check", "--batch-check"]);
 	});
 
 	it("嵌套或符号链接路径继续走 Git index 构树", async () => {

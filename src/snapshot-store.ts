@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -47,6 +48,7 @@ const HASH_BATCH_MAX_ARGUMENT_BYTES = process.platform === "win32" ? 24 * 1024 :
 const HASH_BATCH_CONCURRENCY = 4;
 const ROOT_CAPTURE_CONCURRENCY = 4;
 const SMALL_TREE_MAX_ENTRIES = 128;
+const SMALL_TREE_BATCH_BYTES = 64 * 1024;
 const FILE_SYSTEM_INSPECTION_CONCURRENCY = 32;
 const METADATA_BATCH_MAX_PATHS = 2_048;
 const IGNORED_SCAN_MIN_PATHS = 1_024;
@@ -1541,9 +1543,11 @@ export class SnapshotStore {
 			await this.validateIgnoreQuery(absoluteRoot, environment, root.gitBacked);
 			const staged = await this.stageWorktree(absoluteRoot, environment, root.gitBacked, inclusions, exclusions,
 				exactExclusions, this.visibleLeafCache.get(gitDirectory), transactionDirectory, diagnostic);
-			const treeId = await this.writeSnapshotTree(absoluteRoot, environment, root.gitBacked, staged.leaves, staged.objectIds);
-			const entries = await this.readTreeEntries(gitDirectory, treeId);
-			await this.checkStoredObjects(gitDirectory, treeId, entries);
+			const { treeId, batch } = await this.writeSnapshotTree(absoluteRoot, environment, root.gitBacked,
+				staged.leaves, staged.objectIds, topology.roots.length > 1 ? gitDirectory : undefined);
+			const entries = batch?.entries ?? await this.readTreeEntries(gitDirectory, treeId);
+			if (batch !== undefined) await batch.verify();
+			else await this.checkStoredObjects(gitDirectory, treeId, entries);
 			return { staged, treeId, entries };
 		};
 		const directories = root.relativeRoot === "." ? topology.directoriesVisited ?? 0 : 0;
@@ -1594,19 +1598,30 @@ export class SnapshotStore {
 		const cwd = workspaceRootPath(topology.workspaceIdentity, root.relativeRoot);
 		const environment = privateGitEnvironment(gitDirectory, cwd, join(transactionDirectory, `${rootStoreId(root)}.merge.index`));
 		const exactExclusions = ownedArtifactExclusions(topology.roots, root.relativeRoot, artifactExclusions);
+		const census = () => this.queryVisibleLeafPaths(cwd, environment, root.gitBacked, [], exclusions, exactExclusions, true);
+		// 只对小型 Git 根中已有的精确文件尝试合并：先查完整源 index/工作树，再取范围内叶子。
+		// 枚举与旧树不一致、目录/特殊路径或非默认 pathspec 语义时仍使用原 scoped 查询。
+		let firstCensus: string[] | undefined;
 		let staged: StagedWorktree | undefined;
 		if (inclusions !== null) {
 			await this.validateIgnoreQuery(cwd, environment, root.gitBacked);
+			let pathsFromCensus: readonly string[] | undefined;
+			if (process.platform === "darwin" && topology.roots.length > 1 && root.gitBacked && inclusions.length > 0 &&
+				isSmallFlatFileTree(before) && usesDefaultGitPathspecs() &&
+				inclusions.every((name) => before.some((entry) => entry.relativePath === name))) {
+				const live = (await census()).sort(comparePaths);
+				if (samePathList(live, before.map((entry) => entry.relativePath))) pathsFromCensus = inclusions;
+				firstCensus = [...new Set(live)];
+			}
 			// 只生成范围内的 blob，不为临时 delta 创建 index/tree；完整索引在普查后写一次。
 			staged = await this.stageWorktree(cwd, environment, root.gitBacked, inclusions, exclusions, exactExclusions,
-				this.visibleLeafCache.get(gitDirectory), transactionDirectory, diagnostic);
+				this.visibleLeafCache.get(gitDirectory), transactionDirectory, diagnostic, pathsFromCensus);
 		}
 		const retained = before.filter((entry) => !affected(entry.relativePath));
 		const leaves = [...retained, ...(staged?.leaves ?? [])].sort((a, b) => comparePaths(a.relativePath, b.relativePath));
 		const expectedPaths = leaves.map((entry) => entry.relativePath);
 		// 当前 Git 规则/index 仍全量取证，避免 .git 内配置变化扩大可见集合时漏项。
-		const census = () => this.queryVisibleLeafPaths(cwd, environment, root.gitBacked, [], exclusions, exactExclusions, true);
-		if (!samePathList([...new Set(await census())].sort(comparePaths), expectedPaths)) {
+		if (!samePathList(firstCensus ?? [...new Set(await census())].sort(comparePaths), expectedPaths)) {
 			throw new SnapshotStoreError("capture_failed", "增量范围之外的可见路径已变化");
 		}
 		// 受信任 scope 内的 ignored proof 可局部更新；规则文件与 .git 配置变化会在调用方转完整捕获。
@@ -1621,11 +1636,15 @@ export class SnapshotStore {
 		}
 		let treeId = baseline.treeId;
 		let entries = before;
+		let verifyBatch: (() => Promise<void>) | undefined;
 		if (staged !== undefined) {
 			const objectIds = new Map(retained.map((entry) => [entry.relativePath, entry.objectId]));
 			for (const [path, id] of staged.objectIds) objectIds.set(path, id);
-			treeId = await this.writeSnapshotTree(cwd, environment, root.gitBacked, leaves, objectIds);
-			entries = await this.readTreeEntries(gitDirectory, treeId);
+			const written = await this.writeSnapshotTree(cwd, environment, root.gitBacked, leaves, objectIds,
+				topology.roots.length > 1 ? gitDirectory : undefined);
+			treeId = written.treeId;
+			entries = written.batch?.entries ?? await this.readTreeEntries(gitDirectory, treeId);
+			verifyBatch = written.batch?.verify;
 			if (entries.length !== leaves.length || entries.some((entry, index) =>
 				entry.relativePath !== expectedPaths[index] || entry.mode !== leaves[index]!.mode ||
 				entry.objectId !== objectIds.get(entry.relativePath))) {
@@ -1633,7 +1652,8 @@ export class SnapshotStore {
 			}
 			await this.assertVisibleLeavesUnchanged(cwd, staged.leaves, transactionDirectory, staged.objectIds, environment);
 		}
-		await this.checkStoredObjects(gitDirectory, treeId, entries);
+		if (verifyBatch !== undefined) await verifyBatch();
+		else await this.checkStoredObjects(gitDirectory, treeId, entries);
 		return {
 			treeId, coverage: COMPLETE_COVERAGE,
 			...ignoredPresentProof(COMPLETE_COVERAGE, ignoredPresentPaths),
@@ -1644,14 +1664,12 @@ export class SnapshotStore {
 
 	private async writeSnapshotTree(
 		cwd: string, env: GitRunOptions["env"], gitBacked: boolean,
-		leaves: readonly Pick<VisibleLeaf, "relativePath" | "mode">[], objectIds: ReadonlyMap<string, string>,
-	): Promise<string> {
+		leaves: readonly Pick<VisibleLeaf, "relativePath" | "mode" | "size">[], objectIds: ReadonlyMap<string, string>,
+		multiRootDirectory?: string,
+	): Promise<{ treeId: string; batch?: { entries: CapturedTreeEntry[]; verify: () => Promise<void> } }> {
 		// 仅直建小型平坦 Git 根的普通文件树。合成根的忽略查询会读私有 index；
 		// 特殊名字、同名项、符号链接和子树保留 Git 索引自己的路径校验与合并语义。
-		const flat = process.platform !== "win32" && gitBacked && leaves.length > 0 && leaves.length <= SMALL_TREE_MAX_ENTRIES &&
-			leaves.every(({ relativePath, mode }) => (mode === 0o100644 || mode === 0o100755) &&
-				(relativePath === ".gitignore" || /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(relativePath)) &&
-				!relativePath.endsWith(".")) && new Set(leaves.map((leaf) => leaf.relativePath.toLowerCase())).size === leaves.length;
+		const flat = process.platform !== "win32" && gitBacked && isSmallFlatFileTree(leaves);
 		const batches = indexInfoBatches(leaves, objectIds, flat);
 		let output: string;
 		if (flat && batches.length === 1) {
@@ -1662,7 +1680,54 @@ export class SnapshotStore {
 		}
 		const treeId = output.trim();
 		if (!isObjectId(treeId)) throw new SnapshotStoreError("capture_failed", "私有 Git tree ID 无效");
-		return treeId;
+		if (flat && multiRootDirectory !== undefined && process.platform === "darwin" && this.blobCacheMaxBytes > 0 &&
+			(treeId.length === 40 || treeId.length === 64) && leaves.every((leaf) => (leaf.size ?? Infinity) <= SMALL_TREE_BATCH_BYTES)) {
+			const entries = leaves.map(({ relativePath, mode, size }) => ({
+				relativePath, mode, size: size!, objectId: objectIds.get(relativePath)!,
+			})).sort((a, b) => comparePaths(a.relativePath, b.relativePath));
+			const verify = this.prepareFlatTreeCheck(multiRootDirectory, treeId, entries);
+			if (verify !== undefined) return { treeId, batch: { entries, verify } };
+		}
+		return { treeId };
+	}
+
+	/** 构造精确有界的批读请求；到调用方原有的磁盘校验点才执行。 */
+	private prepareFlatTreeCheck(gitDirectory: string, treeId: string, entries: CapturedTreeEntry[]): (() => Promise<void>) | undefined {
+		// 此处路径已由 mktree 快路径限制为 ASCII 普通文件，字符串顺序就是 Git 的字节顺序。
+		const unique = new Map<string, CapturedTreeEntry>();
+		const parts: Buffer[] = [];
+		for (const entry of entries) {
+			if (entry.objectId.length !== treeId.length || (unique.get(entry.objectId)?.size ?? entry.size) !== entry.size) {
+				throw new SnapshotStoreError("object_missing", "私有 tree 中的 blob ID 或长度不一致");
+			}
+			unique.set(entry.objectId, entry);
+			parts.push(Buffer.from(`${entry.mode.toString(8)} ${entry.relativePath}\0`), Buffer.from(entry.objectId, "hex"));
+		}
+		const body = Buffer.concat(parts);
+		const prefix = Buffer.concat([Buffer.from(`${treeId} tree ${body.length}\n`), body, Buffer.from("\n")]);
+		const blobs = [...unique.values()];
+		const stdoutLimit = blobs.reduce((n, entry) => n + entry.size + `${entry.objectId} blob ${entry.size}\n\n`.length, prefix.length);
+		if (stdoutLimit > SMALL_TREE_BATCH_BYTES) return undefined;
+		return async () => {
+			const output = await this.runGitBytes(["cat-file", "--batch"], {
+				env: privateObjectEnvironment(gitDirectory), stdin: `${[treeId, ...unique.keys()].join("\n")}\n`, stdoutLimit,
+			});
+			const hash = (type: string, bytes: Uint8Array) => createHash(treeId.length === 40 ? "sha1" : "sha256")
+				.update(`${type} ${bytes.length}\0`).update(bytes).digest("hex");
+			if (!prefix.equals(output.subarray(0, prefix.length)) || hash("tree", body) !== treeId) {
+				throw new SnapshotStoreError("object_missing", "私有 Git tree 内容与写入条目不匹配");
+			}
+			const loaded = parseBatchBlobOutput(output.subarray(prefix.length), blobs);
+			for (const [id, bytes] of loaded) {
+				if (hash("blob", bytes) !== id) throw new SnapshotStoreError("object_missing", "私有 Git blob 内容摘要不匹配");
+			}
+			for (const [id, bytes] of loaded) this.rememberBlobBytes(gitDirectory, id, bytes);
+			const key = `${gitDirectory}\0${treeId}\0*`;
+			const verified = Promise.resolve(entries);
+			this.treeEntriesCache.set(key, verified);
+			this.cacheTreeEntries(key, verified, entries.length);
+			this.rememberTreeMembership(gitDirectory, treeId, entries);
+		};
 	}
 
 	private async captureIgnoredPresentPaths(
@@ -1696,8 +1761,7 @@ export class SnapshotStore {
 			// 已有 gitMs、缺 partitionMs：轮到采样分区。
 			preferPartition = true;
 		}
-		const partitionAllowed = inclusions.length === 0 && this.largeIgnoredRoots !== undefined &&
-			!["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"].some((key) => process.env[key] !== undefined);
+		const partitionAllowed = inclusions.length === 0 && this.largeIgnoredRoots !== undefined && usesDefaultGitPathspecs();
 		// 冷启动只尝试能现场复核近期目录的 APFS 常驻助手；旧助手或回退扫描不抢正式捕获的时间。
 		const coldNative = partitionAllowed && directoriesVisited >= 2_048 && measured === undefined &&
 			this.forcedIgnoredProofPath === undefined && await this.discovery.canVerifyColdLeaves(cwd);
@@ -1959,6 +2023,7 @@ export class SnapshotStore {
 		cache: ReadonlyMap<string, CachedVisibleLeaf> | undefined,
 		requestDirectory: string,
 		diagnostic?: MutableCaptureDiagnostic,
+		pathsFromCensus?: readonly string[],
 	): Promise<StagedWorktree> {
 		const leaves = await this.collectVisibleLeaves(
 			cwd,
@@ -1968,6 +2033,7 @@ export class SnapshotStore {
 			exclusions,
 			exactExclusions,
 			requestDirectory,
+			pathsFromCensus,
 		);
 		const objectIds = new Map<string, string>();
 		const uncached: VisibleLeaf[] = [];
@@ -2325,8 +2391,9 @@ export class SnapshotStore {
 		exclusions: readonly string[],
 		exactExclusions: ReadonlySet<string>,
 		requestDirectory: string,
+		pathsFromCensus?: readonly string[],
 	): Promise<VisibleLeaf[]> {
-		const paths = await this.queryVisibleLeafPaths(
+		const paths = pathsFromCensus ?? await this.queryVisibleLeafPaths(
 			cwd,
 			environment,
 			gitBacked,
@@ -2493,16 +2560,7 @@ export class SnapshotStore {
 			// 查询范围合并只是优化提示；缓存和 path ownership 仍受原始 scope 约束。
 			const entries = parseTreeEntries(output).filter((entry) =>
 				scopeSet === undefined || treeScopeContains(scopeSet, entry.relativePath));
-			for (const entry of entries) {
-				const membershipKey = treeBlobMembershipKey(gitDirectory, treeId, entry.relativePath);
-				this.treeBlobMembership.delete(membershipKey);
-				this.treeBlobMembership.set(membershipKey, entry.objectId);
-			}
-			while (this.treeBlobMembership.size > TREE_BLOB_MEMBERSHIP_LIMIT) {
-				const oldest = this.treeBlobMembership.keys().next().value as string | undefined;
-				if (oldest === undefined) break;
-				this.treeBlobMembership.delete(oldest);
-			}
+			this.rememberTreeMembership(gitDirectory, treeId, entries);
 			return entries;
 		})();
 		this.treeEntriesCache.set(key, pending);
@@ -2518,6 +2576,19 @@ export class SnapshotStore {
 		} catch (error) {
 			if (this.treeEntriesCache.get(key) === pending) this.dropTreeEntriesCache(key);
 			throw error;
+		}
+	}
+
+	private rememberTreeMembership(gitDirectory: string, treeId: string, entries: readonly CapturedTreeEntry[]): void {
+		for (const entry of entries) {
+			const membershipKey = treeBlobMembershipKey(gitDirectory, treeId, entry.relativePath);
+			this.treeBlobMembership.delete(membershipKey);
+			this.treeBlobMembership.set(membershipKey, entry.objectId);
+		}
+		while (this.treeBlobMembership.size > TREE_BLOB_MEMBERSHIP_LIMIT) {
+			const oldest = this.treeBlobMembership.keys().next().value as string | undefined;
+			if (oldest === undefined) break;
+			this.treeBlobMembership.delete(oldest);
 		}
 	}
 
@@ -3263,6 +3334,17 @@ function parseBatchBlobOutputByOrder(
 		throw new SnapshotStoreError("object_missing", "Git blob batch 输出包含多余内容");
 	}
 	return result;
+}
+
+function usesDefaultGitPathspecs(): boolean {
+	return !["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"].some((key) => process.env[key] !== undefined);
+}
+
+function isSmallFlatFileTree(leaves: readonly Pick<VisibleLeaf, "relativePath" | "mode">[]): boolean {
+	return leaves.length > 0 && leaves.length <= SMALL_TREE_MAX_ENTRIES &&
+		leaves.every(({ relativePath, mode }) => (mode === 0o100644 || mode === 0o100755) &&
+			(relativePath === ".gitignore" || /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(relativePath)) &&
+			!relativePath.endsWith(".")) && new Set(leaves.map((leaf) => leaf.relativePath.toLowerCase())).size === leaves.length;
 }
 
 function indexInfoBatches(
