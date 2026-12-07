@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, open, readdir, readlink, realpath } from "node:fs/promises";
+import { lstat, open, readdir, readlink, realpath, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import ignore from "ignore";
 
@@ -76,9 +76,50 @@ async function assertParentBound(absolute: string): Promise<void> {
 	if (await realpath(dirname(absolute)) !== dirname(absolute)) throw new Error("文件快照父目录绑定已变化");
 }
 
-export async function readWorkspaceLeaf(cwd: string, path: string, symlink: boolean, maxBytes = MAX_FILE_BYTES) {
+async function inspectLeaf(cwd: string, path: string) {
 	const absolute = join(cwd, safeFilePath(cwd, path));
 	const [, stat] = await Promise.all([assertParentBound(absolute), lstat(absolute, { bigint: true })]);
+	return { absolute, stat };
+}
+
+export async function readWorkspaceLeaf(cwd: string, path: string, symlink: boolean, maxBytes = MAX_FILE_BYTES) {
+	return readInspectedLeaf(await inspectLeaf(cwd, path), path, symlink, maxBytes);
+}
+
+const SMALL_LEAF_BATCH = 16, SMALL_LEAF_BYTES = 64 * 1024;
+type LeafBytes = { bytes: Buffer; stat: BigIntStats };
+
+/** 用真实 lstat 划分小批次，打开前后仍复核同一 inode；混有大文件时不扩大原来的在途字节预算。 */
+export async function captureWorkspaceLeaves<T>(cwd: string, candidates: readonly FileCandidate[], fileIO: number,
+	consume: (candidate: FileCandidate, leaf: LeafBytes) => Promise<T>): Promise<T[]> {
+	if (candidates.length < SMALL_LEAF_BATCH) {
+		return mapConcurrentOrdered(candidates, fileIO, async (c) => consume(c, await readWorkspaceLeaf(cwd, c.path, c.symlink)));
+	}
+	const results: T[] = [];
+	for (let i = 0; i < candidates.length; i += SMALL_LEAF_BATCH) {
+		const batch = candidates.slice(i, i + SMALL_LEAF_BATCH);
+		const inspected = await mapConcurrentOrdered(batch, SMALL_LEAF_BATCH, async (c) => ({ c, binding: await inspectLeaf(cwd, c.path) }));
+		const small = inspected.every(({ c, binding }) => !c.symlink && binding.stat.isFile() && binding.stat.size <= BigInt(SMALL_LEAF_BYTES));
+		results.push(...await mapConcurrentOrdered(inspected, small ? SMALL_LEAF_BATCH : fileIO, async ({ c, binding }) =>
+			consume(c, await readInspectedLeaf(binding, c.path, c.symlink, MAX_FILE_BYTES, small))));
+	}
+	return results;
+}
+
+async function readBounded(handle: FileHandle, size: number): Promise<Buffer> {
+	const bytes = Buffer.allocUnsafe(size + 1);
+	let offset = 0;
+	while (offset < bytes.length) {
+		checkOperation();
+		const read = await handle.read(bytes, offset, bytes.length - offset, offset);
+		if (!read.bytesRead) break;
+		offset += read.bytesRead;
+	}
+	return bytes.subarray(0, offset);
+}
+
+async function readInspectedLeaf({ absolute, stat }: { absolute: string; stat: BigIntStats }, path: string, symlink: boolean,
+	maxBytes: number, bounded = false): Promise<LeafBytes> {
 	checkOperation();
 	let bytes: Buffer;
 	if (symlink) {
@@ -90,7 +131,7 @@ export async function readWorkspaceLeaf(cwd: string, path: string, symlink: bool
 		const handle = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
 		try {
 			if (!sameBinding(stat, await handle.stat({ bigint: true }))) throw new Error(`文件打开期间发生变化：${path}`);
-			bytes = await handle.readFile({ signal: currentOperationContext()?.signal });
+			bytes = bounded ? await readBounded(handle, Number(stat.size)) : await handle.readFile({ signal: currentOperationContext()?.signal });
 			if (BigInt(bytes.length) !== stat.size || !sameBinding(stat, await handle.stat({ bigint: true }))) {
 				throw new Error(`文件读取期间发生变化：${path}`);
 			}

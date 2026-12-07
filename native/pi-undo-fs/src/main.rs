@@ -8,6 +8,10 @@ mod scan_directories;
 mod serve;
 #[cfg(target_os = "macos")]
 mod small_objects;
+#[cfg(target_os = "macos")]
+mod target_sync;
+#[cfg(target_os = "macos")]
+mod version_sync;
 #[cfg(unix)]
 use file_batch::{
     ParentDirectory, assert_parent_bindings, capture_source, create_target, install_target, verify_installed,
@@ -134,7 +138,7 @@ fn run() -> Result<(), String> {
             // 增量变更探测目前只在 macOS 的 FSEvents 监听上提供；
             // Linux 继续使用 inotify 的目录缓存路径，避免把未验证语义当成完整覆盖。
             #[cfg(target_os = "macos")]
-            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3","publish-small-blobs-v1"]}"#;
+            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3","publish-small-blobs-v1","sync-pack-targets-v1","sync-version-shards-v1"]}"#;
             #[cfg(target_os = "linux")]
             let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","restore-files-v2","restore-files-v3"]}"#;
             println!("{capabilities}");
@@ -161,6 +165,14 @@ fn run() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     if first == "--publish-small-blobs-v1" {
         return small_objects::run(std::env::args().skip(2));
+    }
+    #[cfg(target_os = "macos")]
+    if first == "--sync-pack-targets-v1" {
+        return target_sync::run(std::env::args().skip(2));
+    }
+    #[cfg(target_os = "macos")]
+    if first == "--sync-version-shards-v1" {
+        return version_sync::run(std::env::args().skip(2));
     }
     if first == "--inspect-batches" {
         let request_path = std::env::args()
@@ -739,6 +751,10 @@ fn load_pack(
     expected_checksum: &str,
 ) -> Result<Pack, String> {
     let bytes = fs::read(path).map_err(error("读取 durable pack 失败"))?;
+    decode_pack(bytes, op_id, plan_digest, expected_checksum)
+}
+
+fn decode_pack(bytes: Vec<u8>, op_id: &str, plan_digest: &str, expected_checksum: &str) -> Result<Pack, String> {
     if sha256(&bytes) != expected_checksum {
         return Err("durable pack 完整 checksum 不匹配".into());
     }

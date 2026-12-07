@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as atomic from "../src/atomic-fs.ts";
+import * as nativeSync from "../src/native-sync.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FileVersions } from "../src/file-versions.ts";
 import type { PathVersion } from "../src/model.ts";
@@ -50,6 +51,55 @@ describe("跨目录版本分片的批量持久化", () => {
 		expect(stage).toHaveBeenCalledTimes(15); expect(dirsSynced()).toBe(1);
 		expect(await resumed.conflicts(versions)).toEqual([]);
 		expect(await readdir(index)).toHaveLength(15);
+	});
+
+	it.each(["失败", "不支持"] as const)("分片屏障%s时不能提前发布任何版本头", async (outcome) => {
+		const versions = await record(Array.from({ length: 8 }, (_, i) => "d" + i));
+		const files = await Promise.all(versions.map(async (v) => (await shard(v.path.split("/")[0]!)).file));
+		const original = await Promise.all(files.map((file) => readFile(file)));
+		vi.spyOn(nativeSync, "canSyncVersionShards").mockResolvedValue(true);
+		const barrier = vi.spyOn(nativeSync, "syncVersionShards").mockImplementation(async (_dir, shards) => {
+			expect(shards).toHaveLength(8);
+			expect(await Promise.all(files.map((p) => readFile(p)))).toEqual(original);
+			for (const s of shards) expect(checksum(await readFile(s.temporary))).toBe(s.digest);
+			if (outcome === "失败") throw new Error("模拟分片刷盘失败");
+			return false;
+		});
+		const stage = vi.spyOn(atomic, "stageJsonReplacement");
+		const reverse = versions.map(undo);
+		const advance = store.advance(reverse);
+		if (outcome === "失败") {
+			await expect(advance).rejects.toThrow("模拟分片刷盘失败");
+			expect(await Promise.all(files.map((p) => readFile(p)))).toEqual(original);
+			expect(await new FileVersions(index, workspace).conflicts(reverse)).toEqual([]);
+		} else {
+			await advance;
+			expect(stage.mock.calls.filter(([, , , sync]) => sync !== false)).toHaveLength(8);
+			expect(await new FileVersions(index, workspace).conflicts(versions)).toEqual([]);
+		}
+		expect(stage.mock.calls.filter(([, , , sync]) => sync === false)).toHaveLength(8);
+		expect(barrier).toHaveBeenCalledOnce(); expect(await readdir(index)).toHaveLength(8);
+	});
+
+	it.each(["退出未确认", "目录替换"] as const)("没有可信的退出与目录绑定证明时不清理或发布临时文件：%s", async (why) => {
+		const versions = await record(Array.from({ length: 8 }, (_, i) => "d" + i));
+		const before = (await readdir(index)).sort();
+		vi.spyOn(nativeSync, "canSyncVersionShards").mockResolvedValue(true);
+		vi.spyOn(nativeSync, "syncVersionShards").mockImplementation(async (_dir, shards) => {
+			if (why === "退出未确认") throw Object.assign(new Error(why), { code: "git_termination_failed" });
+			await rename(index, index + "-old"); await mkdir(index);
+			await Promise.all(shards.map(({ temporary }) => writeFile(temporary, "不是本批文件")));
+			return true;
+		});
+		await expect(store.advance(versions.map(undo))).rejects.toThrow(why === "退出未确认" ? why : "目录绑定");
+		const files = await readdir(index);
+		expect(files.filter((f) => f.endsWith(".tmp"))).toHaveLength(8);
+		if (why === "退出未确认") {
+			expect(files.filter((f) => f.endsWith(".json")).sort()).toEqual(before);
+			expect(await new FileVersions(index, workspace).conflicts(versions.map(undo))).toEqual([]);
+		} else {
+			expect(await Promise.all(files.map((p) => readFile(join(index, p), "utf8")))).toEqual(Array(8).fill("不是本批文件"));
+		}
 	});
 
 	it("按真实父目录读取旧版分片；改名后仍衔接历史，父子会话看到同一份版本", async () => {

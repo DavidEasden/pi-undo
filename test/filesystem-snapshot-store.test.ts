@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as atomic from "../src/atomic-fs.ts";
 import { checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
-import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
+import { captureWorkspaceLeaves, FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import { GitRunner } from "../src/git-runner.ts";
 import { NativeSmallObjectPublisher } from "../src/native-small-objects.ts";
 import { createOperationScope, runWithOperationContext } from "../src/operation-context.ts";
@@ -62,6 +62,56 @@ describe("文件快照后端", () => {
 		const blobs = await readdir(join(stores, (await readdir(stores))[0]!, "blobs"));
 		for (const content of ["外部元数据", "嵌套元数据", "忽略子树", "忽略", "根忽略"]) expect(blobs).not.toContain(checksum(content));
 		expect(git).not.toHaveBeenCalled();
+	});
+
+	it.each([false, true])("整批小文件有界并发，混有大文件仍只让四个正文在途：%s", async (mixed) => {
+		const { cwd } = await fixture();
+		const candidates = Array.from({ length: 16 }, (_, i) => ({ path: "f" + i, symlink: false }));
+		const buffers = candidates.map((_, i) => Buffer.alloc(mixed && i === 7 ? 65537 : i * 3, i));
+		await Promise.all(candidates.map(({ path }, i) => writeFile(join(cwd, path), buffers[i]!)));
+		let release!: () => void, active = 0, peak = 0;
+		const wait = new Promise<void>((resolve) => { release = resolve; });
+		const reading = captureWorkspaceLeaves(cwd, candidates, 4, async (_, { bytes }) => {
+			peak = Math.max(peak, ++active); await wait; active--; return bytes;
+		});
+		try {
+			await vi.waitFor(() => expect(active).toBe(mixed ? 4 : 16));
+			release(); expect(await reading).toEqual(buffers); expect(peak).toBe(mixed ? 4 : 16);
+		} finally { release(); await reading.catch(() => {}); }
+	});
+
+	it.skipIf(process.platform === "win32")("小文件批次任一叶子在枚举后被换成链接，不放行输入或发布清单", async () => {
+		const { cwd, topology, store } = await fixture();
+		const candidates = Array.from({ length: 16 }, (_, i) => ({ path: "f" + i, symlink: false }));
+		await Promise.all(candidates.map(({ path }) => writeFile(join(cwd, path), path)));
+		await rm(join(cwd, "f8")); await symlink("f0", join(cwd, "f8"));
+		await expect(captureWorkspaceLeaves(cwd, candidates, 4, async (_, leaf) => leaf.bytes)).rejects.toThrow();
+		const observed = vi.fn();
+		const gate = vi.spyOn(atomic, "fsyncDirectory").mockRejectedValue(new Error("私有目录未就绪"));
+		await expect(store.capture(topology, undefined, { onWorkspaceObserved: observed })).rejects.toThrow("私有目录未就绪");
+		expect(observed).not.toHaveBeenCalled(); expect(gate).toHaveBeenCalled();
+	});
+
+	it("私有目录准备迟到时，放行前再次检查读取过的忽略规则", async () => {
+		const { cwd, topology, store } = await fixture();
+		await writeFile(join(cwd, ".gitignore"), "旧规则\n");
+		let release!: () => void;
+		const gate = new Promise<void>((ok) => { release = ok; });
+		const sync = atomic.fsyncDirectory;
+		vi.spyOn(atomic, "fsyncDirectory").mockImplementationOnce(async (path) => { await gate; return sync(path); });
+		const workspace = await import("../src/filesystem-workspace.ts");
+		const capture = workspace.captureWorkspaceLeaves;
+		let read!: () => void;
+		const done = new Promise<void>((ok) => { read = ok; });
+		vi.spyOn(workspace, "captureWorkspaceLeaves").mockImplementation(async (...args) => {
+			const result = await capture(...args); read(); return result;
+		});
+		const observed = vi.fn();
+		const result = store.capture(topology, undefined, { onWorkspaceObserved: observed });
+		try {
+			await done; await writeFile(join(cwd, ".gitignore"), "新规则加长\n"); release();
+			await expect(result).rejects.toThrow("目录或忽略规则发生变化"); expect(observed).not.toHaveBeenCalled();
+		} finally { release(); await result.catch(() => {}); }
 	});
 
 	it.each([false, true])("现场读完即可放行，但对象耐久前没有可见清单；注入失败=%s", async (fail) => {

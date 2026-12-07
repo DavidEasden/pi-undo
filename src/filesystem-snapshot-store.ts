@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum, ignoredPresentClosure, topologyFingerprint } from "./encoding.ts";
-import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, readWorkspaceLeaf, safeFilePath, scanFileWorkspace } from "./filesystem-workspace.ts";
+import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, captureWorkspaceLeaves, readWorkspaceLeaf, safeFilePath, scanFileWorkspace } from "./filesystem-workspace.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import { NativeSmallObjectPublisher } from "./native-small-objects.ts";
 import { allCompleted, checkOperation, currentOperationContext, type OperationContext } from "./operation-context.ts";
@@ -147,7 +147,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		await mapConcurrentOrdered(pending, BUFFERED_PUBLISH_IO, ([id, bytes]) => publishObject(directory, id, bytes));
 	}
 
-	private blobWriter(directory: string) {
+	private blobWriter(directory: string | Promise<string>) {
 		const buffered = new Map<string, Buffer>(), published = new Map<string, Promise<void>>();
 		let size = 0, draining: Promise<void> | undefined;
 		let canRotate: boolean | undefined, capability: Promise<boolean> | undefined;
@@ -155,7 +155,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			if (draining || !buffered.size) return draining ?? Promise.resolve();
 			const batch = new Map(buffered);
 			buffered.clear(); size = 0;
-			draining = this.publishBuffered(directory, batch).finally(() => { draining = undefined; });
+			draining = Promise.resolve(directory).then((dir) => this.publishBuffered(dir, batch)).finally(() => { draining = undefined; });
 			for (const id of batch.keys()) published.set(id, draining);
 			return draining;
 		};
@@ -171,12 +171,12 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				if (bytes.length <= BUFFERED_BLOB_BYTES && buffered.size >= GROUP_SYNC_MIN_OBJECTS && canRotate !== false) {
 					// 无助手时保留旧的放行时机：现场阶段只写溢出的对象，不提前逐个刷整批 128 个。
 					if (canRotate === undefined) {
-						canRotate = await (capability ??= this.smallObjects.available(directory));
+						canRotate = await (capability ??= Promise.resolve(directory).then((dir) => this.smallObjects.available(dir)));
 						continue;
 					}
 					await flush(); continue;
 				}
-				const ready = publishObject(directory, id, bytes);
+				const ready = Promise.resolve(directory).then((dir) => publishObject(dir, id, bytes));
 				published.set(id, ready); return ready;
 			}
 		};
@@ -208,26 +208,29 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		const selection = new FileScope(cwd, scope);
 		const excluded = new Set(captureExclusions(cwd, options.excludePaths));
 		return this.withCaptureStoreLock(cwd, async () => {
-			const [directory, scan] = await allCompleted([
-				this.directory(topology, true), scanFileWorkspace(cwd, selection, excluded, true),
-			]);
-			const blobs = join(directory, "blobs");
-			const writer = this.blobWriter(blobs);
-			const leaves = await mapConcurrentOrdered(scan.visible, FILE_IO, async ({ path, symlink }): Promise<FileLeaf> => {
-				const { bytes, stat } = await readWorkspaceLeaf(cwd, path, symlink);
-				if (!symlink && this.exactFileModes && (stat.mode & 0o7000n) !== 0n) {
-					throw new SnapshotStoreError("capture_failed", `文件具有不受支持的特殊权限位：${path}`);
-				}
-				const blobId = checksum(bytes);
-				await writer.add(blobId, bytes);
-				return {
-					relativePath: path, kind: symlink ? "symlink" : "file",
-					mode: symlink ? 0o120000 : this.exactFileModes ? 0o100000 | Number(stat.mode & 0o777n)
-						: (stat.mode & 0o111n) === 0n ? 0o100644 : 0o100755,
-					size: bytes.length, blobId, ...(symlink ? { linkText: bytes.toString("utf8") } : {}),
-				};
-			});
+			// 冷会话创建私有目录和同步目录链时即可读现场；有界写入器只在真正落盘前等目录就绪。
+			const blobsReady = this.directory(topology, true).then((dir) => join(dir, "blobs"));
+			const writer = this.blobWriter(blobsReady);
+			const [blobs, { scan, leaves }] = await allCompleted([blobsReady, (async () => {
+				const scan = await scanFileWorkspace(cwd, selection, excluded, true);
+				const leaves = await captureWorkspaceLeaves(cwd, scan.visible, FILE_IO, async ({ path, symlink }, { bytes, stat }): Promise<FileLeaf> => {
+					if (!symlink && this.exactFileModes && (stat.mode & 0o7000n) !== 0n) {
+						throw new SnapshotStoreError("capture_failed", `文件具有不受支持的特殊权限位：${path}`);
+					}
+					const blobId = checksum(bytes);
+					await writer.add(blobId, bytes);
+					return {
+						relativePath: path, kind: symlink ? "symlink" : "file",
+						mode: symlink ? 0o120000 : this.exactFileModes ? 0o100000 | Number(stat.mode & 0o777n)
+							: (stat.mode & 0o111n) === 0n ? 0o100644 : 0o100755,
+						size: bytes.length, blobId, ...(symlink ? { linkText: bytes.toString("utf8") } : {}),
+					};
+				});
+				return { scan, leaves };
+			})()]);
+			// 私有目录也可能迟到；在放行前的最后一步重新检查目录绑定及忽略规则。
 			await scan.verify();
+			const directory = dirname(blobs);
 			checkOperation();
 			leaves.sort((a, b) => a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0);
 			const tree = Buffer.from(canonicalJson(leaves));

@@ -10,6 +10,9 @@ import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FileVersions } from "../src/file-versions.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import { JournalStore } from "../src/journal.ts";
+import * as nativeSync from "../src/native-sync.ts";
+import { nativeExecutable } from "../src/native-restore.ts";
+import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { workspaceLockPath } from "../src/workspace-lock.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
@@ -88,6 +91,56 @@ it("文件基线在工具写入之后才报错，不重采新现场、不漏报�
 		expect(await t.disk("A")).toBe("本轮");
 	} finally { release(); await task?.catch(() => {}); await t.dispose(); }
 });
+
+it.skipIf(process.platform !== "darwin" || process.env.PI_UNDO_DISABLE_NATIVE === "1")(
+	"32 个硬链接目标未获刷盘回执时保留隔离材料和写入栅栏；重启从磁盘补完", async (ctx) => {
+		const t = await setup("files");
+		const executable = nativeExecutable();
+		let release!: () => void;
+		const gate = new Promise<void>((ok) => { release = ok; });
+		let task: Promise<void> | undefined;
+		try {
+			if (!executable || !await probeNativeCapability(executable, "sync-pack-targets-v1", t.agentDir)) return ctx.skip();
+			const names = Array.from({ length: 32 }, (_, i) => "d" + i % 8 + "/f" + i);
+			await Promise.all(Array.from({ length: 8 }, (_, i) => mkdir(join(t.workspace, "d" + i))));
+			await Promise.all(names.map((p) => writeFile(join(t.workspace, p), "旧:" + p)));
+			let h = await t.open();
+			h.faux.setResponses([fauxAssistantMessage(names.map((p) => fauxToolCall("write", { path: p, content: "新:" + p })),
+				{ stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+			await h.session.prompt("修改八个目录的文件");
+			expect(paths(h)).toEqual([...names].sort());
+			const journal = new JournalStore({ transactionsRoot: join(t.sessionDir, ".pi-undo", "transactions") });
+			const sync = nativeSync.syncPackedTargets;
+			let entered!: (supported: boolean) => void;
+			const ready = new Promise<boolean>((ok) => { entered = ok; });
+			const fault = vi.spyOn(nativeSync, "syncPackedTargets").mockImplementationOnce(async (...args) => {
+				const supported = await sync(...args); entered(supported);
+				if (!supported) return false;
+				await gate; throw new Error("模拟回复丢失");
+			});
+			task = h.session.prompt("/undo");
+			if (!await Promise.race([ready, task.then(() => { throw new Error("未等到刷盘屏障"); })])) return ctx.skip();
+			const [p] = await journal.loadPending();
+			expect(p?.state.phase).toBe("CURSOR_COMMITTED");
+			expect((await lstat(workspaceLockPath(join(t.agentDir, "pi-undo-workspaces-v1", "locks"), "tool-writes-v1"))).isDirectory()).toBe(true);
+			release(); await task;
+			expect(h.runtime().controller.history().locked).toBe(true);
+			const records = await journal.mutationJournal(p!.descriptor.opId).load();
+			expect(records).toHaveLength(32);
+			for (const m of records) {
+				expect(m.state).toBe("TARGET_VERIFIED");
+				expect((await lstat(join(t.workspace, m.targetArtifact!), { bigint: true })).ino)
+					.toBe((await lstat(join(t.workspace, m.path), { bigint: true })).ino);
+			}
+			fault.mockRestore();
+			const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+			expect((await journal.load(p!.descriptor.opId)).state.phase).toBe("COMMITTED");
+			expect(await Promise.all(names.map(t.disk))).toEqual(names.map((p) => "旧:" + p));
+			expect(h.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
+			await h.session.prompt("/redo"); await waitForRecoveryDrain(t.sessionDir);
+			expect(await Promise.all(names.map(t.disk))).toEqual(names.map((p) => "新:" + p));
+		} finally { release(); await task?.catch(() => {}); await t.dispose(); }
+	});
 
 describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 	it.each([false, true])("跨目录版本尚未刷完可做结算取证，不能发布检查点或让另一窗口写入；失败=%s", async (fail) => {

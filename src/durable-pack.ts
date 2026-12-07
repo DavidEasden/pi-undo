@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fsyncDirectory, fsyncFile } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import type { MutationJournal } from "./mutation-journal.ts";
+import { syncPackedTargets } from "./native-sync.ts";
 import { checkOperation } from "./operation-context.ts";
 import { assertNoSymlinkEscape, relativeSafePath } from "./path-safety.ts";
 import { fingerprintAbsent, fingerprintFile, fingerprintFileDigest, fingerprintLeaf, fingerprintSymlink } from "./quarantine.ts";
@@ -400,6 +401,9 @@ export async function finalizeDurablePack(
 	options: { readonly allowCleanedOwnershipWithoutMarker?: boolean; readonly exactFileModes?: boolean } = {},
 ): Promise<void> {
 	const pack = await loadDurablePack(journal, undefined, true);
+	// 正常事务仍有全部归属标记；恢复或部分清理时必须逐项按 WAL 状态核验。
+	if (options.allowCleanedOwnershipWithoutMarker === false &&
+		await syncPackedTargets(resolve(workspaceRoot), pack, options.exactFileModes === true)) return;
 	const mutationStates = options.allowCleanedOwnershipWithoutMarker === false
 		? undefined
 		: new Map((await journal.load()).map((record) => [record.path, record.state]));

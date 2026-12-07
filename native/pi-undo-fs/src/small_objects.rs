@@ -18,7 +18,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn hex(value: &str, len: usize) -> bool {
+pub(crate) fn hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value
             .bytes()
@@ -39,7 +39,7 @@ fn digest(name: &str) -> io::Result<&str> {
     Err(invalid("私有对象临时名无效"))
 }
 
-fn local_apfs(file: &File) -> io::Result<bool> {
+pub(crate) fn local_apfs(file: &File) -> io::Result<bool> {
     let mut info = MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
@@ -49,7 +49,7 @@ fn local_apfs(file: &File) -> io::Result<bool> {
         && unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }.to_bytes() == b"apfs")
 }
 
-fn data_sync(file: &File) -> io::Result<()> {
+pub(crate) fn data_sync(file: &File) -> io::Result<()> {
     if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
         Ok(())
     } else {
@@ -57,7 +57,7 @@ fn data_sync(file: &File) -> io::Result<()> {
     }
 }
 
-fn full_sync(file: &File) -> io::Result<()> {
+pub(crate) fn full_sync(file: &File) -> io::Result<()> {
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC, 0) } == 0 {
         Ok(())
     } else {
@@ -74,14 +74,14 @@ fn same_content(a: &Metadata, b: &Metadata) -> bool {
         && a.mtime_nsec() == b.mtime_nsec()
 }
 
-fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+pub(crate) fn unchanged(a: &Metadata, b: &Metadata) -> bool {
     same_content(a, b)
         && a.nlink() == b.nlink()
         && a.ctime() == b.ctime()
         && a.ctime_nsec() == b.ctime_nsec()
 }
 
-fn checked_file(
+pub(crate) fn checked_file(
     dir: &Directory,
     name: &str,
     id: &str,
@@ -109,7 +109,7 @@ fn checked_file(
     Ok((file, before))
 }
 
-fn named_meta(dir: &Directory, name: &str) -> io::Result<Metadata> {
+pub(crate) fn named_meta(dir: &Directory, name: &str) -> io::Result<Metadata> {
     dir.open_file(OsStr::new(name), READ_FLAGS, 0)?.metadata()
 }
 

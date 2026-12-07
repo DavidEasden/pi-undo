@@ -7,6 +7,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 
+import { JournalStore } from "../src/journal.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { createGitRepo, createNestedRepo } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, waitForRecoveryDrain } from "./pi-sdk.fixture.ts";
@@ -72,9 +73,18 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			});
 			// 从普通输入开始计时，包含输入基线、离线工具执行、结算与首次撤销。
 			const inputStarted = performance.now();
-			let firstToolStartMs: number | undefined;
+			let firstToolStartMs: number | undefined, userBoundaryMs: number | undefined, firstAssistantAt: number | undefined;
+			let assistantToToolMs: number | undefined;
 			const unsubscribe = harness.session.subscribe((event) => {
-				if (event.type === "tool_execution_start" && firstToolStartMs === undefined) firstToolStartMs = Math.round(performance.now() - inputStarted);
+				if (event.type === "message_end" && event.message.role === "user" && userBoundaryMs === undefined) {
+					userBoundaryMs = Math.round(performance.now() - inputStarted);
+				}
+				if (event.type === "message_start" && event.message.role === "assistant") firstAssistantAt ??= performance.now();
+				if (event.type === "tool_execution_start" && firstToolStartMs === undefined) {
+					const now = performance.now();
+					firstToolStartMs = Math.round(now - inputStarted);
+					if (firstAssistantAt !== undefined) assistantToToolMs = Math.round(now - firstAssistantAt);
+				}
 			});
 			let promptMs: number;
 			let inputToUndoMs: number | undefined;
@@ -93,6 +103,16 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			const timings: number[] = [];
 			const finalizedTimings: number[] = [];
 			const redoTimings: number[] = [];
+			let firstOp: string | undefined, cursorAt: number | undefined, cursorToCommittedMs: number | undefined;
+			const setPhases = JournalStore.prototype.setPhases;
+			const phases = vi.spyOn(JournalStore.prototype, "setPhases").mockImplementation(async function (this: JournalStore, id, transitions) {
+				await setPhases.call(this, id, transitions);
+				if (firstOp === undefined && transitions.at(-1)?.phase === "CURSOR_COMMITTED") {
+					firstOp = id; cursorAt = performance.now();
+				} else if (id === firstOp && cursorAt !== undefined && transitions.at(-1)?.phase === "COMMITTED") {
+					cursorToCommittedMs = Math.round(performance.now() - cursorAt);
+				}
+			});
 			const scans: number[] = [];
 			let peakRss = process.memoryUsage().rss;
 			const loopDelay = monitorEventLoopDelay({ resolution: 10 });
@@ -135,6 +155,7 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			} finally {
 				clearInterval(sampler);
 				loopDelay.disable();
+				phases.mockRestore();
 			}
 			// 直接 source 核验跳过 safety capture；原生保留 restore-pre/restore-post，
 			// TypeScript 回退的异步 settled baseline 至多再做一次完整发现。
@@ -148,7 +169,7 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			}
 			const report = JSON.stringify({
 				packages, changedFiles, roots, existingFiles, distinctContents, gitBacked, snapshotBackend, modelDelayDisabled, firstToolStartMs,
-				delayMs, promptMs, inputToUndoMs,
+				userBoundaryMs, assistantToToolMs, cursorToCommittedMs, delayMs, promptMs, inputToUndoMs,
 				inputToFinalizedMs: Math.round(inputToFinalizedMs!), checkpointMs,
 				timingsMs: timings, finalizedTimingsMs: finalizedTimings, redoTimingsMs: redoTimings, scans,
 				nativeDisabled: process.env.PI_UNDO_DISABLE_NATIVE === "1",
@@ -156,6 +177,9 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 				peakRssMiB: Math.round(peakRss / 1024 / 1024),
 				loopDelayP99Ms: Math.round(loopDelay.percentile(99) / 1e6),
 			});
+			expect(userBoundaryMs).toBeDefined();
+			expect(assistantToToolMs).toBeDefined();
+			expect(cursorToCommittedMs).toBeDefined();
 			console.log(report);
 			if (process.env.PI_UNDO_BENCH_DIAG === "1") {
 				const { readdir: listDir } = await import("node:fs/promises");

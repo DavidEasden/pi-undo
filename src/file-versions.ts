@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fsyncDirectory, stageJsonReplacement } from "./atomic-fs.ts";
 import { canonicalJson, checksum, validWriteToken } from "./encoding.ts";
 import type { PathVersion } from "./model.ts";
+import { canSyncVersionShards, syncVersionShards } from "./native-sync.ts";
+import { isUnconfirmedExit, operationHasUnconfirmedExit } from "./operation-context.ts";
 import { assertNoSymlinkParents, relativeSafePath } from "./path-safety.ts";
 import { mapConcurrentOrdered } from "./snapshot-store.ts";
 import type { FileImage } from "./session-file-writes.ts";
@@ -20,7 +22,7 @@ export class FileVersions {
 
 	private async visit<T extends { path: string }>(changes: readonly T[],
 		update: (item: T, head: string | undefined) => string | undefined,
-		options: { allowMissingDirectory?: boolean; confirmDurability?: boolean } = {}) {
+		options: { allowMissingDirectory?: boolean; confirmDurability?: boolean; readOnly?: boolean } = {}) {
 		if (!changes.length) return;
 		await assertNoSymlinkParents(this.workspace, changes.map((c) => c.path));
 		const dirs = new Map<string, T[]>();
@@ -46,8 +48,19 @@ export class FileVersions {
 			if (existing) for (const item of shard.group) existing.push(item);
 			else shards.set(shard.id, shard.group);
 		}
+		const grouped = !options.readOnly && shards.size >= 8 && shards.size <= 64 && await canSyncVersionShards(this.directory);
+		const binding = grouped ? await lstat(this.directory, { bigint: true }) : undefined;
+		const sameIndex = async () => {
+			if (!binding) return true;
+			const now = await lstat(this.directory, { bigint: true });
+			return now.isDirectory() && binding.ino !== 0n && now.dev === binding.dev && now.ino === binding.ino &&
+				now.birthtimeNs === binding.birthtimeNs && await realpath(this.directory) === this.directory;
+		};
+		const checkIndex = async () => { if (!await sameIndex()) throw new Error("版本索引目录绑定已变化"); };
+		if (grouped) await checkIndex();
 		const staged = new Map<string, string>();
-		let directoryNeedsSync = false;
+		const deferred: { file: string; temporary: string; mode: number; value: unknown; digest: string }[] = [];
+		let directoryNeedsSync = false, stopped = true;
 		try {
 			await mapConcurrentOrdered([...shards], SHARD_CONCURRENCY, async ([id, group]) => {
 				const file = join(this.directory, id + ".json");
@@ -60,9 +73,23 @@ export class FileVersions {
 				}
 				if (dirty) {
 					const record = { schemaVersion: 1, id, heads };
-					staged.set(file, await stageJsonReplacement(file, { ...record, checksum: checksum(canonicalJson(record)) }, mode));
+					const value = { ...record, checksum: checksum(canonicalJson(record)) };
+					const temporary = await stageJsonReplacement(file, value, mode, !grouped);
+					staged.set(file, temporary);
+					if (grouped) deferred.push({ file, temporary, mode, value, digest: checksum(canonicalJson(value)) });
 				}
 			});
+			if (deferred.length) await checkIndex();
+			if (deferred.length && !await syncVersionShards(this.directory, deferred)) {
+				await checkIndex();
+				// 明确不支持时使用原路径重新暂存且逐个刷盘，绝不直接 rename 未获回执的 inode。
+				await mapConcurrentOrdered(deferred, SHARD_CONCURRENCY, async ({ file, temporary, mode, value }) => {
+					await unlink(temporary);
+					staged.delete(file);
+					staged.set(file, await stageJsonReplacement(file, value, mode));
+				});
+			}
+			if (grouped) await checkIndex();
 			// 全批核验、各临时 inode 刷盘以后才发布；失败时等待已开始的 rename 全部结束再放锁。
 			await mapConcurrentOrdered([...staged], SHARD_CONCURRENCY, async ([file, temporary]) => {
 				await rename(temporary, file);
@@ -71,9 +98,18 @@ export class FileVersions {
 			});
 			// 重放时头可能已到目标，但上一次目录同步失败；确认目录耐久后才能提交事务。
 			if (options.confirmDurability) directoryNeedsSync = true;
+		} catch (error) {
+			stopped = !isUnconfirmedExit(error);
+			throw error;
 		} finally {
-			if (staged.size) await Promise.allSettled([...staged.values()].map((temporary) => unlink(temporary)));
-			if (directoryNeedsSync) await fsyncDirectory(this.directory);
+			const bound = !grouped || await sameIndex().catch(() => false);
+			if (staged.size && bound && stopped && !operationHasUnconfirmedExit()) {
+				await Promise.allSettled([...staged.values()].map((temporary) => unlink(temporary)));
+			}
+			if (directoryNeedsSync) {
+				if (!bound) throw new Error("版本发布后索引目录绑定变化");
+				await fsyncDirectory(this.directory);
+			}
 		}
 	}
 
@@ -99,7 +135,7 @@ export class FileVersions {
 		await this.visit(versions, (v, head) => {
 			if (head !== v.before && (!allowTarget || head !== v.after)) conflicts.push(v.path);
 			return undefined;
-		});
+		}, { readOnly: true });
 		return conflicts.sort();
 	}
 

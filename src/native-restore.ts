@@ -73,7 +73,7 @@ export async function createNativeFileBatch(options: {
 			}),
 		};
 		await writeFile(requestPath, JSON.stringify(request), { mode: 0o600 });
-		await runNative(executable, requestPath, paths.length, budget);
+		await runNative(executable, [requestPath], paths.length, budget);
 	};
 	return {
 		available: true,
@@ -126,20 +126,22 @@ export function nativeExecutable(): string | undefined {
 	return existsSync(executable) ? executable : undefined;
 }
 
-async function runNative(
+export async function runNative(
 	executable: string,
-	requestPath: string,
+	args: readonly string[],
 	expected: number,
 	budget: OperationProcessOptions,
-): Promise<void> {
+	groupSync?: { readonly directory: string; readonly command: "native:sync-pack-targets" | "native:sync-version-shards" },
+): Promise<boolean> {
 	const result = await runSupervisedProcess({
 		command: executable,
-		args: [requestPath],
+		args,
+		...(groupSync === undefined ? {} : { cwd: groupSync.directory }),
 		signal: budget.signal,
 		timeoutMs: budget.timeoutMs,
 		outputLimitBytes: NATIVE_OUTPUT_LIMIT,
 		outputOverflow: "terminate",
-		diagnosticCommand: "native:restore",
+		diagnosticCommand: groupSync?.command ?? "native:restore",
 	});
 	if (!result.stopped) {
 		// 无法证明 helper 已停止：保留 lease，让上层走恢复流程。
@@ -158,14 +160,18 @@ async function runNative(
 		throw new Error(`native restore 失败：${result.stderr.toString("utf8").trim()}`);
 	}
 	const parsed: unknown = JSON.parse(result.stdout.toString("utf8"));
+	if (groupSync !== undefined && typeof parsed === "object" && parsed !== null &&
+		"ok" in parsed && parsed.ok === true && "unsupported" in parsed && parsed.unsupported === true &&
+		"processed" in parsed && parsed.processed === 0) return false;
 	if (
 		typeof parsed !== "object" ||
 		parsed === null ||
 		!("ok" in parsed) ||
 		parsed.ok !== true ||
 		!("processed" in parsed) ||
-		parsed.processed !== expected
+		parsed.processed !== expected || "unsupported" in parsed
 	) {
 		throw new Error("native restore 响应无效");
 	}
+	return true;
 }
