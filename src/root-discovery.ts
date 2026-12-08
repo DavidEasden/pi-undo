@@ -16,6 +16,7 @@ import { allCompleted, checkOperation, OperationError, reportOperationProgress }
 
 const DIRECTORY_SCAN_CONCURRENCY = 16;
 const REPOSITORY_READ_CONCURRENCY = 4;
+const MIN_GIT_BATCH_ROOTS = 8;
 const NATIVE_SCAN_MIN_DIRECTORIES = 64;
 const GIT_POINTER_MAX_BYTES = 4096;
 
@@ -83,6 +84,7 @@ export interface RootDiscovery {
 
 export class RootDiscovery {
 	private readonly git: GitRunner;
+	private readonly useGitBatch: boolean;
 	private lastDirectoryCount: number | undefined;
 	private readonly nativeScan: NativeDirectoryScanPort;
 	/** 最近一次 discover 实际使用 native 扫描时的变更游标；TS 回退必须视为不可用。 */
@@ -91,8 +93,9 @@ export class RootDiscovery {
 	/** 共享盘 TypeScript 扫描的目录项缓存；ignored 扫描与恢复前后发现复用同一份。 */
 	readonly listingCache = new DirectoryListingCache();
 
-	constructor(git = new GitRunner(), nativeScan: NativeDirectoryScanPort = new NativeDirectoryScanner()) {
-		this.git = git;
+	constructor(git?: GitRunner, nativeScan: NativeDirectoryScanPort = new NativeDirectoryScanner()) {
+		this.git = git ?? new GitRunner();
+		this.useGitBatch = git === undefined;
 		this.nativeScan = nativeScan;
 	}
 
@@ -137,7 +140,9 @@ export class RootDiscovery {
 		reportOperationProgress(`discover_roots:${reason}`);
 		const workspaceIdentity = await canonicalWorkspaceRoot(workspaceRoot);
 		checkOperation();
-		if (reason === "restore-pre") {
+		// 多仓批读时直接重新扫描候选只需一次助手往返；逐根身份和 index 仍从现场读取。
+		if (reason === "restore-pre" && !(this.useGitBatch && (this.lastTopology?.roots.length ?? 0) >= MIN_GIT_BATCH_ROOTS &&
+			await this.nativeScan.canBatchGit?.(workspaceIdentity))) {
 			const reused = await this.reuseRestoreTopology(workspaceIdentity);
 			if (reused !== undefined) return reused;
 		}
@@ -240,11 +245,14 @@ export class RootDiscovery {
 		if (native !== undefined) {
 			this.lastDirectoryCount = native.directories;
 			for (let index = 0; index < native.repositories.length; index += DIRECTORY_SCAN_CONCURRENCY) {
-				await allCompleted(native.repositories.slice(index, index + DIRECTORY_SCAN_CONCURRENCY).map(async (candidate) => {
+				const batch = native.repositories.slice(index, index + DIRECTORY_SCAN_CONCURRENCY);
+				await allCompleted(batch.map((candidate) => assertNativeCandidate(join(workspaceIdentity, candidate.path), candidate)));
+				const identities = await this.readGitBatch(workspaceIdentity, batch.map((c) => c.path), "identity");
+				await allCompleted(batch.map(async (candidate) => {
 					checkOperation();
 					const path = join(workspaceIdentity, candidate.path);
-					await assertNativeCandidate(path, candidate);
-					const inspection = await this.inspectRepository(path, workspaceIdentity);
+					const inspection = this.batchIdentity(path, identities?.get(candidate.path)) ??
+						await this.inspectRepository(path, workspaceIdentity);
 					await assertNativeCandidate(path, candidate);
 					this.recordInspection(workspaceIdentity, inspection, activeRoots);
 				}));
@@ -304,6 +312,19 @@ export class RootDiscovery {
 		} else if (inspection.kind === "stale") {
 			activeRoots.set(inspection.absoluteRoot, staleWorktreeRoot(workspaceIdentity, inspection.absoluteRoot));
 		}
+	}
+
+	private async readGitBatch(workspace: string, paths: readonly string[], kind: "identity" | "gitlinks") {
+		if (this.useGitBatch && paths.length >= MIN_GIT_BATCH_ROOTS) return this.nativeScan.readGitBatch?.(workspace, paths, kind, cleanGitEnvironment());
+		return undefined;
+	}
+
+	private batchIdentity(absoluteRoot: string, fields?: readonly string[]): RepositoryInspection | undefined {
+		if (fields === undefined) return undefined;
+		// 助手只为现场确认为普通 .git 目录的仓库返回身份；指针、unborn 和其他布局使用原探测。
+		const commonGitDir = join(absoluteRoot, ".git");
+		return { kind: "active", repository: { absoluteRoot, commonGitDir, sourceIdentity: fields[1]!.trim() ||
+			`git:${commonGitDir}`, treeId: fields[0]! } };
 	}
 
 	private async inspectRepository(candidate: string, workspaceIdentity: string): Promise<RepositoryInspection> {
@@ -405,12 +426,13 @@ export class RootDiscovery {
 	): Promise<Map<string, DiscoveredRoot>> {
 		const result = new Map<string, DiscoveredRoot>();
 		const roots = [...activeRoots.values()].filter((root) => root.gitBacked && root.state === "active");
+		const indexes = await this.readGitBatch(workspaceIdentity, roots.map((r) => r.relativeRoot), "gitlinks");
 		for (let index = 0; index < roots.length; index += REPOSITORY_READ_CONCURRENCY) {
 			checkOperation();
 			// 独立 index 限量并行读取；全部结束后仍按原顺序合并 gitlink，失败也不能留下在途进程。
 			const stages = await allCompleted(roots.slice(index, index + REPOSITORY_READ_CONCURRENCY).map(async (root) => ({
 				root,
-				stage: await this.gitOutput(["-C", root.absoluteRoot, "ls-files", "--stage", "-z"]),
+				stage: indexes?.get(root.relativeRoot)?.[0] ?? await this.gitOutput(["-C", root.absoluteRoot, "ls-files", "--stage", "-z"]),
 			})));
 			for (const { root, stage } of stages) {
 				checkOperation();

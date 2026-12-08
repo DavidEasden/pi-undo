@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { checksum } from "./encoding.ts";
-import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
+import { DEFAULT_GIT_TIMEOUT_MS, GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { allowsNativeLeafCache, allowsNativeMountFastPaths, probeNativeCapabilities } from "./native-capabilities.ts";
 import { nativeExecutable } from "./native-restore.ts";
 import { checkOperation, configuredTimeout, OperationError, operationProcessOptions } from "./operation-context.ts";
@@ -38,8 +38,14 @@ export interface NativeChangeSet {
 	readonly instance: string;
 }
 
+export type GitReadKind = "identity" | "gitlinks";
+
 export interface NativeDirectoryScanPort {
 	scan(workspaceRoot: string): Promise<NativeDirectoryScan | undefined>;
+	canBatchGit?(workspace: string): Promise<boolean>;
+	/** 每次用现场 Git 读取；没有返回证据的根须走原有单仓查询。 */
+	readGitBatch?(workspace: string, paths: readonly string[], kind: GitReadKind,
+		env: Readonly<Record<string, string | undefined>>): Promise<ReadonlyMap<string, readonly string[]> | undefined>;
 	/** 重新排空事件并核验缓存后，返回指定子树的完整文件/符号链接名。 */
 	scanLeaves?(workspaceRoot: string, roots: readonly string[]): Promise<string[] | undefined>;
 	canVerifyColdLeaves?(workspaceRoot: string): Promise<boolean>;
@@ -223,6 +229,45 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 		}
 	}
 
+	async canBatchGit(workspace: string): Promise<boolean> {
+		return process.platform === "darwin" && this.executable !== undefined &&
+			(await this.capabilities)?.has("git-read-batch-v1") === true && await allowsNativeLeafCache(workspace);
+	}
+
+	async readGitBatch(workspace: string, paths: readonly string[], kind: GitReadKind,
+		env: Readonly<Record<string, string | undefined>>): Promise<ReadonlyMap<string, readonly string[]> | undefined> {
+		if (!this.executable || !await this.canBatchGit(workspace)) return undefined;
+		const rows = new Map<string, readonly string[]>();
+		for (let i = 0; i < paths.length; i += 32) {
+			const batch = paths.slice(i, i + 32);
+			if (batch.reduce((n, p) => n + Buffer.byteLength(p), 0) > 32 * 1024 ||
+				batch.some((p) => p !== "." && p.split("/").some((s) => !s || s === "." || s === ".." || s.toLowerCase() === ".git"))) continue;
+			const result = await runSupervisedProcess({
+				command: this.executable, args: ["--git-read-batch-v1", kind, workspace, ...batch], env,
+				...operationProcessOptions(configuredTimeout("PI_UNDO_GIT_TIMEOUT_MS", DEFAULT_GIT_TIMEOUT_MS)), diagnosticCommand: `native:git-${kind}`,
+				outputLimitBytes: 4 * 1024 * 1024, outputOverflow: "terminate", confirmExitGroup: true,
+			});
+			if (!result.stopped) throw new GitRunError("git_termination_failed", "Git 批读进程组未确认退出");
+			checkOperation();
+			if (result.outcome === "timeout") throw new OperationError("operation_timeout", "Git 批读超时");
+			if (result.outcome === "cancelled") throw new OperationError("operation_cancelled", "Git 批读已取消");
+			if (result.outcome !== "exit" || result.code !== 0) throw new Error("Git 批读失败");
+			const value: unknown = JSON.parse(result.stdout.toString("utf8"));
+			if (!isRecord(value) || value.ok !== true || value.kind !== kind || !Array.isArray(value.rows) ||
+				value.rows.length !== batch.length) throw new Error("Git 批读回执不完整");
+			for (const [j, row] of value.rows.entries()) {
+				if (!Array.isArray(row) || row.length !== 2 || row[0] !== batch[j]) throw new Error("Git 批读根不匹配");
+				const fields: unknown = row[1];
+				if (fields === null) continue;
+				if (!Array.isArray(fields) || fields.some((v) => typeof v !== "string") ||
+					(kind === "identity" ? fields.length !== 2 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fields[0]) :
+						fields.length !== 1 || !validGitlinkRecords(fields[0]))) throw new Error("Git 批读记录无效");
+				rows.set(row[0], fields);
+			}
+		}
+		return rows;
+	}
+
 	async canVerifyColdLeaves(workspaceRoot: string): Promise<boolean> {
 		return process.platform === "darwin" && this.resident?.workspaceRoot === workspaceRoot &&
 			(await this.capabilities)?.has("scan-serve-fresh-leaves-v1") === true && await allowsNativeLeafCache(workspaceRoot);
@@ -367,6 +412,11 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 			return join(requestDirectory, "directories.json");
 		}
 	}
+}
+
+function validGitlinkRecords(value: string): boolean {
+	return value === "" || (value.endsWith("\0") && value.slice(0, -1).split("\0")
+		.every((line) => /^160000 (?:[0-9a-f]{40}|[0-9a-f]{64}) [0-3]\t[\s\S]+$/.test(line)));
 }
 
 function parseScanResponse(text: string): NativeDirectoryScan | undefined {

@@ -411,6 +411,8 @@ export interface SupervisedProcessRequest {
 	readonly diagnosticCommand?: string;
 	/** 输出超过限制时：truncate 只停止捕获，terminate 先终止进程组。 */
 	readonly outputOverflow?: "truncate" | "terminate";
+	/** 启动子进程的 Unix 助手必须在成功回执后也证明整个组已退出。 */
+	readonly confirmExitGroup?: boolean;
 }
 
 export interface SupervisedProcessResult {
@@ -497,7 +499,7 @@ function superviseProcess(request: SupervisedProcessRequest): Promise<Supervised
 			if (timeout) {
 				clearTimeout(timeout);
 			}
-			if (outcome === "exit" || stopped) untrackProcessGroup(child);
+			if ((outcome === "exit" && termination === undefined) || stopped) untrackProcessGroup(child);
 			request.signal?.removeEventListener("abort", onAbort);
 		};
 
@@ -511,7 +513,16 @@ function superviseProcess(request: SupervisedProcessRequest): Promise<Supervised
 				code: closeCode,
 				stdout: Buffer.concat(stdout),
 				stderr: Buffer.concat(stderr),
-				stopped: outcome === "exit" ? closeArrived : stopped,
+				stopped: termination === undefined ? closeArrived : stopped,
+			});
+		};
+
+		const stopGroup = (): void => {
+			termination = terminateProcessTree(child).then((value) => {
+				if (!value) markProcessExitUnconfirmed();
+				stopped = value;
+				finish();
+				return value;
 			});
 		};
 
@@ -520,12 +531,7 @@ function superviseProcess(request: SupervisedProcessRequest): Promise<Supervised
 				return;
 			}
 			outcome = reason;
-			termination = terminateProcessTree(child).then((value) => {
-				if (!value) markProcessExitUnconfirmed();
-				stopped = value;
-				finish();
-				return value;
-			});
+			stopGroup();
 		};
 
 		function onAbort(): void {
@@ -566,9 +572,11 @@ function superviseProcess(request: SupervisedProcessRequest): Promise<Supervised
 		child.once("close", (code) => {
 			closeCode = code;
 			closeArrived = true;
-			if (termination === undefined) {
-				finish();
-			}
+			if (termination === undefined && request.confirmExitGroup && process.platform !== "win32" && !processTreeExitConfirmed(child)) {
+				// 助手退出不代表它启动的 Git 已停止；丢弃回执并等待清理，不允许下一批或租约释放抢跑。
+				closeCode = null;
+				stopGroup();
+			} else if (termination === undefined) finish();
 		});
 
 		request.signal?.addEventListener("abort", onAbort, { once: true });

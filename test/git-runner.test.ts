@@ -367,6 +367,16 @@ child.unref();
 		await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
+	it.skipIf(process.platform === "win32")("Git 批读助手先退出时丢弃回执，并确认同组后代不会迟到写入", async () => {
+		const marker = await markerPath();
+		const executable = await scriptExecutable("helper", '(sleep 0.3; touch "$MARKER") >/dev/null 2>&1 &\nprintf ok');
+		const result = await runSupervisedProcess({ command: executable, args: [], env: { MARKER: marker },
+			timeoutMs: 5_000, outputLimitBytes: 1_024, confirmExitGroup: true });
+		expect(result).toMatchObject({ code: null, outcome: "exit", stopped: true });
+		await delay(350);
+		await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
 	it("signal 取消返回 cancelled 并确认进程组退出", async () => {
 		const executable = await scriptExecutable("helper", "exec sleep 5");
 		const controller = new AbortController();

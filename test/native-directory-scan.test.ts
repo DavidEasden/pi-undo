@@ -10,7 +10,8 @@ import { NativeDirectoryScanner } from "../src/native-directory-scan.ts";
 import { ResidentScanClient } from "../src/resident-scan-client.ts";
 import { createOperationScope, runWithOperationContext } from "../src/operation-context.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
-import { createGitRepo, createNestedRepo } from "./fixtures.ts";
+import { GitRunner } from "../src/git-runner.ts";
+import { createGitRepo, createNestedRepo, readGitMetadata, runGit } from "./fixtures.ts";
 
 const roots: string[] = [];
 async function root(): Promise<string> {
@@ -64,6 +65,70 @@ describe.skipIf(process.platform === "win32" || process.env.PI_UNDO_DISABLE_NATI
 		}
 	});
 
+	it.skipIf(process.platform !== "darwin")("多仓批读逐次反映 HEAD、远端、split index 和 gitlink，指针/损坏 index 不被漏报", async (ctx) => {
+		const workspace = await root();
+		await createGitRepo(workspace);
+		const names = Array.from({ length: 8 }, (_, i) => "包 仓库-" + i);
+		await Promise.all(names.map((name) => createNestedRepo(workspace, name)));
+		await Promise.all(Array.from({ length: 64 }, (_, i) => mkdir(join(workspace, "dir" + i))));
+		const primary = join(workspace, names[0]!);
+		await runGit(workspace, ["worktree", "add", "--detach", "工作树"]);
+		await runGit(workspace, ["init", "空仓"]);
+		const scanner = new NativeDirectoryScanner();
+		const batch = new RootDiscovery(undefined, scanner);
+		const direct = new RootDiscovery(new GitRunner(), { scan: async () => undefined });
+		const invoke = vi.spyOn(scanner, "readGitBatch");
+		try {
+			const initial = await batch.discover(workspace);
+			if (!await scanner.canBatchGit(workspace)) return ctx.skip();
+			const compare = async (reason: "restore-pre" | "restore-post") => {
+				const actual = await batch.discover(workspace, reason), expected = await direct.discover(workspace, reason);
+				expect(actual.roots).toEqual(expected.roots);
+				expect(actual.fingerprint).toBe(expected.fingerprint);
+				return actual;
+			};
+			expect(initial.roots).toEqual((await direct.discover(workspace)).roots);
+			expect(invoke.mock.calls.map((args) => args[2])).toEqual(["identity", "gitlinks"]);
+			await runGit(primary, ["commit", "--allow-empty", "-m", "移动 HEAD"]);
+			const oid = (await runGit(primary, ["rev-parse", "HEAD"])).trim();
+			const included = join(await root(), "include.cfg");
+			await writeFile(included, '[remote "origin"]\n url = https://example.invalid/new\n');
+			await runGit(primary, ["config", "--add", "include.path", included]);
+			await runGit(primary, ["update-index", "--add", "--cacheinfo", `160000,${oid},未初始化\n子模块`]);
+			await runGit(primary, ["update-index", "--split-index"]);
+			const metadata = await readGitMetadata(primary);
+			const next = await compare("restore-pre");
+			expect(next.roots).toContainEqual(expect.objectContaining({ relativeRoot: names[0], treeId: oid, sourceIdentity: "https://example.invalid/new" }));
+			expect(next.roots).toContainEqual(expect.objectContaining({ relativeRoot: names[0] + "/未初始化\n子模块", gitlinkOid: oid }));
+			expect(await readGitMetadata(primary)).toEqual(metadata);
+			await runGit(primary, ["rm", "--cached", "--", "未初始化\n子模块"]);
+			await writeFile(included, '[remote "origin"]\n url = https://example.invalid/again\n');
+			expect((await compare("restore-post")).fingerprint).not.toBe(next.fingerprint);
+			await writeFile(join(primary, ".git/index"), "损坏");
+			await expect(batch.discover(workspace)).rejects.toMatchObject({ code: "discovery_failed" });
+		} finally { invoke.mockRestore(); await batch.dispose(); await direct.dispose(); }
+	});
+
+	it.skipIf(process.platform !== "darwin").for(["缺行", "错根", "错类型", "坏 gitlink"])("Git 批读拒绝异常回执：%s", async (fault, ctx) => {
+		const ws = await root();
+		const value = await helper(`
+if (process.argv[2] === "--capabilities") console.log(JSON.stringify({ok:true,capabilities:["scan-directories-v1","git-read-batch-v1"]}));
+else if (process.argv[2] === "--scan-directories") console.log(JSON.stringify({ok:true,directories:1,repositories:[]}));
+else {
+ const kind = process.argv[3], rows = process.argv.slice(5).map(p => [p, [""]]);
+ const fault = ${JSON.stringify(fault)};
+ if(fault === "缺行") rows.pop(); else if(fault === "错根") rows[0][0] = "other";
+ else if(fault === "错类型") rows[0][1] = false; else rows[0][1] = ["160000 NotAnOid 0\\tpath\\0"];
+ console.log(JSON.stringify({ok:true,kind,rows}));
+}`);
+		const scanner = new NativeDirectoryScanner(value.path);
+		try {
+			await scanner.scan(ws);
+			if (!await scanner.canBatchGit(ws)) return ctx.skip();
+			await expect(scanner.readGitBatch(ws, ["a", "b"], "gitlinks", {})).rejects.toThrow("Git 批读");
+		} finally { await scanner.dispose(); }
+	});
+
 	it("旧 helper 在私有目录探测且仅探测一次", async () => {
 		const value = await helper(`
 import { appendFileSync, readFileSync } from "node:fs";
@@ -75,6 +140,7 @@ process.exit(2);
 		const scanner = new NativeDirectoryScanner(value.path);
 		await expect(scanner.scan(value.directory)).resolves.toBeUndefined();
 		await expect(scanner.scan(value.directory)).resolves.toBeUndefined();
+		await expect(scanner.readGitBatch(value.directory, ["a", "b"], "identity", {})).resolves.toBeUndefined();
 		expect(await readFile(join(value.directory, "counter"), "utf8")).toBe("x");
 		await expect(lstat(join(value.directory, "mutated"))).rejects.toMatchObject({ code: "ENOENT" });
 	});
