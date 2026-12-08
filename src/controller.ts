@@ -52,7 +52,9 @@ export interface ControllerDependencies {
 	readonly takeToolWrites?: () => Promise<RunWrites | undefined>;
 	readonly requiresToolProof?: () => boolean;
 	readonly getPhysicalLeafId?: () => string | null;
-	readonly freezeManual?: (before: SnapshotManifest, run: RunWrites) => Promise<ManualDraft | undefined>;
+	readonly reviewOpaque?: (before: SnapshotManifest, run: RunWrites) => Promise<{
+		readonly after: SnapshotManifest; readonly versions?: readonly PathVersion[]; readonly draft?: ManualDraft;
+	}>;
 	readonly admitManual?: (before: SnapshotManifest, after: SnapshotManifest, files: readonly ManualFile[]) => Promise<PathVersion[]>;
 	readonly settleToolWrites?: (before: SnapshotManifest, after: SnapshotManifest, writes: RunWrites) => Promise<{
 		before: SnapshotManifest; after: SnapshotManifest; changedPaths: readonly string[]; skippedNestedPaths: number;
@@ -904,6 +906,7 @@ export class UndoControllerImpl implements UndoController {
 		const startedAt = performance.now();
 		let failureStage = "settled.capture";
 		let writeProofNotice: string | undefined;
+		let draft: ManualDraft | undefined, reviewedLeaf: string | null | undefined;
 		let failureName: string | undefined;
 		let failureCode: string | undefined;
 		let changedFiles: number | undefined;
@@ -954,9 +957,21 @@ export class UndoControllerImpl implements UndoController {
 			let after: SnapshotManifest | undefined;
 			let changedPaths: readonly string[] = [];
 			let pendingTopologyFingerprint: string | undefined;
-			let checkpointBefore = staged.before;
-			if (toolWrites?.failure !== undefined) { failureStage = "settled.writeProof"; throw toolWrites.failure; }
-			if ((toolWrites !== undefined && !toolWrites.opaque && toolWrites.files.size === 0) ||
+			let checkpointBefore = staged.before, reconciledVersions: readonly PathVersion[] | undefined;
+			if (toolWrites?.failure !== undefined) {
+				failureStage = "settled.writeProof";
+				await toolWrites.versionsReady;
+				if (toolWrites.failure.code === "unattributed_paths" && this.dependencies.reviewOpaque) {
+					reviewedLeaf = this.dependencies.getLogicalLeafId();
+					const review = await measure(failureStage, () => this.withCaptureLock(() =>
+						this.dependencies.reviewOpaque!(staged.before, toolWrites), true));
+					if (!this.locked && !this.disposed && reviewedLeaf === this.dependencies.getLogicalLeafId()) {
+						if (review.versions) { after = review.after; reconciledVersions = review.versions; changedPaths = review.versions.map((v) => v.path); }
+						else draft = review.draft;
+					}
+				}
+				if (!after) throw toolWrites.failure;
+			} else if ((toolWrites !== undefined && !toolWrites.opaque && toolWrites.files.size === 0) ||
 				(probe?.trusted === true && probe.files.length === 0 && probe.directories.length === 0)) {
 				// 事件覆盖证明自输入基线以来没有工作区变化：before 就是 after，无需全量 hash。
 				after = staged.before;
@@ -1001,11 +1016,11 @@ export class UndoControllerImpl implements UndoController {
 			if (toolWrites?.versionsReady !== undefined) {
 				failureStage = "settled.writeProof";
 				await toolWrites.versionsReady;
-				if (toolWrites.failure !== undefined) throw toolWrites.failure;
+				if (toolWrites.failure !== undefined && reconciledVersions === undefined) throw toolWrites.failure;
 			}
 			changedFiles = changedPaths.length;
 			const endLeafId = this.dependencies.getLogicalLeafId() ?? staged.startEntryId;
-			const checkpoint = this.createCheckpoint({ ...staged, before: checkpointBefore }, after, changedPaths, userEntryId, endLeafId, toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!));
+			const checkpoint = this.createCheckpoint({ ...staged, before: checkpointBefore }, after, changedPaths, userEntryId, endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)));
 			failureStage = "settled.checkpoint";
 			const checkpointEntryId = await measure("settled.checkpoint", () =>
 				this.dependencies.appendControl("pi-undo:checkpoint", checkpoint));
@@ -1029,17 +1044,7 @@ export class UndoControllerImpl implements UndoController {
 			if (failureStage === "settled.writeProof" && error instanceof WriteProofError) writeProofNotice = error.message;
 			this.recordUnsafeExit(error);
 			const end = this.dependencies.getLogicalLeafId();
-			let draft: ManualDraft | undefined;
-			if (!this.locked && !this.disposed && end && failureStage === "settled.writeProof" &&
-				error instanceof WriteProofError && error.code === "unattributed_paths" && toolWrites?.witnesses?.size &&
-				this.dependencies.freezeManual) {
-				try {
-					await toolWrites.versionsReady;
-					if (toolWrites.failure?.code === "unattributed_paths") draft = await this.withCaptureLock(() => this.dependencies.freezeManual!(staged.before, toolWrites), true);
-				}
-				catch (failure) { this.recordUnsafeExit(failure); } // 没有可核验的轮后快照，维持原有暂停。
-			}
-			if (this.disposed || this.locked || this.dependencies.getLogicalLeafId() !== end) draft = undefined;
+			if (this.disposed || this.locked || !end || reviewedLeaf !== end) draft = undefined;
 			const barrier = await this.pauseHistory("settled_capture_failed", draft ? { startEntryId: staged.startEntryId,
 				beforeManifestId: staged.before.manifestId, afterManifestId: draft.after.manifestId } : undefined);
 			if (barrier && draft && end) this.manual = { barrier, staged, user: userEntryId, end, draft };

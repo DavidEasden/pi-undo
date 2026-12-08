@@ -43,6 +43,7 @@ import { StatusReporter } from "./status-reporter.ts";
 import { WorkspaceLock } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites } from "./session-file-writes.ts";
+import { reconcileWorktree, verifyWorktreeMerge } from "./worktree-checkpoint.ts";
 import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
 import { admitManualFiles, freezeManualDraft, manualObservationConflicts } from "./manual-checkpoint.ts";
 import { WriteProofError } from "./write-proof-error.ts";
@@ -90,11 +91,15 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const store: SnapshotStore = discovery instanceof FilesystemDiscovery
 		? new FilesystemSnapshotStore(privateRoot, discovery)
 		: new SnapshotStore({ storeRoot: privateRoot, discovery });
+	// 工具窗口内每侧的真实 HEAD 独立绑定快照，不能从当前 HEAD 或按拓扑 fingerprint 覆盖的缓存倒推。
+	const toolTopologies = new WeakMap<SnapshotManifest, RootTopology>();
 	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, () => capture(),
 		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths, excluded) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
 			return manualObservationConflicts(restore, left, right, paths, excluded);
-		}, (signal) => controller!.beforeFileTool(signal));
+		}, (signal) => controller!.beforeFileTool(signal), discovery instanceof RootDiscovery
+			? (run, a, b, unknown) => verifyWorktreeMerge(discovery, store, ownership, run, a, b, toolTopologies.get(a), toolTopologies.get(b), unknown)
+			: undefined);
 	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
@@ -126,12 +131,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
-		return store.capture(topology, scopePaths, {
+		const manifest = await store.capture(topology, scopePaths, {
 			onWorkspaceObserved, topologyAlreadyValidated: true,
 			// captureWithWorkspaceLock 已持有工作区独占锁，且此处刚完成 discover；
 			// post-capture topology 校验在锁内是冗余的，跳过以节省一次全量目录扫描。
 			skipPostTopologyCheck: true,
 		});
+		toolTopologies.set(manifest, topology);
+		return manifest;
 	};
 	let sessionOnlyId: ManifestId | undefined;
 	const captureSessionOnly = async () => {
@@ -407,8 +414,18 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		requiresToolProof: () => proofEnabled,
 		getPhysicalLeafId: () => manager.getLeafId(),
-		freezeManual: async (before, run) => await manualSessionBound()
-			? freezeManualDraft(store, ownership, restore, before, await capture(), run) : undefined,
+		reviewOpaque: async (before, run) => {
+			const after = await capture();
+			if (before.coverage !== "complete" || after.coverage !== "complete" || before.topologyFingerprint !== after.topologyFingerprint) return { after };
+			const delta = await dependencies.changedPaths(before, after);
+			// 轮后无须恢复文件，保留对话和历史，不复活已失效的文件版本头。
+			if (!delta.length) return { after, versions: [] };
+			if (!await manualSessionBound()) return { after };
+			let frozen: ReturnType<typeof freezeManualDraft> | undefined;
+			const manual = () => frozen ??= freezeManualDraft(store, ownership, restore, before, after, run);
+			const versions = await reconcileWorktree(store, ownership, restore, before, after, toolTopologies.get(after)!, run, delta, manual, capture);
+			return versions ? { after, versions } : { after, draft: await manual() };
+		},
 		admitManual: async (before, after, files) => {
 			if (!await manualSessionBound()) throw new Error("无法核验补点会话身份");
 			return admitManualFiles(store, ownership, restore, before, after, await capture(files.map((f) => f.path)), files);

@@ -11,12 +11,14 @@ import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 
 export interface FileImage { readonly bytes: Buffer; readonly mode: number }
 export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage }
-export interface OpaqueWitness { readonly before: ManifestId; readonly after: ManifestId; readonly head: string; readonly interrupted: boolean }
+export interface MergeReceipt { readonly base: string; readonly stamp: string }
+export interface OpaqueWitness { readonly before: ManifestId; readonly after: ManifestId; readonly head: string; readonly interrupted: boolean; readonly merge?: MergeReceipt }
 export interface RunWrites {
 	/** 只记工具栅栏内观察到的不明差异；null 表示无法安全保留补记候选。 */
 	witnesses?: Map<string, OpaqueWitness> | null;
 	/** 栅栏内曾增删的独立子根（排序）。整轮不认领与其重叠的路径，但仍使已有版本头失效。 */
 	manualExcludedRoots?: readonly string[];
+	incompleteWitnesses?: boolean;
 	readonly files: Map<string, ToolWrite>;
 	readonly versions: Map<string, PathVersion>;
 	/** 多目录批次已取完现场证据；刷盘和释放跨窗口栅栏都完成后才可发布检查点。 */
@@ -68,6 +70,7 @@ export class SessionFileWrites {
 	private opaqueRuns = new Set<RunWrites>();
 	private opaqueBefore?: Promise<SnapshotManifest | undefined>;
 	private unknownPaths = new Set<string>();
+	private mergeShell?: { id: string; input: string; succeeded?: boolean };
 	private retained = 0;
 	private enabled = false;
 
@@ -75,7 +78,9 @@ export class SessionFileWrites {
 		private readonly snapshot: () => Promise<SnapshotManifest>,
 		private readonly changed: (a: SnapshotManifest, b: SnapshotManifest) => Promise<readonly string[]>,
 		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[], excludedRoots: readonly string[]) => Promise<readonly string[]>,
-		private readonly beforeFileTool?: (signal?: AbortSignal) => Promise<void>) {}
+		private readonly beforeFileTool?: (signal?: AbortSignal) => Promise<void>,
+		private readonly verifyMerge?: (run: RunWrites, before: SnapshotManifest, after: SnapshotManifest,
+			unknown: ReadonlySet<string>) => Promise<ReadonlyMap<string, MergeReceipt> | undefined>) {}
 
 	private async observeOpaque(run: RunWrites) {
 		this.opaqueRuns.add(run);
@@ -126,6 +131,10 @@ export class SessionFileWrites {
 			if (this.calls.size === 0) this.fence = undefined;
 			return { block: true, reason: "pi-undo：另一窗口的写入尚未结束，请重试此次工具调用" };
 		}
+		// 只把本地内置 bash 的成功回执作为快进候选；不解析脚本，不从参数推断目标。
+		if (builtin && event.toolName === "bash" && this.calls.size === 1) {
+			this.mergeShell = { id: event.toolCallId, input: checksum(canonicalJson(event.input)) };
+		} else this.mergeShell = undefined;
 		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) { await this.observeOpaque(run); return; }
 		try {
 			await this.ownership.checkIdentity();
@@ -166,6 +175,8 @@ export class SessionFileWrites {
 		if (call === undefined) return;
 		try {
 			const { path, before, run } = call;
+			if (this.mergeShell?.id === event.toolCallId) this.mergeShell.succeeded =
+				!event.isError && this.mergeShell.input === checksum(canonicalJson(event.input));
 			if (path === undefined || before === undefined) return;
 			const live = await this.observe(path, call, 0);
 			if (call.input !== checksum(canonicalJson(event.input))) throw new WriteProofError("input_changed", [path]);
@@ -202,6 +213,7 @@ export class SessionFileWrites {
 		const lease = this.fence;
 		this.fence = undefined;
 		const batch = this.batch, opaque = this.opaqueRuns, baseline = this.opaqueBefore, unknown = this.unknownPaths;
+		const mergeShell = this.mergeShell; this.mergeShell = undefined;
 		this.batch = []; this.opaqueRuns = new Set(); this.opaqueBefore = undefined; this.unknownPaths = new Set();
 		const run = this.run;
 		if (run && run.failure === undefined && baseline === undefined && !unknown.size && !opaque.size &&
@@ -217,6 +229,7 @@ export class SessionFileWrites {
 		}
 		try {
 			let observation: { before: ManifestId; after: ManifestId } | undefined;
+			let mergeReceipts: ReadonlyMap<string, MergeReceipt> | undefined;
 			if (baseline !== undefined) {
 				try {
 					const before = await baseline;
@@ -232,13 +245,17 @@ export class SessionFileWrites {
 						if (unknown.size) run.failure ??= new WriteProofError("unattributed_paths", [...unknown]);
 						else if (delta.length) run.opaque = true;
 					}
+					if (mergeShell?.succeeded && run && opaque.has(run) && run.manualExcludedRoots?.length &&
+						run.witnesses !== null && unknown.size && run.failure?.code === "unattributed_paths") {
+						mergeReceipts = await this.verifyMerge?.(run, before, after, unknown);
+					}
 				} catch { for (const run of opaque) fail(run, new WriteProofError("opaque_capture_failed")); }
 			}
 			if (unknown.size) {
 				const owner = run && opaque.has(run) && run.failure?.code === "unattributed_paths" ? run : undefined;
 				const candidates = owner && observation ? manualCandidates(owner, unknown) : undefined;
 				const heads = await this.ownership.versions.invalidate([...unknown], candidates);
-				if (heads.size && owner && observation) {
+				if (candidates?.size && owner && observation) {
 					const records = owner.witnesses ??= new Map<string, OpaqueWitness>();
 					// 两批之间没有持栅栏。只比较首尾会吃掉另一窗口插入的版本；
 					// 版本头可识别同字节复现，快照比较可识别未登记的外部手改。
@@ -250,9 +267,15 @@ export class SessionFileWrites {
 						const group = gaps.get(previous.after) ?? []; group.push(path); gaps.set(previous.after, group);
 					}
 					for (const [id, paths] of gaps) for (const path of await this.compareGap(id, observation.before, paths, owner.manualExcludedRoots ?? [])) interrupted.add(path);
-					for (const [path, head] of heads) records.set(path, {
-						before: records.get(path)?.before ?? observation.before, after: observation.after, head: head.invalid, interrupted: interrupted.has(path),
-					});
+					// 父目录可能被整体删除，无法留下版本头；这时补记列表并不代表全部不明差异。
+					if (heads.size !== candidates.size) owner.incompleteWitnesses = true;
+					for (const [path, head] of heads) {
+						const previous = records.get(path), receipt = !previous ? mergeReceipts?.get(path) : undefined;
+						records.set(path, { before: previous?.before ?? observation.before, after: observation.after,
+							head: head.invalid, interrupted: interrupted.has(path),
+							...(receipt ? { merge: { stamp: receipt.stamp, base: head.previous?.startsWith(receipt.base + ":")
+								? head.previous : receipt.base } } : {}) });
+					}
 				}
 			}
 			await this.recordBatch(batch);

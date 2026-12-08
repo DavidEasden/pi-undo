@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DirectoryListingCache } from "./directory-listing-cache.ts";
 import { checksum, topologyFingerprint } from "./encoding.ts";
 import { GitRunError, GitRunner } from "./git-runner.ts";
-import type { DiscoveryRoot } from "./model.ts";
+import { MAX_MANUAL_PATHS, type DiscoveryRoot } from "./model.ts";
 import {
 	NativeDirectoryScanner,
 	type NativeChangeCursor,
@@ -35,6 +35,7 @@ type RepositoryInspection =
 
 interface DiscoveredRoot {
 	readonly absoluteRoot: string;
+	readonly commonGitDir?: string;
 	readonly relativeRoot: string;
 	readonly gitBacked: boolean;
 	readonly state: DiscoveryRoot["state"];
@@ -411,6 +412,7 @@ export class RootDiscovery {
 	private activeRoot(workspaceIdentity: string, repository: RepositoryInfo): DiscoveredRoot {
 		return {
 			absoluteRoot: repository.absoluteRoot,
+			commonGitDir: repository.commonGitDir,
 			relativeRoot: workspaceRelativePath(workspaceIdentity, repository.absoluteRoot),
 			gitBacked: true,
 			state: "active",
@@ -468,10 +470,33 @@ export class RootDiscovery {
 		return result;
 	}
 
-	private async gitOutput(args: readonly string[]): Promise<string | null> {
+	/** 只查不可变提交的祖先关系和原始 blob 差量；不执行外部 diff、替换对象或修改真实索引。 */
+	async fastForwardFiles(cwd: string, from: string, to: string) {
+		const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+		if (from === to || from.length !== to.length || !oid.test(from) || !oid.test(to)) return;
+		const git = ["--no-replace-objects", "-C", cwd];
+		if (await this.gitOutput([...git, "merge-base", "--is-ancestor", from, to]) !== "") return;
+		const output = await this.gitOutput([...git, "diff-tree", "--no-commit-id", "-r", "--raw", "-z", "--no-abbrev",
+			"--no-renames", "--no-ext-diff", "--no-textconv", from, to, "--"], 256 * 1024);
+		if (!output?.endsWith("\0") || output.includes("\ufffd")) return;
+		const fields = output.slice(0, -1).split("\0");
+		if (fields.length % 2 || fields.length > 2 * MAX_MANUAL_PATHS) return;
+		const files = new Map<string, { oldMode: number; newMode: number; oldId: string; newId: string }>();
+		for (let i = 0; i < fields.length; i += 2) {
+			const m = /^:(000000|100644|100755) (100644|100755) ([0-9a-f]+) ([0-9a-f]+) ([AM])$/.exec(fields[i]!);
+			const path = fields[i + 1]!;
+			if (!m || m[3]!.length !== from.length || m[4]!.length !== from.length ||
+				(m[1] === "000000") !== (m[5] === "A") || (m[5] === "A") !== /^0+$/.test(m[3]!) || /^0+$/.test(m[4]!) ||
+				!path || files.has(path)) return;
+			files.set(path, { oldMode: parseInt(m[1]!, 8), newMode: parseInt(m[2]!, 8), oldId: m[3]!, newId: m[4]! });
+		}
+		return files;
+	}
+
+	private async gitOutput(args: readonly string[], stdoutLimit?: number): Promise<string | null> {
 		try {
 			const result = await this.git.run(["-c", "core.fsmonitor=false", ...args], {
-				env: cleanGitEnvironment(),
+				env: cleanGitEnvironment(), stdoutLimit,
 			});
 			if (result.aborted || result.timedOut) {
 				// 取消/超时不应被当成"仓库损坏"；有 context 时在这里重新抛出具体原因。
@@ -604,6 +629,7 @@ function buildRoots(discovered: readonly DiscoveredRoot[]): DiscoveryRoot[] {
 			privateRepositoryId: root.privateRepositoryId,
 			treeId: root.treeId,
 			gitBacked: root.gitBacked,
+			...(root.commonGitDir === undefined ? {} : { commonGitDir: root.commonGitDir }),
 			...(root.gitlinkOid === undefined ? {} : { gitlinkOid: root.gitlinkOid }),
 		};
 	});

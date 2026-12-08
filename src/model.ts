@@ -46,6 +46,8 @@ export interface RootTopologyIdentity {
 }
 
 export interface DiscoveryRoot extends RootTopologyIdentity {
+	/** 仅存在于现场发现结果。相同远端 URL 不能证明两个 checkout 共用 Git 元数据。 */
+	readonly commonGitDir?: string;
 	readonly treeId: string | null;
 	readonly gitBacked: boolean;
 }

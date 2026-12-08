@@ -1,4 +1,4 @@
-import { link, mkdir, readFile, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -40,6 +40,25 @@ async function preview(h: SdkHarness) {
 }
 
 describe.each(["files", "git"])("告警后手动补点 / %s", (backend) => {
+	it("脚本先生成再清理，没有文件净变化就只撤对话，不弹归属告警", async () => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open();
+			await write(h, "旧文件", "保留");
+			h.faux.setResponses(["printf x > 临时", "rm 临时"].map((command) =>
+				fauxAssistantMessage(fauxToolCall("bash", { command }), { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+			await h.session.prompt("生成并清理临时文件");
+			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+			expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属"))).toBe(false);
+			h = await t.reopen(h);
+			await h.session.prompt("/undo"); expect(await t.disk("旧文件")).toBe("保留");
+			await h.session.prompt("/undo"); await expect(t.disk("旧文件")).rejects.toMatchObject({ code: "ENOENT" });
+			await h.session.prompt("/redo"); await h.session.prompt("/redo");
+			await expect(t.disk("临时")).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await t.disk("旧文件")).toBe("保留");
+		} finally { await t.dispose(); }
+	});
+
 	it("补记选中的修改、新增和删除；不碰锁文件、不接回旧栈，重启后仍可撤回重做", async () => {
 		const t = await setup(backend);
 		try {
@@ -217,6 +236,72 @@ describe.each(["files", "git"])("告警后手动补点 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 });
+
+it.each(["仅临时", "主目录内置写", "快进合并"] as const)("本轮自动记点：%s，无需确认且旧检查点仍能连续撤销", async (kind) => {
+	const t = await setup("git"), child = ".worktrees/simulation-cancel", target = "README.md";
+	try {
+		await createGitRepo(t.workspace);
+		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		const merge = `git -C ${child} add -- README.md feature && git -C ${child} commit -m feature && git merge --ff-only feature`;
+		let h = await t.open(undefined, t.workspace, { additionalExtensions: [(pi) => pi.on("tool_result", async (e) => {
+			if (e.toolName === "bash" && e.input.command === merge) await writeFile(join(t.workspace, "个人笔记"), "不要撤销");
+		})] });
+		await write(h, target, "起点\n");
+		await runGit(t.workspace, ["commit", "-am", "保存上轮内容"]);
+		const bash = (command: string) => fauxToolCall("bash", { command });
+		const calls = [bash(`git worktree add -b feature ${child}`),
+			fauxToolCall("write", { path: `${child}/${target}`, content: "本轮版本\n" })];
+		if (kind === "快进合并") calls.push(fauxToolCall("write", { path: `${child}/feature/new.txt`, content: "新增" }), bash(merge));
+		if (kind === "主目录内置写") calls.push(fauxToolCall("write", { path: target, content: "本轮版本\n" }));
+		calls.push(bash(`git worktree remove --force ${child}`));
+		h.faux.setResponses(calls.map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+		await h.session.prompt("在临时工作树修改，完成后清理");
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(false);
+		expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属"))).toBe(false);
+		const expected = kind === "仅临时" ? [] : kind === "快进合并" ? [target, "feature/new.txt"] : [target];
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(expected);
+		const head = await runGit(t.workspace, ["rev-parse", "HEAD"]);
+		h = await t.reopen(h);
+		await h.session.prompt("/undo"); expect(await t.disk(target)).toBe("起点\n");
+		await expect(t.disk("feature/new.txt")).rejects.toMatchObject({ code: "ENOENT" });
+		await h.session.prompt("/undo"); expect(await t.disk(target)).toBe("fixture\n");
+		await h.session.prompt("/redo"); await h.session.prompt("/redo");
+		expect(await t.disk(target)).toBe(kind === "仅临时" ? "起点\n" : "本轮版本\n");
+		if (kind === "快进合并") { expect(await t.disk("feature/new.txt")).toBe("新增"); expect(await t.disk("个人笔记")).toBe("不要撤销"); }
+		await expect(t.disk(`${child}/${target}`)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await runGit(t.workspace, ["rev-parse", "HEAD"])).toBe(head);
+	} finally { await t.dispose(); }
+});
+
+it.each(["没有内置回执", "提交额外文件", "只复制没有快进", "另一窗口复现相同版本", "合并后同字节换文件", "Shell 报错"])(
+	"主目录虽有相同内容，证据不足也不自动认领：%s", async (kind) => {
+		const t = await setup("git"), root = "child", childPath = root + "/README.md";
+		try {
+			await createGitRepo(t.workspace);
+			const other = kind === "另一窗口复现相同版本" ? await t.open() : undefined;
+			let injected = false;
+			const h = await t.open(undefined, t.workspace, { additionalExtensions: [(pi) => pi.on("tool_result", async (e) => {
+				if (kind === "合并后同字节换文件" && e.toolName === "bash" && String(e.input.command).includes("git merge --ff-only")) {
+					await writeFile(join(t.workspace, "replacement"), "修改");
+					await rename(join(t.workspace, "replacement"), join(t.workspace, "README.md"));
+				}
+				if (!other || injected || e.toolName !== "write") return;
+				injected = true; await write(other, childPath, "其他版本"); await write(other, childPath, "修改");
+			})] });
+			const bash = (command: string) => fauxToolCall("bash", { command });
+			const calls = [bash(`git worktree add -b feature ${root}`), kind === "没有内置回执" ? bash(`printf 修改 > ${childPath}`)
+				: fauxToolCall("write", { path: childPath, content: "修改" })];
+			if (kind === "提交额外文件") calls.push(bash("printf external > child/extra && git -C child add extra"));
+			calls.push(bash(`git -C child commit -am feature && ${kind === "只复制没有快进" ? "cp child/README.md README.md" : "git merge --ff-only feature"}${kind === "Shell 报错" ? " && false" : ""}`),
+				bash("git worktree remove child"));
+			h.faux.setResponses(calls.map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+			await h.session.prompt("处理工作树");
+			expect(await t.disk("README.md")).toBe("修改");
+			expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
+			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("history_paused");
+			expect(await t.disk("README.md")).toBe("修改");
+		} finally { await t.dispose(); }
+	});
 
 it("临时工作树的检出与清理不挤占主目录合并文件的补记名额", async () => {
 	const t = await setup("git"), child = ".worktrees/simulation-cancel";

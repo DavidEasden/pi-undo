@@ -28,7 +28,7 @@ export interface ManualPreview { readonly id: string; readonly files: readonly P
 type Entries = Awaited<ReturnType<typeof readScopedEntries>>;
 
 /** 身份变化即拒绝，不能把目录、符号链接或其他硬链接当成可恢复的普通文件。 */
-async function fileStamp(workspace: string, path: string, present: boolean): Promise<string | undefined> {
+export async function fileStamp(workspace: string, path: string, present: boolean): Promise<string | undefined> {
 	const absolute = join(workspace, path);
 	const inspect = (p: string) => lstat(p, { bigint: true }).catch((error) => {
 		if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
@@ -98,7 +98,8 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 
 /** 在工作区锁和工具栅栏内复核用户选中的文件。只发布版本索引，不写工作区。 */
 export async function admitManualFiles(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
-	before: SnapshotManifest, after: SnapshotManifest, live: SnapshotManifest, files: readonly ManualFile[]): Promise<PathVersion[]> {
+	before: SnapshotManifest, after: SnapshotManifest, live: SnapshotManifest, files: readonly ManualFile[],
+	mergeBases?: ReadonlyMap<string, string>): Promise<PathVersion[]> {
 	const paths = files.map((f) => f.path), scope = new Set(paths);
 	await ownership.assertOwned(paths);
 	if (live.topologyFingerprint !== after.topologyFingerprint) throw new WriteConflict(paths);
@@ -116,7 +117,10 @@ export async function admitManualFiles(store: SnapshotStore, ownership: Workspac
 	const versions: PathVersion[] = [];
 	for (const f of files) {
 		checkOperation();
-		versions.push(f.proven ?? { path: f.path, before: `${await digest(before, a, f.path)}:${f.beforeNonce}`,
+		if (f.proven) { versions.push(f.proven); continue; }
+		const old = await digest(before, a, f.path), base = mergeBases?.get(f.path);
+		if (base !== undefined && base !== old && !base.startsWith(old + ":")) throw new WriteConflict([f.path]);
+		versions.push({ path: f.path, before: base?.startsWith(old + ":") ? base : `${old}:${f.beforeNonce}`,
 			after: `${await digest(after, b, f.path)}:${f.afterNonce}` });
 	}
 	const transitions = versions.map((v, i) => ({ ...v, before: files[i]!.head }));
@@ -125,7 +129,7 @@ export async function admitManualFiles(store: SnapshotStore, ownership: Workspac
 	await assertNoSymlinkParents(ownership.workspace, paths);
 	for (const f of files) if (await fileStamp(ownership.workspace, f.path, f.status !== "删除") !== f.stamp) throw new WriteConflict([f.path]);
 	await ownership.claim();
-	// 已核验内置写入保留原版本链；不明工具只能从新的版本链开始，不能重新授予旧窗口撤销权。
+	// 只有内置回执和已核验快进才能衔接原版本链；手动认领的不明工具从新版本链开始。
 	await ownership.versions.advance(transitions.filter((v) => v.before !== v.after));
 	return versions;
 }
