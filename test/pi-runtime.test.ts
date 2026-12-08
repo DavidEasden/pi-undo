@@ -30,7 +30,9 @@ async function createPiUndoRuntime(...args: Parameters<typeof createRuntime>) {
 
 afterEach(async () => {
 	await Promise.all(runtimes.splice(0).map((runtime) => runtime.dispose()));
-	await Promise.all(temporaryRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+	// 后台任务可能仍在写 diagnostics 等目录，直接 rm 会偶发 ENOTEMPTY；交给 Node 退避重试。
+	await Promise.all(temporaryRoots.splice(0).map((root) =>
+		rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
 });
 
 describe("Pi runtime restart", () => {
