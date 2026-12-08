@@ -20,6 +20,9 @@ const SHARD_CONCURRENCY = 16;
 export class FileVersions {
 	constructor(private readonly directory: string, private readonly workspace: string) {}
 
+	/** 已核验的旁置工作树与独立在该目录启动的窗口共用真实父目录分片；不授予跨目录撤销权。 */
+	forWorkspace(workspace: string): FileVersions { return new FileVersions(this.directory, workspace); }
+
 	private async visit<T extends { path: string }>(changes: readonly T[],
 		update: (item: T, head: string | undefined) => string | undefined,
 		options: { allowMissingDirectory?: boolean; confirmDurability?: boolean; readOnly?: boolean } = {}) {

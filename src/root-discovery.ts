@@ -1,5 +1,6 @@
-import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { constants } from "node:fs";
+import { lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { DirectoryListingCache } from "./directory-listing-cache.ts";
 import { checksum, topologyFingerprint } from "./encoding.ts";
@@ -43,6 +44,12 @@ interface DiscoveredRoot {
 	readonly privateRepositoryId: string;
 	readonly treeId: string | null;
 	readonly gitlinkOid?: string;
+}
+
+/** 旁置工作树只作写入证据来源，不加入主工作区的快照或恢复作用域。 */
+export interface SiblingCheckout {
+	readonly root: string; readonly key: string; readonly branch: string; readonly common: string;
+	readonly mainDir: string; readonly sourceDir: string; readonly mainHead: string; readonly sourceHead: string;
 }
 
 export interface RootTopology {
@@ -468,6 +475,49 @@ export class RootDiscovery {
 			}
 		}
 		return result;
+	}
+
+	/** 先从本仓库的登记表选出同级目录，再核验双方 Git 目录及反向指针；不去其他项目探测仓库。 */
+	async siblingCheckout(cwd: string, root: string): Promise<SiblingCheckout | undefined> {
+		if (root === cwd || dirname(root) !== dirname(cwd)) return;
+		const list = await this.gitOutput(["-C", cwd, "worktree", "list", "--porcelain", "-z"], 256 * 1024);
+		if (!list || list.includes("\ufffd")) return;
+		const nativePath = (path: string) => sep === "/" ? path : path.replaceAll("/", sep);
+		const records = list.split("\0\0").map((r) => r.split("\0"));
+		const entry = (dir: string) => {
+			const found = records.filter(([field]) => field?.startsWith("worktree ") && nativePath(field.slice(9)) === dir);
+			if (found.length !== 1 || found[0]!.length !== 3) return;
+			const head = /^HEAD ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(found[0]![1]!)?.[1];
+			const branch = /^branch refs\/heads\/([^\x00-\x20\x7f]+)$/.exec(found[0]![2]!)?.[1];
+			return head && branch ? { head, branch } : undefined;
+		};
+		const main = entry(cwd), source = entry(root);
+		if (!main || !source || main.branch === source.branch || await realpath(root) !== root) return;
+		const marker = join(root, ".git"), pointer = await lstat(marker);
+		if (!pointer.isFile() || !pointer.size || pointer.size > GIT_POINTER_MAX_BYTES) return;
+		const describe = async (dir: string) => (await this.gitOutput(["-C", dir, "rev-parse", "--path-format=absolute",
+			"--show-toplevel", "--absolute-git-dir", "--git-common-dir", "HEAD"], 16 * 1024))?.trimEnd().split(/\r?\n/).map(nativePath);
+		const [a, b] = await allCompleted([describe(cwd), describe(root)] as const);
+		if (a?.length !== 4 || b?.length !== 4 || a[0] !== cwd || b[0] !== root || a[3] !== main.head || b[3] !== source.head) return;
+		const mainDir = a[1]!, sourceDir = b[1]!, common = a[2]!;
+		if (common !== b[2] || mainDir === sourceDir || dirname(sourceDir) !== join(common, "worktrees") ||
+			(mainDir !== common && dirname(mainDir) !== join(common, "worktrees"))) return;
+		const ids: string[] = [];
+		for (const path of [cwd, root, common, mainDir, sourceDir]) {
+			const st = await lstat(path, { bigint: true });
+			if (!st.isDirectory() || !st.ino || await realpath(path) !== path) return;
+			ids.push(`${st.dev}:${st.ino}:${st.birthtimeNs}`);
+		}
+		const backlink = await open(join(sourceDir, "gitdir"), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+		try {
+			const st = await backlink.stat();
+			if (!st.isFile() || !st.size || st.size > GIT_POINTER_MAX_BYTES) return;
+			const bytes = Buffer.alloc(st.size + 1);
+			if ((await backlink.read(bytes, 0, bytes.length, 0)).bytesRead !== st.size ||
+				nativePath(bytes.toString("utf8", 0, st.size).replace(/\r?\n$/, "")) !== marker) return;
+		} finally { await backlink.close(); }
+		return { root, branch: source.branch, common, mainDir, sourceDir, mainHead: main.head, sourceHead: source.head,
+			key: checksum(JSON.stringify([root, main.branch, source.branch, mainDir, sourceDir, ids])) };
 	}
 
 	/** 只查不可变提交的祖先关系和原始 blob 差量；不执行外部 diff、替换对象或修改真实索引。 */

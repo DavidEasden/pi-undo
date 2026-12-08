@@ -5,6 +5,9 @@ import { canonicalJson, checksum, standaloneRootChanges } from "./encoding.ts";
 import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
 import { MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
+import { fileStamp } from "./manual-checkpoint.ts";
+import type { RootDiscovery, SiblingCheckout } from "./root-discovery.ts";
+import { SiblingWrites, type SiblingMerge, type SiblingWindow } from "./sibling-worktree.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { WorkspaceLockError, type WorkspaceLockLease } from "./workspace-lock.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
@@ -52,7 +55,10 @@ function manualCandidates(run: RunWrites, unknown: ReadonlySet<string>): Set<str
 	return candidates;
 }
 
-interface Call { readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer }
+interface Call {
+	readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer;
+	sibling?: SiblingWrites; stamp?: string; beforeStamp?: string; window?: SiblingWindow;
+}
 const READ_ONLY = new Set(["read", "ls", "grep", "find"]);
 const BYTE_LIMIT = 128 * 1024 * 1024;
 
@@ -70,7 +76,9 @@ export class SessionFileWrites {
 	private opaqueRuns = new Set<RunWrites>();
 	private opaqueBefore?: Promise<SnapshotManifest | undefined>;
 	private unknownPaths = new Set<string>();
-	private mergeShell?: { id: string; input: string; succeeded?: boolean };
+	private mergeShell?: { id: string; input: string; succeeded?: boolean; source?: SiblingMerge };
+	private sibling?: SiblingWrites;
+	private siblingProbe?: { root: string; lookup: Promise<SiblingCheckout | undefined> };
 	private retained = 0;
 	private enabled = false;
 
@@ -80,7 +88,24 @@ export class SessionFileWrites {
 		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[], excludedRoots: readonly string[]) => Promise<readonly string[]>,
 		private readonly beforeFileTool?: (signal?: AbortSignal) => Promise<void>,
 		private readonly verifyMerge?: (run: RunWrites, before: SnapshotManifest, after: SnapshotManifest,
-			unknown: ReadonlySet<string>) => Promise<ReadonlyMap<string, MergeReceipt> | undefined>) {}
+			unknown: ReadonlySet<string>, sibling?: SiblingMerge) => Promise<ReadonlyMap<string, MergeReceipt> | undefined>,
+		private readonly siblingDiscovery?: RootDiscovery) {}
+
+	private async siblingTarget(absolute: string, run: RunWrites) {
+		const discovery = this.siblingDiscovery, cwd = this.ownership.workspace;
+		if (!discovery || this.run !== run) return;
+		const parts = relative(dirname(cwd), absolute).split(sep);
+		if (parts.length < 2 || !parts[0] || parts[0] === ".." || isAbsolute(parts[0])) return;
+		const root = join(dirname(cwd), parts[0]);
+		const path = safeFilePath(root, parts.slice(1).join("/"));
+		if (this.sibling && this.sibling.binding.root !== root) return;
+		if (this.siblingProbe?.root !== root) this.siblingProbe = { root, lookup: discovery.siblingCheckout(cwd, root) };
+		const binding = await this.siblingProbe.lookup;
+		if (!binding) return;
+		const sibling = this.sibling ??= new SiblingWrites(binding, cwd, discovery, this.ownership.versions.forWorkspace(root));
+		if (sibling.binding.key !== binding.key) { sibling.invalid = true; return; }
+		return { sibling, path };
+	}
 
 	private async observeOpaque(run: RunWrites) {
 		this.opaqueRuns.add(run);
@@ -91,17 +116,22 @@ export class SessionFileWrites {
 	begin(): void {
 		if (!this.enabled) return;
 		this.run = { files: new Map(), versions: new Map(), opaque: false };
+		this.sibling = undefined;
 		this.retained = 0;
 	}
 
 	private async observe(path: string, call: Call, retained = this.retained): Promise<FileImage | null> {
-		const cwd = this.ownership.workspace;
+		const cwd = call.sibling?.binding.root ?? this.ownership.workspace;
 		const leaf = await readWorkspaceLeaf(cwd, path, false, BYTE_LIMIT - retained).catch(async (error) => {
 			if (error.code !== "ENOENT") throw error;
 			await assertNoSymlinkEscape(cwd, path);
 			return undefined;
 		});
 		if (leaf === undefined) return null;
+		if (call.sibling) {
+			call.stamp = await fileStamp(cwd, path, true, leaf.stat);
+			if (!call.stamp) throw new WriteProofError("file_replaced", [path]);
+		}
 		const binding = `${leaf.stat.dev}:${leaf.stat.ino}:${leaf.stat.birthtimeNs}`;
 		if (call.binding !== undefined && call.binding !== binding) throw new WriteProofError("file_replaced", [path]);
 		call.binding = binding;
@@ -143,6 +173,12 @@ export class SessionFileWrites {
 		// 只把本地内置 bash 的成功回执作为快进候选；不解析脚本，不从参数推断目标。
 		if (builtin && event.toolName === "bash" && this.calls.size === 1) {
 			this.mergeShell = { id: event.toolCallId, input: checksum(canonicalJson(event.input)) };
+			if (this.sibling) {
+				try { call.window = await this.sibling.window(); } catch {
+					await this.releaseCall(event.toolCallId);
+					return { block: true, reason: "pi-undo：工作树核验被中断，本次工具未执行。" };
+				}
+			}
 		} else this.mergeShell = undefined;
 		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) { await this.observeOpaque(run); return; }
 		try {
@@ -151,9 +187,13 @@ export class SessionFileWrites {
 			const cwd = this.ownership.workspace;
 			const read = async (absolute: string) => {
 				const path = relative(cwd, absolute).split(sep).join("/");
-				if (!path || isAbsolute(path) || path === ".." || path.startsWith("../")) throw new Error("目标在工作区外");
-				call.path = safeFilePath(cwd, path);
-				call.before = await this.observe(path, call);
+				if (!path || isAbsolute(path) || path === ".." || path.startsWith("../")) {
+					const target = await this.siblingTarget(absolute, run);
+					if (!target) throw new Error("目标在工作区外");
+					call.sibling = target.sibling; call.path = target.path;
+				} else call.path = safeFilePath(cwd, path);
+				call.before = await this.observe(call.path, call);
+				call.beforeStamp = call.stamp;
 			};
 			const write = async (absolute: string, content: string) => {
 				if (call.before === undefined) await read(absolute);
@@ -172,11 +212,17 @@ export class SessionFileWrites {
 					readFile: async (absolute) => { await read(absolute); if (!call.before) throw new Error("编辑文件缺失"); return call.before.bytes; },
 				} }).execute(event.toolCallId, event.input as EditToolInput);
 			}
-			if ([...this.calls.values()].some((other) => other !== call && other.path === call.path)) {
-				fail(run, new WriteProofError("overlapping_writes", call.path ? [call.path] : []));
+			if ([...this.calls.values()].some((other) => other !== call && other.sibling === call.sibling && other.path === call.path)) {
+				if (call.sibling) call.sibling.invalid = true;
+				else fail(run, new WriteProofError("overlapping_writes", call.path ? [call.path] : []));
 			}
-			this.retained += (call.before?.bytes.length ?? 0) + (call.expected?.length ?? 0);
-		} catch { await this.observeOpaque(run); }
+			const bytes = (call.before?.bytes.length ?? 0) + (call.expected?.length ?? 0);
+			if (call.sibling && this.retained + bytes > BYTE_LIMIT) throw new Error("写入凭据超出预算");
+			this.retained += bytes;
+		} catch {
+			if (call.sibling) call.sibling.invalid = true;
+			await this.observeOpaque(run);
+		}
 	}
 
 	async result(event: ToolResultEvent): Promise<void> {
@@ -184,22 +230,29 @@ export class SessionFileWrites {
 		if (call === undefined) return;
 		try {
 			const { path, before, run } = call;
-			if (this.mergeShell?.id === event.toolCallId) this.mergeShell.succeeded =
-				!event.isError && this.mergeShell.input === checksum(canonicalJson(event.input));
+			const shell = this.mergeShell;
+			if (shell?.id === event.toolCallId) {
+				shell.succeeded = !event.isError && shell.input === checksum(canonicalJson(event.input));
+				if (shell.succeeded) shell.source = await call.window?.finish();
+			}
 			if (path === undefined || before === undefined) return;
 			const live = await this.observe(path, call, 0);
 			if (call.input !== checksum(canonicalJson(event.input))) throw new WriteProofError("input_changed", [path]);
 			if (sameImage(live, before)) return;
 			if (live === null || !call.expected?.equals(live.bytes) || (before !== null && live.mode !== before.mode)) throw new WriteProofError("receipt_mismatch", [path]);
+			const after = { mode: live.mode, bytes: call.expected };
+			if (call.sibling) {
+				if (event.isError || call.aliased || !call.stamp) call.sibling.invalid = true;
+				else await call.sibling.record(path, before, after, call.beforeStamp, call.stamp);
+				return;
+			}
 			if (call.aliased) { run.aliasedWrite = true; throw new WriteProofError("hardlinked_file", [path]); }
 			const previous = run.files.get(path);
 			if (previous && !sameImage(previous.after, before)) throw new WriteProofError("interleaved_writes", [path]);
-			const after = { mode: live.mode, bytes: call.expected };
 			run.files.set(path, { before: previous ? previous.before : before, after });
 			this.batch.push({ path, run, before, after });
 		} catch (error) {
-			fail(call.run, error instanceof WriteProofError ? error : new WriteProofError("file_observation_failed", call.path ? [call.path] : []));
-			if (call.path) this.unknownPaths.add(call.path);
+			this.missingProof(call, error instanceof WriteProofError ? error : new WriteProofError("file_observation_failed", call.path ? [call.path] : []));
 		} finally { await this.releaseCall(event.toolCallId); }
 	}
 
@@ -212,13 +265,21 @@ export class SessionFileWrites {
 				throw new Error("工具缺少结果回执");
 			}
 		} catch {
-			fail(call.run, new WriteProofError("missing_tool_result", call.path ? [call.path] : []));
-			if (call.path) this.unknownPaths.add(call.path);
+			this.missingProof(call, new WriteProofError("missing_tool_result", call.path ? [call.path] : []));
 		} finally { await this.releaseCall(id); }
 	}
 
+	private missingProof(call: Call, error: WriteProofError) {
+		if (call.sibling) { call.sibling.invalid = true; return; }
+		fail(call.run, error);
+		if (call.path) this.unknownPaths.add(call.path);
+	}
+
 	private async releaseCall(id: string): Promise<void> {
+		const window = this.calls.get(id)?.window;
+		if (window) await window.close().catch(() => { if (this.mergeShell?.id === id) this.mergeShell = undefined; });
 		if (!this.calls.delete(id) || this.calls.size !== 0) return;
+		this.siblingProbe = undefined;
 		const lease = this.fence;
 		this.fence = undefined;
 		const batch = this.batch, opaque = this.opaqueRuns, baseline = this.opaqueBefore, unknown = this.unknownPaths;
@@ -254,9 +315,9 @@ export class SessionFileWrites {
 						if (unknown.size) run.failure ??= new WriteProofError("unattributed_paths", [...unknown]);
 						else if (delta.length) run.opaque = true;
 					}
-					if (mergeShell?.succeeded && run && opaque.has(run) && run.manualExcludedRoots?.length &&
+					if (mergeShell?.succeeded && run && opaque.has(run) && (run.manualExcludedRoots?.length || mergeShell.source) &&
 						run.witnesses !== null && unknown.size && run.failure?.code === "unattributed_paths") {
-						mergeReceipts = await this.verifyMerge?.(run, before, after, unknown);
+						mergeReceipts = await this.verifyMerge?.(run, before, after, unknown, mergeShell.source);
 					}
 				} catch { for (const run of opaque) fail(run, new WriteProofError("opaque_capture_failed")); }
 			}
@@ -331,6 +392,7 @@ export class SessionFileWrites {
 		// agent_settled 保证执行已结束，收走嵌套调用因拦截而缺失的生命周期末端。
 		for (const id of [...this.calls.keys()]) await this.end(id).catch(() => { if (run) fail(run, new WriteProofError("version_record_failed")); });
 		this.run = undefined;
+		this.sibling = undefined;
 		this.retained = 0;
 		return run;
 	}
@@ -339,5 +401,6 @@ export class SessionFileWrites {
 		if (this.calls.size !== 0) throw new Error("仍有文件工具尚未结束，不能提前释放其写入锁");
 		await Promise.all(this.draining);
 		this.run = undefined;
+		this.sibling = undefined;
 	}
 }

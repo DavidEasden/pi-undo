@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -28,7 +29,7 @@ export interface ManualPreview { readonly id: string; readonly files: readonly P
 type Entries = Awaited<ReturnType<typeof readScopedEntries>>;
 
 /** 身份变化即拒绝，不能把目录、符号链接或其他硬链接当成可恢复的普通文件。 */
-export async function fileStamp(workspace: string, path: string, present: boolean): Promise<string | undefined> {
+export async function fileStamp(workspace: string, path: string, present: boolean, observed?: BigIntStats): Promise<string | undefined> {
 	const absolute = join(workspace, path);
 	const inspect = (p: string) => lstat(p, { bigint: true }).catch((error) => {
 		if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
@@ -38,6 +39,9 @@ export async function fileStamp(workspace: string, path: string, present: boolea
 	if (!parent?.isDirectory() || !parent.ino || present !== (file !== undefined)) return undefined;
 	const directory = `${parent.dev}:${parent.ino}:${parent.birthtimeNs}`;
 	if (!file) return directory + "/absent";
+	// 旁置回执要绑定刚读过字节的 inode；不能给观察后同名换入的文件签发凭据。
+	if (observed && (observed.dev !== file.dev || observed.ino !== file.ino || observed.birthtimeNs !== file.birthtimeNs ||
+		observed.ctimeNs !== file.ctimeNs || observed.mtimeNs !== file.mtimeNs || observed.mode !== file.mode || observed.size !== file.size)) return;
 	if (!file.isFile() || !file.ino || file.nlink !== 1n || (file.mode & 0o7000n) !== 0n) return undefined;
 	return `${directory}/${file.dev}:${file.ino}:${file.birthtimeNs}:${file.mode}:${file.size}:${file.ctimeNs}:${file.mtimeNs}`;
 }

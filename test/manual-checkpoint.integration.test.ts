@@ -1,7 +1,7 @@
 import { link, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createWriteToolDefinition, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileVersions } from "../src/file-versions.ts";
 import { MAX_MANUAL_PATHS } from "../src/model.ts";
@@ -300,6 +300,107 @@ it.each(["没有内置回执", "提交额外文件", "只复制没有快进", "�
 			expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
 			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("history_paused");
 			expect(await t.disk("README.md")).toBe("修改");
+		} finally { await t.dispose(); }
+	});
+
+it.each(["同一命令提交合并并删除", "先提交后合并再清理"])("旁置工作树的八个内置回执自动记点，重启可撤销重做：%s", async (kind) => {
+	const t = await setup("git"), root = join(t.root, "旁置工作树");
+	const paths = ["README.md", ...Array.from({ length: 7 }, (_, i) => `src/file-${i}`)].sort();
+	const bash = (command: string) => fauxToolCall("bash", { command });
+	try {
+		await createGitRepo(t.workspace); await mkdir(join(t.workspace, "src"));
+		for (const path of paths.slice(1)) await writeFile(join(t.workspace, path), "原文\n");
+		await runGit(t.workspace, ["add", "src"]); await runGit(t.workspace, ["commit", "-m", "样本"]);
+		const commit = "git -C ../旁置工作树 add -u && git -C ../旁置工作树 commit -m feature";
+		const merge = "git merge --ff-only feature", remove = "git worktree remove ../旁置工作树 && git branch -d feature";
+		let h = await t.open(undefined, t.workspace, { tools: ["read", "edit", "write", "bash"], additionalExtensions: [(pi) => {
+			pi.registerTool({ ...createWriteToolDefinition(t.workspace), name: "read", execute: async (_id, _args, _signal, _update, ctx) => {
+				const results = await Promise.all(paths.map((p) => ctx.executeTool("edit", {
+					path: join(root, p), edits: [{ oldText: p === "README.md" ? "上一轮" : "原文", newText: "修改" }],
+				})));
+				if (results.some((r) => r.isError)) throw new Error("批量编辑未成功");
+				return { content: [{ type: "text", text: "完成" }], details: undefined };
+			}});
+			pi.on("tool_result", async (e) => {
+				if (e.toolName === "bash" && String(e.input.command).includes(merge)) await writeFile(join(t.workspace, "个人笔记"), "保留");
+			});
+		}] });
+		await write(h, "README.md", "上一轮\n"); await runGit(t.workspace, ["commit", "-am", "上一轮"]);
+		const calls = [bash("git worktree add -b feature ../旁置工作树"), fauxToolCall("read", { path: ".", content: "" }),
+			fauxToolCall("edit", { path: "../旁置工作树/README.md", edits: [{ oldText: "修改", newText: "最终" }] }),
+			...(kind === "先提交后合并再清理" ? [bash(commit), bash(merge), bash(remove)] : [bash([commit, merge, remove].join(" && "))])];
+		h.faux.setResponses(calls.map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+		await h.session.prompt("从旁置工作树提交、快进合并并清理");
+		expect(h.session.messages.flatMap((m) => m.role === "toolResult" && m.isError ? m.content : [])).toEqual([]);
+		expect(await t.disk("README.md")).toBe("最终\n");
+		expect(h.runtime().controller.isHistoryPaused!(), JSON.stringify(h.notices)).toBe(false);
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(paths);
+		const head = await runGit(t.workspace, ["rev-parse", "HEAD"]);
+		h = await t.reopen(h); await h.session.prompt("/undo"); expect(await t.disk("README.md")).toBe("上一轮\n");
+		expect(await Promise.all(paths.slice(1).map(t.disk))).toEqual(paths.slice(1).map(() => "原文\n"));
+		await h.session.prompt("/undo"); expect(await t.disk("README.md")).toBe("fixture\n");
+		await h.session.prompt("/redo"); await h.session.prompt("/redo");
+		expect(await t.disk("README.md")).toBe("最终\n"); expect(await t.disk("个人笔记")).toBe("保留");
+		expect(await Promise.all(paths.slice(1).map(t.disk))).toEqual(paths.slice(1).map(() => "修改\n"));
+		expect(await runGit(t.workspace, ["rev-parse", "HEAD"])).toBe(head);
+		await expect(readFile(join(root, "README.md"))).rejects.toMatchObject({ code: "ENOENT" });
+	} finally { await t.dispose(); }
+});
+
+it("旁置工作树的新增文件只在合并后归入主目录，未合并的工作树不会随撤销变化", async () => {
+	const t = await setup("git"), source = join(t.root, "side"), path = "新目录/新文件";
+	try {
+		await createGitRepo(t.workspace); await runGit(t.workspace, ["worktree", "add", "-b", "feature", source]);
+		const h = await t.open();
+		await write(h, "../side/README.md", "仅旁置目录");
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+		await h.session.prompt("/undo"); expect(await readFile(join(source, "README.md"), "utf8")).toBe("仅旁置目录");
+		h.faux.setResponses([fauxToolCall("write", { path: "../side/README.md", content: "临时值" }),
+			fauxToolCall("write", { path: "../side/README.md", content: "仅旁置目录" }),
+			fauxToolCall("write", { path: join(source, path), content: "新增" }),
+			fauxToolCall("bash", { command: "git -C ../side add -- 新目录 && git -C ../side commit -m feature && git merge --ff-only feature" })]
+			.map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+		await h.session.prompt("只合并新文件");
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([path]);
+		await h.session.prompt("/undo"); await expect(t.disk(path)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await readFile(join(source, path), "utf8")).toBe("新增");
+		await h.session.prompt("/redo"); expect(await t.disk(path)).toBe("新增");
+		expect(await t.disk("README.md")).toBe("fixture\n");
+	} finally { await t.dispose(); }
+});
+
+it.each(["额外提交文件", "没有回执", "其他窗口写回同字节", "其他分支快进", "只重置没有合并", "关闭 reflog", "合并命令失败",
+	"独立仓库的同名回执", "同目录重建工作树", "源文件有硬链接", "上一轮的回执"])(
+	"旁置工作树证据不闭合时不自动认领：%s", async (kind) => {
+		const t = await setup("git"), source = join(t.root, "side");
+		const bash = (command: string) => fauxToolCall("bash", { command });
+		try {
+			await createGitRepo(t.workspace);
+			if (kind === "关闭 reflog") await runGit(t.workspace, ["config", "core.logAllRefUpdates", "false"]);
+			await runGit(t.workspace, ["worktree", "add", "-b", "feature", source]);
+			if (kind === "独立仓库的同名回执") await createGitRepo(join(t.root, "unrelated"));
+			if (kind === "源文件有硬链接") await link(join(source, "README.md"), join(t.root, "旁置副本"));
+			const other = kind === "其他窗口写回同字节" ? await t.open(undefined, source) : undefined;
+			const h = await t.open(undefined, t.workspace, { additionalExtensions: [(pi) => pi.on("tool_result", async (e) => {
+				if (other && e.toolName === "write") { await write(other, "README.md", "其他版本"); await write(other, "README.md", "实际版本"); }
+			})] });
+			const target = kind === "独立仓库的同名回执" ? "../unrelated/README.md" : "../side/README.md";
+			if (kind === "上一轮的回执") await write(h, target, "实际版本");
+			const change = kind === "没有回执" ? bash("printf 实际版本 > ../side/README.md") : fauxToolCall("write", { path: target, content: "实际版本" });
+			const prepare = kind === "额外提交文件" ? "printf extra > ../side/extra && git -C ../side add extra" :
+				kind === "独立仓库的同名回执" ? "cp ../unrelated/README.md ../side/README.md" :
+				kind === "同目录重建工作树" ? "git worktree remove --force ../side && git worktree add ../side feature && printf 实际版本 > ../side/README.md" : "true";
+			const shell = [prepare, "git -C ../side commit -am feature",
+				kind === "其他分支快进" ? "git branch foreign feature && git merge --ff-only foreign"
+					: kind === "只重置没有合并" ? "git reset --hard feature" : "git merge --ff-only feature",
+				"git worktree remove ../side", kind === "合并命令失败" ? "false" : "true"].join(" && ");
+			const calls = kind === "上一轮的回执" ? [bash(shell)] : [change, bash(shell)];
+			h.faux.setResponses(calls.map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+			await h.session.prompt("检查不应自动认领的合并");
+			expect(await t.disk("README.md")).toBe("实际版本");
+			expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
+			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("history_paused");
+			expect(await t.disk("README.md")).toBe("实际版本");
 		} finally { await t.dispose(); }
 	});
 

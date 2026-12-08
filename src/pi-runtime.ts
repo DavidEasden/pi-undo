@@ -100,9 +100,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths, excluded) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
 			return manualObservationConflicts(restore, left, right, paths, excluded);
-		}, (signal) => controller!.beforeFileTool(signal), discovery instanceof RootDiscovery
-			? (run, a, b, unknown) => verifyWorktreeMerge(discovery, store, ownership, run, a, b, toolTopologies.get(a), toolTopologies.get(b), unknown)
-			: undefined);
+		}, (signal) => controller!.beforeFileTool(signal), backend === "git"
+			? (run, a, b, unknown, sibling) => verifyWorktreeMerge(discovery, store, ownership, run, a, b, toolTopologies.get(a), toolTopologies.get(b), unknown, sibling)
+			: undefined, backend === "git" ? discovery : undefined);
 	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
