@@ -795,6 +795,23 @@ describe("StatusReporter", () => {
 		expect(fake.statuses.at(-1)).toEqual(["pi-undo", undefined]);
 	});
 
+	it.each(["inputCapture", "checkpoint"])("快速发布检查点不能隐藏慢等待（%s）或截断操作 ID", (phase) => {
+		const tui = context("tui");
+		const reporter = new StatusReporter(tui.value);
+		const opId = "op-11111111-2222-4333-8444-555555555555";
+		reporter.startOperation(opId);
+		reporter.result({
+			code: "ok", changedFiles: 0,
+			timings: [
+				{ phase, durationMs: 11_836 }, { phase: "journal", durationMs: 35 },
+				{ phase: "commit", durationMs: 19 }, { phase: "lock", durationMs: 6 },
+				{ phase: "cursor", durationMs: 6 }, { phase: "settled.checkpoint", durationMs: 0 },
+			],
+		}, 11_917);
+		expect(tui.notifications[0]![0]).toContain(`total:11917ms ${phase}:11836ms`);
+		expect(tui.notifications[0]![0].endsWith(" op:" + opId)).toBe(true);
+	});
+
 	it("操作结果使用单行 notify，并按模式安全回填 prompt", () => {
 		const tui = context("tui");
 		const tuiReporter = new StatusReporter(tui.value);

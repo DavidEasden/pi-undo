@@ -1313,7 +1313,7 @@ export class UndoControllerImpl implements UndoController {
 			const checkpointRun = this.runCompletion;
 			const [idleReady, checkpointReady] = await Promise.all([
 				profile.measure("idle", () => this.ensureIdle()),
-				profile.measure("checkpoint", () => this.waitForCheckpoint()),
+				this.waitForCheckpoint(profile),
 			]);
 			settlement = checkpointRun?.settlement;
 			if (settlement !== undefined) profile.addSettlement(settlement);
@@ -1619,18 +1619,20 @@ export class UndoControllerImpl implements UndoController {
 		}
 	}
 
-	private async waitForCheckpoint(): Promise<boolean> {
+	private async waitForCheckpoint(profile: OperationProfiler): Promise<boolean> {
 		const deadline = currentOperationContext()?.deadline ?? Date.now() + this.operationTimeout();
-		for (const task of [this.pendingInputCapture?.promise, this.inputCommit]) {
-			if (task !== undefined && !await waitForCompletion(task, deadline)) return false;
-		}
-		const run = this.runCompletion;
-		if (run?.started) return waitForCompletion(run.promise, deadline);
-		// 输入预检失败时没有 message_end/settled；候选快照不属于已启动的 run。
-		this.staged = undefined;
-		this.deferAgentStartUntilMessageEnd = false;
-		this.finishRun(run);
-		return true;
+		const input = this.pendingInputCapture?.promise, commit = this.inputCommit;
+		if (input !== undefined && !await profile.measure("inputCapture", () => waitForCompletion(input, deadline))) return false;
+		return profile.measure("checkpoint", async () => {
+			if (commit !== undefined && !await waitForCompletion(commit, deadline)) return false;
+			const run = this.runCompletion;
+			if (run?.started) return waitForCompletion(run.promise, deadline);
+			// 输入预检失败时没有 message_end/settled；候选快照不属于已启动的 run。
+			this.staged = undefined;
+			this.deferAgentStartUntilMessageEnd = false;
+			this.finishRun(run);
+			return true;
+		});
 	}
 
 	private async ensureIdle(): Promise<boolean> {

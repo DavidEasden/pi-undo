@@ -935,8 +935,9 @@ describe("UndoController", () => {
 		const released = vi.fn(async () => {});
 		let captureSignal: AbortSignal | undefined;
 		let captures = 0;
+		const onProgress = vi.fn();
 		const deps = dependencies({
-			acquireWorkspaceLock: async () => ({ release: released }),
+			onProgress, acquireWorkspaceLock: async () => ({ release: released }),
 			capture: async () => {
 				captures += 1;
 				if (captures === 1) {
@@ -976,9 +977,12 @@ describe("UndoController", () => {
 			await new Promise<void>((resolve) => setImmediate(resolve));
 			expect(undone).toBe(false);
 			expect(deps.calls).not.toContain("navigate");
+			expect(onProgress).toHaveBeenCalledWith("inputCapture");
+			expect(onProgress).not.toHaveBeenCalledWith("checkpoint");
 			release();
 			await settled;
 			const result = await undo;
+			expect(onProgress).toHaveBeenCalledWith("checkpoint");
 			if (failLateCapture) {
 				expect(controller.captureFailed()).toBe(true);
 				expect(result.code).toBe("history_paused");

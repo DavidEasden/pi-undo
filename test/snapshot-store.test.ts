@@ -683,6 +683,50 @@ describe("SnapshotStore", () => {
 		expect(git.calls.some((call) => call.args[0] === "write-tree" || call.args[0] === "mktree")).toBe(true);
 	});
 
+	it("逐文件缓存装不下的根不重复 hash，但仍检查忽略路径、私有对象和未缓存的文件", async () => {
+		const workspace = await temporaryRoot("pi-undo-leaf-overflow-"), storeRoot = await temporaryRoot("pi-undo-store-");
+		await mkdir(join(workspace, "bulk"));
+		await writeFile(join(workspace, ".gitignore"), "*.log\n");
+		for (let start = 0; start < 8_192; start += 128) {
+			await Promise.all(Array.from({ length: 128 }, (_, i) => writeFile(join(workspace, "bulk", String(start + i)), "共同内容")));
+		}
+		const tail = "z.txt";
+		await writeFile(join(workspace, tail), "旧");
+		// 必须在首次验证前越过 racy 窗口，不能用之后的时钟追认首次取证。
+		await new Promise((resolve) => setTimeout(resolve, 2_100));
+		const git = new RecordingGitRunner(), discovery = new RootDiscovery(git);
+		try {
+			const store = new SnapshotStore({ storeRoot, discovery, git });
+			const topology = await discovery.discover(workspace);
+			const baseline = await store.capture(topology);
+			const hashes = () => git.calls.filter(({ args }) => args[0] === "hash-object");
+			git.calls.length = 0;
+			expect(await store.captureBaseline(topology, baseline)).toBe(baseline);
+			expect((await store.capture(topology)).roots[0]!.treeId).toBe(baseline.roots[0]!.treeId);
+			expect(hashes()).toHaveLength(0);
+
+			await writeFile(join(workspace, "新.log"), "忽略");
+			const withIgnored = await store.captureBaseline(topology, baseline);
+			expect(withIgnored.roots[0]!.ignoredPresentPaths).toEqual(["新.log"]);
+			expect(hashes()).toHaveLength(0);
+
+			const [entry] = await store.listTree(withIgnored.manifestId, ".", [tail]);
+			const id = entry!.blobId!;
+			const suffix = `/objects/${id.slice(0, 2)}/${id.slice(2)}`;
+			await rm(join(storeRoot, (await filesBelow(storeRoot)).find((path) => path.endsWith(suffix))!));
+			const repaired = await store.captureBaseline(topology, withIgnored);
+			expect(hashes().some(({ args }) => args.includes(tail))).toBe(true);
+			expect(repaired.roots[0]!.treeId).toBe(baseline.roots[0]!.treeId);
+			await store.assertComplete(repaired.manifestId, [tail]);
+
+			await writeFile(join(workspace, tail), "新");
+			git.calls.length = 0;
+			const changed = await store.captureBaseline(topology, repaired);
+			expect(hashes().some(({ args }) => args.includes(tail))).toBe(true);
+			expect(changed.roots[0]!.treeId).not.toBe(repaired.roots[0]!.treeId);
+		} finally { await discovery.dispose(); }
+	}, 120_000);
+
 	it("只对本实例捕获的不可变清单复用内容校验，同 ID 的副本仍须重验", async () => {
 		const workspace = await temporaryRoot("pi-undo-baseline-");
 		const topology = await new RootDiscovery().discover(workspace);

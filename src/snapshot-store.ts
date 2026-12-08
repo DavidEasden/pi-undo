@@ -383,6 +383,10 @@ export class SnapshotStore {
 	private readonly treeBlobMembership = new Map<string, string>();
 	private readonly blobCache = new Map<string, CachedBlob>();
 	private readonly visibleLeafCache = new Map<string, Map<string, CachedVisibleLeaf>>();
+	/** 逐文件缓存装不下的完整根只保留一份摘要；随本次缓存替换而失效，不落盘。 */
+	private readonly overflowLeafProofs = new WeakMap<ReadonlyMap<string, CachedVisibleLeaf>, {
+		readonly gitDirectory: string; readonly treeId: string; readonly digest: string;
+	}>();
 	/** 只作性能提示。显式注入的 metadata 校验器始终按原协议检查全部候选。 */
 	private readonly largeIgnoredRoots?: Set<string>;
 	/**
@@ -633,8 +637,6 @@ export class SnapshotStore {
 				},
 			);
 			const roots = capturedRoots.map((captured) => captured.root);
-			const cacheUpdates = capturedRoots.flatMap((captured) =>
-				captured.cacheUpdate === undefined ? [] : [captured.cacheUpdate]);
 
 			if (options.skipPostTopologyCheck !== true) {
 				await this.assertTopology(topology, "捕获期间 topology 已变化", "safety-snapshot");
@@ -644,7 +646,9 @@ export class SnapshotStore {
 			checkOperation();
 			options.onWorkspaceObserved?.();
 			const manifest = await this.publishManifest(topology, roots, coverage);
-			for (const update of cacheUpdates) this.rememberVisibleLeaves(update);
+			for (const { root, cacheUpdate } of capturedRoots) {
+				if (cacheUpdate !== undefined) this.rememberVisibleLeaves(cacheUpdate, root.treeId);
+			}
 			// 指纹缓存落盘：让下一个进程（新会话）的首次 capture 跳过全量内容 hash。
 			if (options.persistLeafCache !== false && options.deferMaintenance !== true) await this.persistLeafCache(storeDirectory);
 			return manifest;
@@ -884,7 +888,7 @@ export class SnapshotStore {
 		const transactionDirectory = await mkdtemp(join(transactionsRoot, "baseline-"));
 		try {
 			const baselineRoots = new Map(baseline.roots.map((root) => [root.relativeRoot, root]));
-			for (const root of topology.roots) {
+			const verifyRoot = async (root: DiscoveryRoot): Promise<boolean> => {
 				const baselineRoot = baselineRoots.get(root.relativeRoot);
 				if (
 					baselineRoot === undefined ||
@@ -906,7 +910,7 @@ export class SnapshotStore {
 					) {
 						return false;
 					}
-					continue;
+					return true;
 				}
 
 				const treeId = baselineRoot.treeId;
@@ -950,24 +954,19 @@ export class SnapshotStore {
 				}
 				const cache = this.visibleLeafCache.get(gitDirectory);
 				if (cache === undefined) return false;
-				const entriesByPath = new Map(entries.map((entry) => [entry.relativePath, entry]));
 				const expectedObjectIds = new Map(entries.map((entry) => [entry.relativePath, entry.objectId]));
-				for (const leaf of leaves) {
-					const entry = entriesByPath.get(leaf.relativePath);
-					const cached = cache.get(leaf.relativePath);
-					if (
-						entry === undefined ||
-						!leaf.cacheable ||
-						cached?.cacheable !== true ||
-						cached.kind !== leaf.kind ||
-						cached.mode !== leaf.mode ||
-						cached.fingerprint !== leaf.fingerprint ||
-						cached.objectId !== entry.objectId ||
-						cached.verifiedAtNs <= cached.changedAtNs + RACY_CLEAN_WINDOW_NS
-					) {
-						return false;
+				const proof = this.overflowLeafProofs.get(cache);
+				if (proof?.treeId === treeId && leafProofDigest(leaves, expectedObjectIds) === proof.digest) {
+					if (diagnostic !== undefined) diagnostic.cacheHits += leaves.length;
+				} else {
+					for (const leaf of leaves) {
+						const cached = cache.get(leaf.relativePath);
+						if (!leaf.cacheable || cached?.cacheable !== true || cached.kind !== leaf.kind ||
+							cached.mode !== leaf.mode || cached.fingerprint !== leaf.fingerprint ||
+							cached.objectId !== expectedObjectIds.get(leaf.relativePath) ||
+							cached.verifiedAtNs <= cached.changedAtNs + RACY_CLEAN_WINDOW_NS) return false;
+						if (diagnostic !== undefined) diagnostic.cacheHits += 1;
 					}
-					if (diagnostic !== undefined) diagnostic.cacheHits += 1;
 				}
 
 				// 可见文件失配时已退出；命中时，私有对象库与工作区忽略证明独立读取。
@@ -996,8 +995,16 @@ export class SnapshotStore {
 					expectedObjectIds,
 					environment,
 				);
-			}
-			return true;
+				return true;
+			};
+			// 单根失配后不再启动新复核，已经开始的任务须退出才能删临时索引并完整回退。
+			let fresh = true;
+			await mapConcurrentOrdered(topology.roots, ROOT_CAPTURE_CONCURRENCY, async (root) => {
+				if (!fresh) return;
+				try { if (!await verifyRoot(root)) fresh = false; }
+				catch (error) { rethrowOperationFailure(error); fresh = false; }
+			});
+			return fresh;
 		} catch (error) {
 			rethrowOperationFailure(error);
 			// baseline 证据读取失败时不复用旧快照；完整 capture 会重新建立对象和缓存。
@@ -2107,10 +2114,23 @@ export class SnapshotStore {
 			requestDirectory,
 			pathsFromCensus,
 		);
+		if (diagnostic !== undefined) diagnostic.visibleFilesInspected += leaves.length;
+		const proof = inclusions?.length === 0 && cache !== undefined ? this.overflowLeafProofs.get(cache) : undefined;
+		if (proof !== undefined) {
+			try {
+				const entries = await this.readTreeEntries(proof.gitDirectory, proof.treeId);
+				const ids = new Map(entries.map((entry) => [entry.relativePath, entry.objectId]));
+				if (leafProofDigest(leaves, ids) === proof.digest) {
+					// 不把已丢失的 blob 当成命中；随后建树、忽略证明和最后一次现场复核仍照常执行。
+					await this.checkStoredObjects(proof.gitDirectory, proof.treeId, entries);
+					if (diagnostic !== undefined) diagnostic.cacheHits += leaves.length;
+					return { leaves, objectIds: ids, verifiedAtNs: BigInt(Date.now()) * 1_000_000n };
+				}
+			} catch (error) { rethrowOperationFailure(error); }
+		}
 		const objectIds = new Map<string, string>();
 		const uncached: VisibleLeaf[] = [];
 		let cacheHits = 0;
-		if (diagnostic !== undefined) diagnostic.visibleFilesInspected += leaves.length;
 		for (const leaf of leaves) {
 			const cached = cache?.get(leaf.relativePath);
 			if (
@@ -2181,7 +2201,7 @@ export class SnapshotStore {
 		};
 	}
 
-	private rememberVisibleLeaves(update: VisibleLeafCacheUpdate): void {
+	private rememberVisibleLeaves(update: VisibleLeafCacheUpdate, treeId: string | null): void {
 		const { gitDirectory, staged, inclusions } = update;
 		const previous = this.visibleLeafCache.get(gitDirectory);
 		const cache = inclusions !== null && inclusions.length === 0
@@ -2212,6 +2232,11 @@ export class SnapshotStore {
 			cache.set(leaf.relativePath, { ...leaf, objectId, verifiedAtNs: staged.verifiedAtNs });
 		}
 		this.visibleLeafCache.set(gitDirectory, cache);
+		if (treeId !== null && inclusions?.length === 0 && cache.size < staged.leaves.length &&
+			staged.leaves.every((leaf) => staged.verifiedAtNs > leaf.changedAtNs + RACY_CLEAN_WINDOW_NS)) {
+			const digest = leafProofDigest(staged.leaves, staged.objectIds);
+			if (digest !== undefined) this.overflowLeafProofs.set(cache, { gitDirectory, treeId, digest });
+		}
 		for (const storeDirectory of this.trimVisibleLeafCache()) {
 			this.leafCacheDirtyDirectories.add(storeDirectory);
 		}
@@ -3546,6 +3571,18 @@ function isPersistedLeafCacheFile(value: unknown): value is PersistedLeafCacheFi
 		}
 	}
 	return true;
+}
+
+/** 摘要绑定路径、包含 ctime 的现场指纹和已验证的 blob；不能仅凭路径集合或旧 tree ID 命中。 */
+function leafProofDigest(leaves: readonly VisibleLeaf[], ids: ReadonlyMap<string, string>): string | undefined {
+	if (leaves.length !== ids.size) return undefined;
+	const hash = createHash("sha256");
+	for (const leaf of [...leaves].sort((a, b) => comparePaths(a.relativePath, b.relativePath))) {
+		const id = ids.get(leaf.relativePath);
+		if (!leaf.cacheable || id === undefined) return undefined;
+		hash.update(`${leaf.relativePath}\0${leaf.fingerprint}\0${id}\0`);
+	}
+	return hash.digest("hex");
 }
 
 function visibleLeafStableFingerprint(metadata: VisibleLeafMetadata): string {

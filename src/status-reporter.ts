@@ -84,8 +84,8 @@ export class StatusReporter {
 		const timing = elapsedMs >= 1_000
 			? formatTiming(elapsedMs, result.timings)
 			: settlementMs >= 1_000 ? formatTiming(settlementMs, result.timings, "settled") : "";
-		const diagnostic = opId !== undefined && (result.code !== "ok" || elapsedMs >= 1_000) ? ` op:${opId}` : "";
-		const message = sanitize(`${result.code} files:${result.changedFiles}${details}${workload}${timing}${diagnostic}`);
+		const diagnostic = opId !== undefined && (result.code !== "ok" || elapsedMs >= 1_000) ? ` op:${sanitize(opId)}` : "";
+		const message = sanitize(`${result.code} files:${result.changedFiles}${details}${workload}${timing}`) + diagnostic;
 		const type = result.code === "ok" || result.code === "noop"
 			? "info"
 			: result.code === "recovery_required" ? "error" : "warning";
@@ -109,7 +109,7 @@ export class StatusReporter {
 }
 
 const phaseLabels: Record<string, string> = {
-	idle: "等待 Agent 停止", checkpoint: "等待检查点", lock: "等待工作区锁",
+	idle: "等待 Agent 停止", inputCapture: "等待输入前快照", checkpoint: "等待检查点", lock: "等待工作区锁",
 	materialize: "物化变更快照", "settled.changeProbe": "检查变更",
 	capture: "捕获安全快照", load: "读取快照", plan: "准备恢复", journal: "记录事务",
 	"settled.deltaCapture": "捕获变更快照",
@@ -141,13 +141,11 @@ function settlementWorkload(
 }
 
 function formatTiming(totalMs: number, timings: OperationResult["timings"], prefix = "total"): string {
-	const hasSettlementBreakdown = timings?.some((timing) => timing.phase.startsWith("settled.")) ?? false;
 	const hasNestedCaptureTimings = timings?.some((timing) =>
 		timing.phase === "settled.rootDiscovery" || timing.phase === "settled.baselineValidation" ||
 		timing.phase === "settled.fullCapture") ?? false;
 	const phases = [...(timings ?? [])]
 		.filter((timing) => timing.durationMs >= 5 &&
-			!(hasSettlementBreakdown && timing.phase === "checkpoint") &&
 			!(hasNestedCaptureTimings && (timing.phase === "settled.capture" || timing.phase === "settled.captureBaseline")))
 		.sort((left, right) => right.durationMs - left.durationMs)
 		.slice(0, 5)

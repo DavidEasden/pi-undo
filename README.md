@@ -187,6 +187,8 @@ export PI_UNDO_OPERATION_TIMEOUT_MS=600000
 
 补偿使用独立预算，避免继承前向操作的取消信号。磁盘 I/O 若无法中断，状态会保留到在途任务结束；超时不表示可以立即释放仍在写入的工作区锁。
 
+慢操作通知中的 `inputCapture` 是命令等待输入前快照的时间，`checkpoint` 是随后等待本轮结算的时间。`files:0` 表示没有恢复文件，不表示没做快照校验。
+
 长操作或失败会在 `<sessionDir>/.pi-undo/diagnostics/<sessionId>-latest.json` 保存最近一次诊断，包含操作 ID、阶段、耗时、Git 子命令名和退出结果，不包含提示词、文件内容、完整参数或子进程输出。重新运行 `/undo-recover`、切换会话或退出时，会先等待旧 runtime 的任务和后台持久化结束。
 
 ### Redo
