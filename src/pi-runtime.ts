@@ -40,7 +40,7 @@ import { emptyScopeTopology, RootDiscovery, type RootTopology } from "./root-dis
 import { DurableCursorWriter, SessionState, type SessionEntrySource } from "./session-state.ts";
 import { SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
-import { WorkspaceLock } from "./workspace-lock.ts";
+import { WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites } from "./session-file-writes.ts";
 import { reconcileWorktree, verifyWorktreeMerge } from "./worktree-checkpoint.ts";
@@ -51,6 +51,9 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, runWithOperationContext, withRecoveryBudget, type ProcessDiagnostic } from "./operation-context.ts";
 
 type ReadonlySessionManager = ExtensionContext["sessionManager"];
+
+/** 容忍短暂交接，但不让未开始的撤回长期占住交互输入。 */
+const COMMAND_LOCK_WAIT_MS = 350;
 
 export interface PiUndoRecoveryOptions {
 	readonly recoverForeignSessions?: boolean;
@@ -398,6 +401,12 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		waitForIdle: async (deadlineMs) => waitForIdle(commandContext, deadlineMs),
 		getLogicalLeafId: () => sessionStateFor(manager).getLogicalLeafId(),
 		ownedPaths,
+		acquireCommandLock: async (changesFiles) => {
+			const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
+			await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
+			// 空计划仍须和同根的事务、崩溃恢复互斥，但它不读写工作文件或版本头。
+			return ownership.acquireMutationLock(workspaceLock, changesFiles && proofEnabled, deadline);
+		},
 		acquireWorkspaceLock: async (forMutation) => {
 			await maintenance.pause();
 			await waitForFinalization();
@@ -1079,6 +1088,16 @@ function volatileSessionIdentity(manager: ReadonlySessionManager, cwd: string): 
 		path: resolve(manager.getSessionFile() ?? join(manager.getSessionDir(), `.pi-undo/volatile-${manager.getSessionId()}.jsonl`)),
 		headerChecksum: checksum(canonicalJson(content)),
 	};
+}
+
+/** 只限时等待已经存在的后台任务；这里绝不启动取锁或事务，超时后不会有迟到的写入。 */
+async function waitForCommandBackground(ready: Promise<void>, deadlineMs: number): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([ready, new Promise<never>((_, reject) => {
+			timer = setTimeout(() => reject(new WorkspaceLockError("lock_timeout", "本窗口后台收尾尚未完成")), Math.max(0, deadlineMs - Date.now()));
+		})]);
+	} finally { clearTimeout(timer); }
 }
 
 async function waitForIdle(context: ExtensionCommandContext | undefined, deadlineMs: number): Promise<boolean> {

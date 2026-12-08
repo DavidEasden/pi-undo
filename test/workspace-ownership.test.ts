@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { checksum } from "../src/encoding.ts";
-import { WorkspaceLock } from "../src/workspace-lock.ts";
+import { WorkspaceLock, workspaceLockPath } from "../src/workspace-lock.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
 
 let temp: string, workspace: string, registry: string;
@@ -93,6 +93,32 @@ describe("持久工作区归属边界", () => {
 			if (worker.exitCode === null && worker.signalCode === null) worker.kill();
 			await closed;
 		}
+	});
+
+	it("纯对话事务保留与恢复共用的两层锁；文件命令可接过短暂的工具锁，不给下一层重置预算", async () => {
+		const owner = await WorkspaceOwnership.open(registry, workspace);
+		const local = join(temp, "workspace-locks"), lock = new WorkspaceLock({ lockRoot: local });
+		const tool = await owner.acquireToolFence();
+		let held = true;
+		const deadline = Date.now() + 2_000;
+		try {
+			const session = await owner.acquireMutationLock(lock, false, deadline);
+			try {
+				expect((await lstat(workspaceLockPath(local, workspace))).isDirectory()).toBe(true);
+				expect((await lstat(workspaceLockPath(join(registry, "locks"), workspace.normalize("NFC").toUpperCase().normalize("NFC")))).isDirectory()).toBe(true);
+			} finally { await session.release(); }
+			const acquire = vi.spyOn(WorkspaceLock.prototype, "acquire");
+			const file = owner.acquireMutationLock(lock, true, deadline);
+			try {
+				await vi.waitFor(() => expect(acquire.mock.calls.at(-1)?.[0]).toBe("tool-writes-v1"));
+				expect(acquire.mock.calls.map(([, wait]) => (wait && "deadlineMs" in wait ? wait.deadlineMs : undefined))).toEqual([deadline, deadline, deadline]);
+			} finally {
+				acquire.mockRestore(); await tool.release(); held = false;
+				await (await file).release();
+			}
+			await expect(owner.acquireMutationLock(lock, true, Date.now() - 1)).rejects.toMatchObject({ code: "lock_timeout" });
+			await (await owner.acquireMutationLock(lock, true)).release();
+		} finally { if (held) await tool.release(); }
 	});
 
 	it("独立 Node 进程在父事务释放写入锁之前不能发布子工作区", async () => {

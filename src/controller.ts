@@ -21,6 +21,7 @@ import type { ManualDraft, ManualFile, ManualPreview } from "./manual-checkpoint
 import type { RunWrites } from "./session-file-writes.ts";
 import { WriteConflict } from "./write-checkpoint.ts";
 import { WriteProofError } from "./write-proof-error.ts";
+import { WorkspaceLockError } from "./workspace-lock.ts";
 import type { RestorePlan, RestoreResult } from "./restore-engine.ts";
 import type { CaptureDiagnostic } from "./snapshot-store.ts";
 
@@ -46,6 +47,8 @@ export interface ControllerDependencies {
 	readonly waitForIdle: (deadlineMs: number) => Promise<boolean>;
 	readonly getLogicalLeafId: () => string | null;
 	readonly acquireWorkspaceLock: (forMutation?: boolean) => Promise<{ release(): Promise<void> }>;
+	/** 只用于 /undo、/redo 的事务入口；不改变捕获、树导航或恢复的等待策略。 */
+	readonly acquireCommandLock?: (changesFiles: boolean) => Promise<{ release(): Promise<void> }>;
 	/** 排除独立子工作区、其中的路径以及能替换子根的祖先目录。 */
 	readonly ownedPaths?: (paths: readonly string[]) => Promise<readonly string[]>;
 	readonly beginToolWrites?: () => void;
@@ -1406,11 +1409,15 @@ export class UndoControllerImpl implements UndoController {
 					this.awaitPendingAfter(checkpoint.checkpointId));
 			}
 			try {
-				lease = await profile.measure("lock", () => this.dependencies.acquireWorkspaceLock(true));
+				lease = await profile.measure("lock", () => this.dependencies.acquireCommandLock?.(checkpoint.changedPaths.length > 0)
+					?? this.dependencies.acquireWorkspaceLock(true));
 			} catch (error) {
 				if (operationFailure(error) !== undefined || isUnconfirmedExit(error)) throw error;
-				return done({ code: "busy", changedFiles: 0 });
+				checkOperation();
+				return done({ code: "busy", changedFiles: 0, ...(error instanceof WorkspaceLockError && error.code === "lock_timeout"
+					? { message: `${error.message}；未修改文件或移动会话，可继续输入，稍后重试` } : {}) });
 			}
+			checkOperation();
 			if (checkpoint.changedPaths.length === 0) {
 				const result = await this.runSessionOnlyOperation(action, checkpoint, targetManifestId, profile);
 				return done(this.advanceHistory(action, checkpoint, result));

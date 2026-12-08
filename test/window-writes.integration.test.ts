@@ -9,6 +9,7 @@ import { hasDurablePack } from "../src/durable-pack.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FileVersions } from "../src/file-versions.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
+import { IdleMaintenance } from "../src/idle-maintenance.ts";
 import { JournalStore } from "../src/journal.ts";
 import * as nativeSync from "../src/native-sync.ts";
 import { nativeExecutable } from "../src/native-restore.ts";
@@ -95,6 +96,65 @@ it.each(["files", "git"])("%s 基线在工具写入之后才报错，不重采�
 		await refuses(h, "undo", "history_paused");
 		expect(await t.disk("A")).toBe("本轮");
 	} finally { release(); await task?.catch(() => {}); await t.dispose(); }
+});
+
+it.each(["files", "git"])("%s 长工具持锁时，纯对话可撤销与重做；文件撤销快速返回后仍可继续输入", async (backend) => {
+	const t = await setup(backend);
+	let lease: Awaited<ReturnType<WorkspaceOwnership["acquireToolFence"]>> | undefined, pending: Promise<void> | undefined;
+	try {
+		const a = await t.open(); await write(a, "A", "本轮");
+		a.faux.setResponses([fauxAssistantMessage("纯对话")]);
+		await a.session.prompt("只回答问题"); expect(paths(a)).toEqual([]);
+		const other = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.sub);
+		lease = await other.acquireToolFence();
+		const prompt = async (text: string) => {
+			pending = a.session.prompt(text);
+			expect(await Promise.race([pending.then(() => true), delay(2_000).then(() => false)]), "命令不应拖到写工具结束").toBe(true);
+		};
+		await prompt("/undo"); expect(a.runtime().controller.history()).toMatchObject({ undoCount: 1, redoCount: 1 });
+		await prompt("/redo"); expect(a.runtime().controller.history()).toMatchObject({ undoCount: 2, redoCount: 0 });
+		await prompt("/undo");
+		const history = a.runtime().controller.history(), leaf = a.session.sessionManager.getLeafId();
+		const prepare = vi.spyOn(JournalStore.prototype, "prepare");
+		await prompt("/undo");
+		expect(a.notices.at(-1)?.text).toMatch(/busy.*工具写入锁/);
+		expect(prepare).not.toHaveBeenCalled(); expect(a.session.sessionManager.getLeafId()).toBe(leaf);
+		expect(a.runtime().controller.history()).toEqual(history); expect(await t.disk("A")).toBe("本轮");
+		prepare.mockRestore();
+		// 仍不释放另一窗口的工具锁：本窗口已经可以开始和结算新的纯对话。
+		a.faux.setResponses([fauxAssistantMessage("可以继续")]); await prompt("下一条输入");
+		expect(a.runtime().controller.history()).toMatchObject({ undoCount: 2, redoCount: 0 });
+		await lease.release(); lease = undefined;
+		expect(await t.disk("A")).toBe("本轮");
+		await a.session.prompt("/undo"); await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+	} finally { await lease?.release(); await pending?.catch(() => {}); await t.dispose(); }
+});
+
+it.each(["工作区事务锁", "工作区归属锁", "工具写入锁", "后台收尾"])("%s 争用时快速交还控制，不启动迟到的事务，重试后可重做", async (kind) => {
+	const t = await setup("files");
+	let release: (() => Promise<void>) | undefined, pending: Promise<void> | undefined;
+	try {
+		const h = await t.open(); await write(h, "A", "新"); await h.session.prompt("/undo");
+		if (kind === "后台收尾") {
+			let finish!: () => void;
+			const gate = new Promise<void>((ok) => { finish = ok; });
+			vi.spyOn(IdleMaintenance.prototype, "pause").mockImplementationOnce(() => gate);
+			release = async () => finish();
+		} else {
+			const lockRoot = join(t.agentDir, "pi-undo-workspaces-v1", "locks");
+			const lock = kind === "工作区事务锁" ? new WorkspaceLock() : new WorkspaceLock({ lockRoot });
+			const key = kind === "工作区事务锁" ? t.workspace : kind === "工具写入锁" ? "tool-writes-v1"
+				: t.workspace.normalize("NFC").toUpperCase().normalize("NFC");
+			const held = await lock.acquire(key); release = () => held.release();
+		}
+		pending = refuses(h, "redo", "busy");
+		expect(await Promise.race([pending.then(() => true), delay(2_000).then(() => false)])).toBe(true);
+		expect(h.notices.at(-1)?.text).toContain(kind);
+		await release(); release = undefined;
+		expect(h.runtime().controller.history()).toMatchObject({ undoCount: 0, redoCount: 1 });
+		expect(await t.disk("A")).toBe("0");
+		await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("新");
+	} finally { await release?.(); await pending?.catch(() => {}); await t.dispose(); }
 });
 
 it.each([false, true])("不同项目共享在用锁：工具自动继续或由 Esc 取消，模型断流不占锁；取消=%s", async (cancel) => {

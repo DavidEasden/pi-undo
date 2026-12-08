@@ -9,7 +9,7 @@ import { canonicalJson, checksum } from "./encoding.ts";
 import { operationHasUnconfirmedExit } from "./operation-context.ts";
 import { relativeSafePath } from "./path-safety.ts";
 import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
-import { WorkspaceLock, type LiveOwnerWait, type WorkspaceLockLease } from "./workspace-lock.ts";
+import { WorkspaceLock, type WorkspaceLockLease, type WorkspaceLockWait } from "./workspace-lock.ts";
 
 const fold = (path: string) => path.normalize("NFC").toUpperCase().normalize("NFC");
 const covers = (parent: string, path: string) => parent === "." || parent === path || path.startsWith(`${parent}/`);
@@ -83,7 +83,7 @@ export class WorkspaceOwnership {
 	}
 
 	/** 同一配置目录的实际工具批次共享栅栏；仅持有至版本发布完毕，不等待模型输出或下一条输入。 */
-	acquireToolFence(wait?: LiveOwnerWait): Promise<WorkspaceLockLease> { return this.locks.acquire("tool-writes-v1", wait); }
+	acquireToolFence(wait?: WorkspaceLockWait): Promise<WorkspaceLockLease> { return this.locks.acquire("tool-writes-v1", wait); }
 
 	async withToolFence<T>(operation: () => Promise<T>): Promise<T> {
 		const lease = await this.acquireToolFence();
@@ -203,9 +203,11 @@ export class WorkspaceOwnership {
 		if ((await this.ownedPaths(paths)).length !== paths.length) throw new Error("nested_workspace_conflict");
 	}
 
-	async acquireMutationLock(workspaceLock: WorkspaceLock, toolFence = false): Promise<WorkspaceLockLease> {
-		const lease = await couple(await workspaceLock.acquire(this.workspace), () => this.locks.acquire(fold(this.workspace)));
-		return toolFence ? couple(lease, () => this.acquireToolFence()) : lease;
+	async acquireMutationLock(workspaceLock: WorkspaceLock, toolFence = false, deadlineMs?: number): Promise<WorkspaceLockLease> {
+		const limit = (label: string) => deadlineMs === undefined ? undefined : { deadlineMs, label };
+		const lease = await couple(await workspaceLock.acquire(this.workspace, limit("工作区事务锁")),
+			() => this.locks.acquire(fold(this.workspace), limit("工作区归属锁")));
+		return toolFence ? couple(lease, () => this.acquireToolFence(limit("工具写入锁"))) : lease;
 	}
 }
 
