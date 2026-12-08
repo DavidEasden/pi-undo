@@ -15,6 +15,7 @@ import {
 import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
 import { ignoredScanRoots, scanIgnoredDirectories } from "./ignored-directory-scan.ts";
 import { allowsNativeMountFastPaths } from "./native-capabilities.ts";
+import { GIT_DEPENDENCY_IGNORE_POLICY, isDependencyBoundary } from "./model.ts";
 import type {
 	DiscoveryRoot,
 	ManifestId,
@@ -601,7 +602,7 @@ export class SnapshotStore {
 
 			const storeDirectory = this.storeDirectory(topology);
 			// 新进程首次 capture 时从磁盘加载叶子指纹缓存，避免全量重新 hash。
-			await this.loadPersistedLeafCache(storeDirectory);
+			if (scope?.length !== 0) await this.loadPersistedLeafCache(storeDirectory);
 			const transactionsRoot = join(storeDirectory, "transactions");
 			await mkdir(transactionsRoot, { recursive: true });
 			transactionDirectory = await mkdtemp(join(transactionsRoot, "capture-"));
@@ -898,7 +899,7 @@ export class SnapshotStore {
 					baselineRoot.privateRepositoryId !== root.privateRepositoryId ||
 					(baselineRoot.gitlinkOid ?? null) !== (root.gitlinkOid ?? null) ||
 					baselineRoot.coverage !== rootCaptureCoverage(root.relativeRoot, scope, topology.roots) ||
-					baselineRoot.ignorePolicy !== IGNORE_POLICY
+					!isGitIgnorePolicy(baselineRoot.ignorePolicy)
 				) {
 					return false;
 				}
@@ -980,11 +981,12 @@ export class SnapshotStore {
 				] as const);
 				if (diagnostic !== undefined) diagnostic.ignoredFiles += ignoredPresentPaths.length;
 				// 忽略集合碰巧未变也不能复用早于分区失效的可见普查：期间可能新增了可见文件。
-				if (partitionChanged || !samePathList(ignoredPresentPaths, baselineRoot.ignoredPresentPaths)) return false;
+				if (partitionChanged || gitIgnorePolicy(ignoredPresentPaths) !== baselineRoot.ignorePolicy ||
+					!samePathList(ignoredPresentPaths, baselineRoot.ignoredPresentPaths)) return false;
 				// 自建清单的路径与 closure 均不可变，和刚取得的路径逐项相等就不必再次哈希。
 				if (!knownCapture && baselineRoot.ignoreClosure !== ignoredPresentClosure({
 					coverage: baselineRoot.coverage,
-					ignorePolicy: IGNORE_POLICY,
+					ignorePolicy: baselineRoot.ignorePolicy,
 					ignoredPresentPaths,
 				})) return false;
 				// metadata 初检与最终复核之间若有变化，放弃 baseline，回退完整 capture。
@@ -1157,7 +1159,7 @@ export class SnapshotStore {
 			const checkRoot = async (root: SnapshotRoot) => {
 				// loadManifest 已验证原始字节摘要及 manifest closure；这里只验证 scope 对应的 Git 对象闭包。
 				if (
-					root.ignorePolicy !== IGNORE_POLICY ||
+					!isGitIgnorePolicy(root.ignorePolicy) ||
 					root.objectClosure === undefined
 				) {
 					throw new SnapshotStoreError("object_missing", "manifest root 元数据不受支持");
@@ -1614,7 +1616,7 @@ export class SnapshotStore {
 			await this.assertNoAlternates(gitDirectory);
 			// mkdtemp 下从未创建的私有 index 就是空索引；只有分区失效重建时可能已有条目。
 			if (retry) await this.runGit(["read-tree", "--empty"], { cwd: absoluteRoot, env: environment });
-			await this.validateIgnoreQuery(absoluteRoot, environment, root.gitBacked);
+			if (inclusions !== null) await this.validateIgnoreQuery(absoluteRoot, environment, root.gitBacked);
 			const staged = await this.stageWorktree(absoluteRoot, environment, root.gitBacked, inclusions, exclusions,
 				exactExclusions, this.visibleLeafCache.get(gitDirectory), transactionDirectory, diagnostic);
 			const { treeId, batch } = await this.writeSnapshotTree(absoluteRoot, environment, root.gitBacked,
@@ -1642,6 +1644,11 @@ export class SnapshotStore {
 			if (!samePathList([...new Set(census)].sort(comparePaths), entries.map((entry) => entry.relativePath))) {
 				throw new SnapshotStoreError("capture_failed", "并行捕获期间可见路径已变化");
 			}
+		}
+		// 建树与忽略规则取证可能先后发生，不能发布同时声明某子树可见和不透明的清单。
+		const boundaries = ignoredPresentPaths.filter(isDependencyBoundary);
+		if (boundaries.length && entries.some((entry) => sortedPathOverlaps(boundaries, entry.relativePath))) {
+			throw new SnapshotStoreError("capture_failed", "捕获期间依赖目录的可见性已变化");
 		}
 		await this.assertVisibleLeavesUnchanged(absoluteRoot, staged.leaves, transactionDirectory, staged.objectIds, environment);
 		const coverage = rootCoverageFromInclusions(inclusions);
@@ -1701,9 +1708,11 @@ export class SnapshotStore {
 			throw new SnapshotStoreError("capture_failed", "增量范围之外的可见路径已变化");
 		}
 		// 受信任 scope 内的 ignored proof 可局部更新；规则文件与 .git 配置变化会在调用方转完整捕获。
+		// 作用域落入依赖目录时，从根重新判定边界；不能把局部叶子拼到旧的目录证明下面。
+		const recheckBoundaries = inclusions?.some((path) => path.split("/").includes("node_modules")) === true;
 		const ignoredDelta = inclusions === null ? [] : await this.captureIgnoredPresentPaths(
-			cwd, environment, root.gitBacked, inclusions, exclusions, exactExclusions, transactionDirectory);
-		const ignoredPresentPaths = inclusions === null ? [...baseline.ignoredPresentPaths]
+			cwd, environment, root.gitBacked, recheckBoundaries ? [] : inclusions, exclusions, exactExclusions, transactionDirectory);
+		const ignoredPresentPaths = recheckBoundaries ? ignoredDelta : inclusions === null ? [...baseline.ignoredPresentPaths]
 			: [...baseline.ignoredPresentPaths.filter((path) => !affected(path)), ...ignoredDelta].sort(comparePaths);
 		if (diagnostic !== undefined) diagnostic.ignoredFiles += ignoredDelta.length;
 		// census 必须使用空 index，synthetic root 不能把合成索引当成源 index。
@@ -1847,8 +1856,9 @@ export class SnapshotStore {
 		const prefix = gitBacked ? ["-c", "core.fsmonitor=false"] : [];
 		const query = (pathspecs: readonly string[]) => this.runGitBytes([...prefix, ...IGNORED_QUERY_ARGS, "--", ...pathspecs], gitOptions);
 		let partition: { leaves: string[]; output: Uint8Array } | undefined;
-		if (partitionEligible) {
-			const plan = await optionalIgnoredProbe(() => this.scanWhollyIgnoredDirectories(gitOptions, prefix, exclusions, freshNative));
+		if (partitionEligible || (partitionAllowed && this.forcedIgnoredProofPath === undefined)) {
+			const plan = await optionalIgnoredProbe(() => this.scanWhollyIgnoredDirectories(gitOptions, prefix, exclusions,
+				exactExclusions, freshNative, !partitionEligible));
 			if (plan !== undefined) {
 				// 用正向路径避免 Git 进入已扫描的子树；空余集不能变成无 pathspec 的全根查询。
 				const output = plan.rest.length === 0 ? new Uint8Array() : await query([
@@ -1914,7 +1924,8 @@ export class SnapshotStore {
 	}
 
 	private async scanWhollyIgnoredDirectories(
-		gitOptions: GitRunOptions & { cwd: string }, prefix: readonly string[], exclusions: readonly string[], nativeOnly: boolean,
+		gitOptions: GitRunOptions & { cwd: string }, prefix: readonly string[], exclusions: readonly string[],
+		exactExclusions: ReadonlySet<string>, nativeOnly: boolean, dependenciesOnly: boolean,
 	): Promise<{ leaves: string[]; rest: string[]; isCurrent: () => Promise<boolean> } | undefined> {
 		const { cwd } = gitOptions;
 		// --directory 的输出只作为拆分位置提示。超限或失败时仍可沿用顶层分区。
@@ -1924,11 +1935,19 @@ export class SnapshotStore {
 			return new Set(splitNulRecords(output).map((record) => decodeUtf8(record))
 				.filter((path) => path.endsWith("/")).map((path) => path.slice(0, -1)));
 		}) ?? new Set<string>();
+		if (dependenciesOnly) {
+			for (const name of hints) if (!isDependencyBoundary(name)) hints.delete(name);
+			if (!hints.size) return undefined;
+		}
 		const root = await ignoredScanRoots(cwd, hints);
 		if (root === undefined || root.directories.length === 0) return undefined;
 		// 必须查询目录本身，不附加 /。dir/* 可以匹配 dir/，却允许 !dir/keep 重新纳入叶子。
 		// ./ 消除以冒号开头的路径歧义；实际目录的类型由 Git 判定。
-		const requests = root.directories.map((name) => `./${name}`);
+		const requests = root.directories.filter((name) => (!dependenciesOnly || isDependencyBoundary(name)) &&
+			!exclusions.some((p) => isPathAtOrBelow(name, p) || isPathAtOrBelow(p, name)) &&
+			!(isDependencyBoundary(name) && [...exactExclusions].some((p) => isPathAtOrBelow(name, p))))
+			.map((name) => `./${name}`);
+		if (!requests.length) return undefined;
 		const classify = async (): Promise<Set<string>> => {
 			const output = await this.runGitBytes([...prefix, "check-ignore", "--stdin", "-z"], {
 				...gitOptions, stdin: `${requests.join("\0")}\0`,
@@ -1939,17 +1958,19 @@ export class SnapshotStore {
 			return new Set(names.map((name) => name.slice(2)));
 		};
 		const ignored = await classify();
-		if (ignored.size === 0 || [...ignored].some((name) => exclusions.some((path) =>
-			isPathAtOrBelow(name, path) || isPathAtOrBelow(path, name)))) return undefined;
+		if (ignored.size === 0) return undefined;
 		const hasIndexedEntries = async () => (await this.runGitBytes([
 			...prefix, "ls-files", "--cached", "-z", "--", ...[...ignored].map((name) => `:(icase,literal)${name}`),
 		], { ...gitOptions, stdoutLimit: 64 * 1024 })).length !== 0;
 		if (await hasIndexedEntries()) return undefined;
 		const rest = root.names.filter((name) => !ignored.has(name) && !exclusions.some((path) => isPathAtOrBelow(path, name)));
 		// 只复用本次请求已复核的目录叶子；忽略规则、index 与分区绑定仍在前后检查。
-		const nativeLeaves = await this.discovery.scanIgnoredLeaves(cwd, [...ignored]);
+		// 已由 Git 确认整目录忽略、无索引条目且不跨子根。依赖只保存边界，不枚举其叶子。
+		const boundaries = [...ignored].filter(isDependencyBoundary);
+		const exact = [...ignored].filter((name) => !isDependencyBoundary(name));
+		const nativeLeaves = exact.length ? await this.discovery.scanIgnoredLeaves(cwd, exact) : [];
 		if (nativeOnly && nativeLeaves === undefined) return undefined;
-		const leaves = nativeLeaves ?? await scanIgnoredDirectories(cwd, [...ignored], this.discovery.listingCache);
+		const leaves = boundaries.concat(nativeLeaves ?? await scanIgnoredDirectories(cwd, exact, this.discovery.listingCache));
 		const isCurrent = async () => {
 			const after = await ignoredScanRoots(cwd, hints);
 			return after !== undefined && samePathList(root.names, after.names) && samePathList(root.directories, after.directories) &&
@@ -3222,10 +3243,18 @@ function snapshotRoot(
 	};
 }
 
+function isGitIgnorePolicy(policy: string): boolean {
+	return policy === IGNORE_POLICY || policy === GIT_DEPENDENCY_IGNORE_POLICY;
+}
+
+function gitIgnorePolicy(paths: readonly string[]): string {
+	return paths.some(isDependencyBoundary) ? GIT_DEPENDENCY_IGNORE_POLICY : IGNORE_POLICY;
+}
+
 function ignoredPresentProof(coverage: string, ignoredPresentPaths: readonly string[]) {
 	const proof = {
 		coverage,
-		ignorePolicy: IGNORE_POLICY,
+		ignorePolicy: gitIgnorePolicy(ignoredPresentPaths),
 		ignoredPresentPaths,
 	};
 	return {

@@ -25,7 +25,7 @@ import { allCompleted, checkOperation, rethrowOperationFailure, isUnconfirmedExi
 import { allowsNativeMountFastPaths } from "./native-capabilities.ts";
 import { createNativeFileBatch, nativeRestoreCapability } from "./native-restore.ts";
 import { recoverPackedMutations } from "./packed-recovery.ts";
-import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
+import { FILES_IGNORE_POLICY, GIT_DEPENDENCY_IGNORE_POLICY, isDependencyBoundary, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import {
 	assertNoSymlinkEscape,
 	assertNoSymlinkParents,
@@ -316,9 +316,8 @@ export class RestoreEngine {
 		reportDurablePackTiming(options, "plan.paths", pathsStarted);
 		const diffStarted = performance.now();
 		const targetIgnoredProof = new IgnoredProofIndex(ignoredWorkspacePaths(target));
-		// 只在文件模式下，把任一侧明确排除的子树留给用户。恢复规则本身不等于接管其中的内容。
-		const opaque = [...current.roots, ...target.roots].filter((root) => root.ignorePolicy === FILES_IGNORE_POLICY)
-			.flatMap((root) => root.ignoredPresentPaths.map((path) => workspacePath(root.relativeRoot, path))).sort();
+		// 任一侧明确排除的子树留给用户。恢复规则本身不等于接管其中的内容。
+		const opaque = opaqueWorkspacePaths([current, target]);
 		const deleteByRoot = new Map<string, string[]>();
 		const writeByRoot = new Map<string, string[]>();
 
@@ -2240,15 +2239,16 @@ export class RestoreEngine {
 		});
 		// 大多数 live 叶子已经在 tree 中。只有多出来的叶子才需要查 ignored 证明。
 		let scopeIndex: MutationPathIndex | undefined;
+		let opaque: string[] | undefined;
 		for (const path of livePaths) {
 			if (allowedPaths.has(path)) continue;
 			if (check.scopePaths === undefined || check.scopePaths.includes(".") ||
 				(scopeIndex ??= new MutationPathIndex(check.scopePaths, [])).affects(path)) {
+				if (sortedPathIsCovered(opaque ??= opaqueWorkspacePaths(allowedManifests), path)) continue;
 				if (allowedManifests.some((manifest) => manifest.roots.some((root) => {
 					if (!isStrictWorkspaceAncestor(root.relativeRoot, path)) return false;
 					const relative = root.relativeRoot === "." ? path : path.slice(root.relativeRoot.length + 1);
-					return root.ignorePolicy === FILES_IGNORE_POLICY
-						? sortedPathIsCovered(root.ignoredPresentPaths, relative) : sortedHasPath(root.ignoredPresentPaths, relative);
+					return sortedHasPath(root.ignoredPresentPaths, relative);
 				}))) continue;
 			}
 			throw new Error(`complete coverage 发现 manifest 集合外路径：${path}`);
@@ -2656,6 +2656,14 @@ function isStrictWorkspaceAncestor(parent: string, child: string): boolean {
 
 function workspacePath(root: string, path: string): string {
 	return root === "." ? path : path === "." ? root : `${root}/${path}`;
+}
+
+function opaqueWorkspacePaths(manifests: readonly SnapshotManifest[]): string[] {
+	return manifests.flatMap((manifest) => manifest.roots.flatMap((root) => {
+		const boundaries = root.ignorePolicy === FILES_IGNORE_POLICY ? root.ignoredPresentPaths :
+			root.ignorePolicy === GIT_DEPENDENCY_IGNORE_POLICY ? root.ignoredPresentPaths.filter(isDependencyBoundary) : [];
+		return boundaries.map((path) => workspacePath(root.relativeRoot, path));
+	})).sort();
 }
 
 function ignoredWorkspacePaths(manifest: SnapshotManifest): Set<string> {

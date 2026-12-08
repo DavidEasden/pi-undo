@@ -152,9 +152,9 @@ Returns to the previous completed run on the current branch. Before restoring, i
 
 After a successful undo, text entered during the operation is replayed into the editor. RPC mode reports the refill request; print and JSON modes do not replay prompts.
 
-撤回会等待当前轮次的输入快照和检查点完成，再选择撤回目标；Pi 已空闲但检查点仍在生成时，不会提前撤回上一轮。检查点生成失败会明确暂停历史。
+提交输入时先固定对话边界。没有工具调用、只调用内置 `read`、`ls`、`grep`、`find`，或在首次可写工具前按 Esc，这轮只记录空文件作用域，不扫描工作区。`/undo` 等本轮检查点持久化后只撤对话、回填原文；`/redo` 也不改文件。
 
-刚提交输入、输入快照尚未完成时按 Esc，仍会保留这条输入的撤回边界。Esc 不等待扫描；随后 `/undo` 会等待后台检查点，只撤回这条输入并回填原文，即使没有工具调用或文件改动也可撤回。若后台快照失败，或未结算就退出后重启，历史会暂停，不会误撤上一轮。
+首个可能写入的工具（包括 shell、自定义工具和同名覆盖）必须等文件基线观察完成才能执行。此后撤回仍等快照和写入凭据就绪。检查点失败或未结算就退出后重启，历史会暂停，不会误撤上一轮。
 
 ### 告警后补记撤销点：`/undo-checkpoint`
 
@@ -187,7 +187,7 @@ export PI_UNDO_OPERATION_TIMEOUT_MS=600000
 
 补偿使用独立预算，避免继承前向操作的取消信号。磁盘 I/O 若无法中断，状态会保留到在途任务结束；超时不表示可以立即释放仍在写入的工作区锁。
 
-慢操作通知中的 `inputCapture` 是命令等待输入前快照的时间，`checkpoint` 是随后等待本轮结算的时间。`files:0` 表示没有恢复文件，不表示没做快照校验。
+慢操作通知中的 `inputCapture` 是命令等待文件基线的时间，`checkpoint` 是随后等待本轮结算的时间。结算诊断中的 `settlement.fastPath: "session_only"` 表示本轮没有可写工具，没有扫描工作区；其他情况下 `files:0` 只表示没有恢复文件。
 
 长操作或失败会在 `<sessionDir>/.pi-undo/diagnostics/<sessionId>-latest.json` 保存最近一次诊断，包含操作 ID、阶段、耗时、Git 子命令名和退出结果，不包含提示词、文件内容、完整参数或子进程输出。重新运行 `/undo-recover`、切换会话或退出时，会先等待旧 runtime 的任务和后台持久化结束。
 
@@ -227,7 +227,7 @@ recovery_required
 
 **Linux 共享盘：** 可以直接在 Parallels 的 `/media/psf` 下使用默认配置，不需要搬动项目或设置 `PI_UNDO_DISABLE_NATIVE=1`。工作区根位于 FUSE 时，每次完整枚举目录，不依赖宿主机是否投递 inotify 事件。覆盖已有普通文件时，若其父目录位于 FUSE，整批在写入前选择现有的 TypeScript 事务日志路径；元数据检查仍可使用原生 helper。见[共享盘实测](docs/native-performance.md#linux-共享盘)。
 
-普通文件恢复在持有写入锁时，先核验 changedPaths 的版本头和现场文件；若与 checkpoint source 一致，就直接复用 manifest，避免额外 scoped capture 和全目录扫描。现场版本不符时不覆盖；作用域安全捕获可用于确认哪些路径有冲突。成功路径保留 `restore-pre` 与 `restore-post` 两次 topology 检查，并继续执行 scope 内可见路径校验；锁内省略其后的重复 topology 扫描。native helper 仍不跟随符号链接地扫描 ignored 目录中的嵌套仓库；没有默认跳过 `node_modules`，也没有使用 TTL 缓存。
+普通文件恢复在持有写入锁时，先核验 changedPaths 的版本头和现场文件；若与 checkpoint source 一致，就直接复用 manifest，避免额外 scoped capture 和全目录扫描。现场版本不符时不覆盖；作用域安全捕获可用于确认哪些路径有冲突。成功路径保留 `restore-pre` 与 `restore-post` 两次 topology 检查，并继续执行 scope 内可见路径校验；锁内省略其后的重复 topology 扫描。Git 根发现仍识别忽略目录中的独立仓库，不跟随符号链接。完整文件快照可以只记录整体忽略的 `node_modules` 目录边界，不逐个校验包文件；这不是按目录名一律跳过，也不依赖 TTL。
 
 原生恢复可处理已有父目录中的普通文件删除、覆盖、创建及混合计划。`restore-files-v2` 覆盖子目录删除和混合 mutation；`restore-files-v3` 会把分散在大量父目录中的文件拆成多个批次，每批最多打开 128 个非根父目录句柄。旧 helper、缺少二进制、目录操作、类型替换及单条路径深度超过句柄预算时继续走 TypeScript 路径。durable pack、逐项内容校验、no-clobber 与恢复依据均保留。
 
@@ -282,7 +282,9 @@ Performance gains come from:
 - **Racy-window baseline skip** — settled capture skips the guaranteed-failing `isBaselineFresh` probe within 2 s after a restore, removing ~227–240 ms from the settlement path.
 - **Transferred pack payloads** — the restore path hands pack ownership of its freshly read blobs instead of copying them (64 MiB benchmark: +64.0 MiB → +0.01 MiB extra ArrayBuffers, +2.3 MiB RSS), and the pack checksum is computed during the write pass.
 
-**大 ignored 目录的检查点**：上次完整枚举有至少 1,024 个忽略文件时，可批量扫描由 Git 确认整体忽略、且没有跟踪文件的顶层目录，并在同一 `RootDiscovery` 内复用已复核的目录项。每轮仍重新 `lstat` 并复核 `dev`/`ino`/`mtime`/`ctime`。首次捕获、局部快照或无法确认规则时仍使用原来的 Git 查询。是否走这条路径由运行时实测决定，不按平台写死：同是 Linux，本地 ext4 上 Git 精确查询约 25 ms（比分区快），Parallels FUSE 上却是 4,590 ms（比分区慢二十倍）。采样只在完整根上做，两类样本必须对应同一覆盖面。在 Parallels 共享盘的 3,000 包单文件修改用例中，检查点等待从 6.69 秒降到 3.30 秒；见[检查点实测](docs/native-performance.md#ignored-present-证明路径按实测成本选择)。
+**依赖目录的检查点**：Git 后端在能确认 `node_modules` 整目录被忽略、没有跟踪项且不跨子仓边界时，保存目录名而不是包内的叶子清单。之后即使忽略规则改变，撤回也不接管该子树。未忽略的依赖、强制加入索引的文件和嵌套仓库仍按原规则处理；分区预算、平台或路径语义不支持时退回精确枚举。已有检查点仍按写入时的格式读取。
+
+**其他大 ignored 目录的检查点**：上次完整枚举有至少 1,024 个忽略文件时，可批量扫描由 Git 确认整体忽略、且没有跟踪文件的顶层目录，并在同一 `RootDiscovery` 内复用已复核的目录项。每轮仍重新 `lstat` 并复核 `dev`/`ino`/`mtime`/`ctime`。首次捕获、局部快照或无法确认规则时仍使用原来的 Git 查询。是否走这条路径由运行时实测决定，不按平台写死：同是 Linux，本地 ext4 上 Git 精确查询约 25 ms（比分区快），Parallels FUSE 上却是 4,590 ms（比分区慢二十倍）。采样只在完整根上做，两类样本必须对应同一覆盖面。在 Parallels 共享盘的 3,000 包单文件修改用例中，检查点等待从 6.69 秒降到 3.30 秒；见[检查点实测](docs/native-performance.md#ignored-present-证明路径按实测成本选择)。
 - **Batch validated manifest blob reads** — durable pack reads coalesce blob fetches into a single batch per manifest with combined Git validation.
 
 ## How It Works

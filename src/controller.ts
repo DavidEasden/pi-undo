@@ -24,6 +24,15 @@ import { WriteProofError } from "./write-proof-error.ts";
 import type { RestorePlan, RestoreResult } from "./restore-engine.ts";
 import type { CaptureDiagnostic } from "./snapshot-store.ts";
 
+const EMPTY_SCOPE_COVERAGE = `paths:${checksum(canonicalJson([]))}`;
+
+function nearestFileBoundary(origin: readonly CheckpointRecord[], destination: readonly CheckpointRecord[]): ManifestId | undefined {
+	let common = 0;
+	while (common < origin.length && common < destination.length && origin[common]!.checkpointId === destination[common]!.checkpointId) common++;
+	return destination.slice(common).reverse().find((cp) => cp.changedPaths.length > 0)?.afterManifestId ??
+		origin.slice(common).find((cp) => cp.changedPaths.length > 0)?.beforeManifestId;
+}
+
 const INPUT_CAPTURE_RETRY_DELAY_MS = 250;
 /** 快速结算最多按路径捕获的文件数；超过后退回完整结算。 */
 const MAX_SCOPED_SETTLE_PATHS = 2_048;
@@ -67,6 +76,8 @@ export interface ControllerDependencies {
 	readonly appendControl: (customType: string, data?: unknown) => Promise<string | null>;
 	readonly appendCursor: (cursor: CursorState) => Promise<CursorAppendResult>;
 	readonly capture: (scopePaths?: readonly string[]) => Promise<SnapshotManifest>;
+	/** 写入凭据模式下，尚未调用可写工具的轮次只需一份持久的空作用域清单。 */
+	readonly captureSessionOnly?: () => Promise<SnapshotManifest>;
 	/** 能证明不再读取工作区的后端，可在私有快照落盘期间让模型开始输出。 */
 	readonly captureObservedInput?: (baseline: SnapshotManifest | undefined, observed: () => void) => Promise<SnapshotManifest>;
 	readonly captureBaseline?: (
@@ -193,7 +204,7 @@ export interface SettlementDiagnostic {
 	readonly failureCode?: string;
 	readonly captures?: readonly CaptureDiagnostic[];
 	/** 结算走了无需全量捕获的快速路径；用于诊断和基准核验。 */
-	readonly fastPath?: "no_changes" | "pending_delta";
+	readonly fastPath?: "no_changes" | "pending_delta" | "session_only";
 }
 
 export interface OperationResult {
@@ -240,9 +251,9 @@ export interface UndoController {
 	manualPreview?(): ManualPreview | undefined;
 	confirmManual?(id: string, paths: readonly string[]): Promise<OperationResult>;
 	prepareInput(text: string, context: InputContext): Promise<InputEventResult>;
-	/** 在 input hook 中启动快照，但不等待，供 message_end 前的快速路径使用。 */
+	/** 登记本次输入；有完整工具回执时延后文件捕获，旧宿主仍在后台启动。 */
 	beginInput?(text: string, context: InputContext): InputEventResult;
-	/** 用户消息入树前固定 start；等待工作区观察完成或完整快照，取消时立即退出等待。 */
+	/** 用户消息入树前固定 start；若输入阶段已经在读盘，允许中断等待。 */
 	commitInput?(signal?: AbortSignal): Promise<void>;
 	beforeAgentStart(): Promise<void>;
 	agentSettled(): Promise<void>;
@@ -272,7 +283,9 @@ export interface UndoController {
 
 interface RunCompletion {
 	started: boolean;
-	/** 快照尚未发布就放行用户消息时固定的物理边界，结算仍须等完整快照。 */
+	/** 有工具回执时先固定对话边界；第一项可能写入的工具才消费此输入并取得文件基线。 */
+	deferredInput?: string;
+	/** 快照尚未发布就放行用户消息时固定的物理边界。 */
 	inputBoundary?: { readonly startEntryId: string; readonly sourceLogicalLeaf: string | null };
 	settlement?: SettlementDiagnostic;
 	readonly promise: Promise<void>;
@@ -490,7 +503,7 @@ export class UndoControllerImpl implements UndoController {
 	}
 
 	warmUp(): void {
-		if (this.disposed || this.locked || this.warmUpInFlight !== undefined) return;
+		if (this.disposed || this.locked || this.warmUpInFlight !== undefined || this.canDeferFileBaseline()) return;
 		const warmUp = this.runBackground(async () => {
 			try {
 				// 正式输入已到达时，让它在自己的游标和锁内捕获。已经开始读盘的预热仍须等待、复核。
@@ -546,12 +559,42 @@ export class UndoControllerImpl implements UndoController {
 		if (this.operationInFlight) return { action: "defer" };
 		if (context.streaming || text.length === 0) return { action: "continue" };
 		if (this.disposed || this.runCompletion?.started || this.settling !== undefined) return { action: "defer" };
-		this.beginRun();
-		this.startKeepAlive();
+		const run = this.beginRun();
 		this.staged = undefined;
 		this.lastCaptureFailed = false;
 		this.lastCaptureFailureMessage = undefined;
 		this.deferAgentStartUntilMessageEnd = true;
+		if (this.canDeferFileBaseline()) run.deferredInput = text;
+		else this.startInputCapture(text);
+		return { action: "continue" };
+	}
+
+	private canDeferFileBaseline(): boolean {
+		return this.dependencies.requiresToolProof?.() === true && this.dependencies.captureSessionOnly !== undefined;
+	}
+
+	/** 并行工具共用同一基线；现场读取结束后可执行，私有发布仍由结算等待。 */
+	async beforeFileTool(signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted) return;
+		const run = this.runCompletion;
+		if (run?.deferredInput !== undefined) {
+			const text = run.deferredInput;
+			delete run.deferredInput;
+			this.startInputCapture(text);
+		}
+		const pending = this.pendingInputCapture;
+		if (!pending) return;
+		const observed = pending.observed ? Promise.race([pending.observed, pending.promise]) : pending.promise;
+		if (!signal) return observed;
+		// Esc 放弃本次工具，不放弃尚在落盘的检查点。不要让 SDK 等到整棵树读完才确认中断。
+		let stop!: () => void;
+		const aborted = new Promise<void>((resolve) => { stop = resolve; signal.addEventListener("abort", stop, { once: true }); });
+		try { await Promise.race([observed, aborted]); }
+		finally { signal.removeEventListener("abort", stop); }
+	}
+
+	private startInputCapture(text: string): void {
+		this.startKeepAlive();
 		const token = Symbol("input-capture");
 		let notifyObserved: (() => void) | undefined;
 		const observed = this.dependencies.captureObservedInput && this.dependencies.requiresToolProof?.()
@@ -561,7 +604,6 @@ export class UndoControllerImpl implements UndoController {
 		void promise.then(() => {
 			if (this.pendingInputCapture?.token === token) this.pendingInputCapture = undefined;
 		});
-		return { action: "continue" };
 	}
 
 	commitInput(signal?: AbortSignal): Promise<void> {
@@ -596,7 +638,7 @@ export class UndoControllerImpl implements UndoController {
 		}
 		if (this.disposed || this.runCompletion !== run) return;
 		this.deferAgentStartUntilMessageEnd = false;
-		if ((signal?.aborted || observedOnly) && this.staged === undefined && run !== undefined) {
+		if (run !== undefined && this.staged === undefined && (run.deferredInput !== undefined || signal?.aborted || observedOnly)) {
 			// message_end 钩子返回后 Pi 才追加用户消息；现在固定其直接父节点，
 			// 不等待磁盘扫描，也不在后台把 start 追加到 assistant 后面。
 			const sourceLogicalLeaf = this.dependencies.getLogicalLeafId();
@@ -817,7 +859,16 @@ export class UndoControllerImpl implements UndoController {
 
 	private async settleRun(run?: RunCompletion, toolWrites?: RunWrites): Promise<void> {
 		if (run?.inputBoundary !== undefined) {
-			await this.pendingInputCapture?.promise;
+			if (run.deferredInput !== undefined) {
+				try {
+					if (!toolWrites || toolWrites.failure || toolWrites.opaque || toolWrites.files.size || toolWrites.versions.size) {
+						throw new Error("缺少无文件写入的工具凭据");
+					}
+					await this.materializePendingBeforeCapture();
+					const empty = await this.withCaptureLock(() => this.dependencies.captureSessionOnly!());
+					if (!this.disposed && this.runCompletion === run) this.stageInput(run.deferredInput, empty);
+				} catch (error) { this.recordCaptureFailure(error); }
+			} else await this.pendingInputCapture?.promise;
 			if (this.disposed || this.runCompletion !== run || this.locked) return;
 			if (this.staged === undefined) {
 				// 输入已落盘但没有可靠基线，不能跳过本轮去撤回上一轮。
@@ -909,7 +960,7 @@ export class UndoControllerImpl implements UndoController {
 				(probe?.trusted === true && probe.files.length === 0 && probe.directories.length === 0)) {
 				// 事件覆盖证明自输入基线以来没有工作区变化：before 就是 after，无需全量 hash。
 				after = staged.before;
-				fastPath = "no_changes";
+				fastPath = run?.deferredInput !== undefined ? "session_only" : "no_changes";
 			} else if (scopedFiles !== undefined) {
 				// 先只记录 before + 精确文件 scope；after manifest 在后台按需物化。
 				// 检查点是否 pending 由 afterManifestId === beforeManifestId 且 changedPaths 非空判定。
@@ -1118,7 +1169,14 @@ export class UndoControllerImpl implements UndoController {
 			const rollback = await this.dependencies.capture();
 			checkOperation();
 			const targetState = await this.dependencies.resolveTreeTarget(event.targetLeafId);
-			const loadedTarget = await this.dependencies.loadManifest(targetState.targetManifestId);
+			let loadedTarget = await this.dependencies.loadManifest(targetState.targetManifestId);
+			// 空作用域只证明对话边界，不能把没拍到的文件解读为不存在。沿实际跨越的
+			// 检查点找到离目标最近的文件版本，后续仍逐路径核验全部版本链和现场。
+			if (scoped && loadedTarget.workspaceIdentity === rollback.workspaceIdentity && loadedTarget.coverage === EMPTY_SCOPE_COVERAGE) {
+				const edge = nearestFileBoundary(this.undoStack, targetState.undoStack);
+				loadedTarget = edge === undefined ? rollback : await this.dependencies.loadManifest(edge);
+				if (loadedTarget.coverage !== "complete") throw new Error("tree_target_scoped_history_unsupported");
+			}
 			// 作用域 after 只包含该 run 的 changedPaths；仅当它是最新 undo 栈顶时，
 			// 当前 rollback 仍代表该叶子的文件状态，可直接做 session 导航。
 			const latestScopedTarget = loadedTarget.coverage !== "complete" &&

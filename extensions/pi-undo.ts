@@ -23,7 +23,7 @@ export interface PiUndoRuntime {
 	readonly diffSource?: DiffSource;
 	readonly toolWrites?: {
 		enable(): void;
-		before(event: ToolCallEvent, builtin: boolean): Promise<{ block: true; reason: string } | undefined>;
+		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal): Promise<{ block: true; reason: string } | undefined>;
 		result(event: ToolResultEvent): Promise<void>;
 		end(id: string): Promise<void>;
 	};
@@ -100,7 +100,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			captureFailureNotified = false;
 			recoveryHintNotified = false;
 			try {
-				const next = await runtimeFactory(context, pi, options);
+				const next = await runtimeFactory(context, pi, { ...options, deferRootDiscovery: true });
 				if (currentGeneration !== generation) return false;
 				runtime = next;
 				next.toolWrites?.enable();
@@ -120,8 +120,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				} else {
 					if (next.controller.isHistoryPaused?.()) next.reporter.setPhase("history_paused：等待新的成功检查点");
 					else next.reporter.setReady(history.undoCount, history.redoCount);
-					// 首次会话通常没有可复用的 baseline；把冷 capture 提前到空闲时间。
-					// 有历史的 resumed session 已经有持久化叶子缓存，不再额外扫描。
+					// 无工具回执的宿主才需要提前预热；正式工具链按需取基线。
 					if (history.undoCount === 0 && history.redoCount === 0) next.controller.warmUp();
 				}
 				return true;
@@ -490,11 +489,11 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				acceptedReplay = undefined;
 			}
 		});
-		pi.on("tool_call", async (event) => {
+		pi.on("tool_call", async (event, context) => {
 			const observer = runtime?.toolWrites;
 			if (observer === undefined) return;
 			const builtin = pi.getAllTools?.().find((tool) => tool.name === event.toolName)?.sourceInfo?.source === "builtin";
-			return observer.before(event, builtin);
+			return observer.before(event, builtin, context.signal);
 		});
 		pi.on("tool_result", (event) => runtime?.toolWrites?.result(event));
 		pi.on("tool_execution_end", (event) => runtime?.toolWrites?.end(event.toolCallId));

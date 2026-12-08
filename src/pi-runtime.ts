@@ -1,8 +1,9 @@
+import { realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
-import { FilesystemDiscovery } from "./filesystem-workspace.ts";
+import { fileTopology, FilesystemDiscovery } from "./filesystem-workspace.ts";
 import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot } from "./snapshot-backend.ts";
 import { changesNeedFullCapture, prepareSettlementScope } from "./settlement-scope.ts";
 import { writeJsonAtomic } from "./atomic-fs.ts";
@@ -35,7 +36,7 @@ import { recoverForeignJournal } from "./foreign-recovery.ts";
 import { loadRecoveryBoundary, persistRecoveryBoundary, preserveStaleTransaction } from "./preserved-recovery.ts";
 import { QuarantineManager } from "./quarantine.ts";
 import { RestoreEngine } from "./restore-engine.ts";
-import { RootDiscovery, type RootTopology } from "./root-discovery.ts";
+import { emptyScopeTopology, RootDiscovery, type RootTopology } from "./root-discovery.ts";
 import { DurableCursorWriter, SessionState, type SessionEntrySource } from "./session-state.ts";
 import { SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
@@ -52,6 +53,8 @@ type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
 export interface PiUndoRecoveryOptions {
 	readonly recoverForeignSessions?: boolean;
+	/** 宿主接入工具回执时，首次实际文件捕获才需要发现 Git 根。 */
+	readonly deferRootDiscovery?: boolean;
 	/** SDK 宿主可指定共用的私有登记目录；命令行默认取同一 Pi 配置目录。 */
 	readonly workspaceRegistryDir?: string;
 }
@@ -75,15 +78,15 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		options.workspaceRegistryDir ?? join(getAgentDir(), "pi-undo-workspaces-v1"), context.cwd, privateRoot,
 	);
 	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
-	const initialTopology = await discovery.discover(context.cwd);
+	const emptyTopology = backend === "files" ? fileTopology(ownership.workspace) : emptyScopeTopology(ownership.workspace);
+	const initialTopology = options.deferRootDiscovery ? emptyTopology : await discovery.discover(context.cwd);
 	if (initialTopology.workspaceIdentity !== ownership.workspace) {
 		await discovery.dispose();
 		throw new Error("workspace_identity_changed：登记与根发现期间工作区身份发生变化");
 	}
 	const ownedPaths = (paths: readonly string[]) => ownership.ownedPaths(paths);
-	// 初始 topology 建立后启动常驻 helper，避免冷启动预热与首次 discovery 争用目录读取；
-	// 首次 prompt capture 会等待这次预热完成并复用同一缓存。
-	discovery.warmScanCache(initialTopology.workspaceIdentity);
+	// 使用工具回执的宿主直到首次可写工具才扫描；其他宿主沿用启动拓扑和常驻缓存预热。
+	if (!options.deferRootDiscovery) discovery.warmScanCache(initialTopology.workspaceIdentity);
 	const store: SnapshotStore = discovery instanceof FilesystemDiscovery
 		? new FilesystemSnapshotStore(privateRoot, discovery)
 		: new SnapshotStore({ storeRoot: privateRoot, discovery });
@@ -91,7 +94,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
 			return left.topologyFingerprint === right.topologyFingerprint ? restore.manifestConflicts(left, right, paths) : paths;
-		});
+		}, (signal) => controller!.beforeFileTool(signal));
 	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
@@ -129,6 +132,18 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			// post-capture topology 校验在锁内是冗余的，跳过以节省一次全量目录扫描。
 			skipPostTopologyCheck: true,
 		});
+	};
+	let sessionOnlyId: ManifestId | undefined;
+	const captureSessionOnly = async () => {
+		await ownership.checkIdentity();
+		if (await realpath(context.cwd) !== ownership.workspace) throw new Error("workspace_identity_changed：工作区别名已重定向");
+		if (sessionOnlyId) return store.loadManifest(sessionOnlyId, { immutable: true });
+		// 真实落盘的空作用域清单，可供 /diff、重启和游标使用；不借用旧的完整快照冒充当前状态。
+		const manifest = await store.capture(emptyTopology, [], {
+			topologyAlreadyValidated: true, skipPostTopologyCheck: true, persistLeafCache: false,
+		});
+		sessionOnlyId = manifest.manifestId;
+		return manifest;
 	};
 	const captureBaseline = async (
 		baseline: SnapshotManifest,
@@ -442,6 +457,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: backend } : data),
 		appendCursor: async (cursor) => cursorWriter.appendCursor(cursor, pi, sourceFor(manager)),
 		capture,
+		captureSessionOnly,
 		captureBaseline,
 		captureScoped: async (scopePaths, topologyFingerprint) => {
 			const topology = captureTopologies.get(topologyFingerprint);
@@ -577,7 +593,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (settlement.outcome === "ok" && settlement.skippedNestedPaths !== undefined) {
 				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销`, "info");
 			}
-			if (settlement.outcome === "ok") maintenance.schedule();
+			if (settlement.outcome === "ok" && settlement.fastPath !== "session_only") maintenance.schedule();
 			if (settlement.outcome === "ok" && settlement.durationMs < 1_000 && settlement.fastPath === undefined) return;
 			await writeJsonAtomic(join(privateRoot, "diagnostics", `${manager.getSessionId()}-settlement-diagnostic.json`), {
 				schemaVersion: 1,

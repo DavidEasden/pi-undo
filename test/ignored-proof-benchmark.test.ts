@@ -9,7 +9,7 @@ import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
 import { createGitRepo } from "./fixtures.ts";
 
-/** 以 Git 精确结果作独立基准；只记录实际耗时，不设置墙钟门槛。 */
+/** 以 Git 精确结果折叠出已知依赖边界作独立基准；只记录实际耗时，不设置墙钟门槛。 */
 describe.skipIf(process.env.PI_UNDO_IGNORED_BENCHMARK !== "1")("忽略文件证明端到端基准", () => {
 	it("记录完整捕获与 baseline 检查的冷、热耗时", async () => {
 		const base = await realpath(await mkdtemp(join(tmpdir(), "pi-undo-ignored-bench-")));
@@ -31,8 +31,10 @@ describe.skipIf(process.env.PI_UNDO_IGNORED_BENCHMARK !== "1")("忽略文件证�
 			}
 			// 造数不计时，先越过既有 racy 窗口，保证各轮 baseline 检查处于同一状态。
 			await new Promise((resolve) => setTimeout(resolve, 2_100));
-			const expected = (await git.run(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], { cwd: workspace }))
+			const leaves = (await git.run(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], { cwd: workspace }))
 				.stdout.split("\0").filter(Boolean).sort();
+			expect(leaves).toHaveLength(packages);
+			const expected = [...new Set(leaves.map((path) => path.startsWith("node_modules/") && process.platform !== "win32" ? "node_modules" : path))].sort();
 			const samples: Array<{ round: number; discoveryMs: number; captureMs: number; baselineMs: number }> = [];
 			for (let round = 0; round < 6; round += 1) {
 				let started = performance.now();

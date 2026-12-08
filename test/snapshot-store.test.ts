@@ -16,6 +16,7 @@ import { RootDiscovery, type RootDiscoveryReason, type RootTopology } from "../s
 import type { NativeMetadataEntry, NativeMetadataPort } from "../src/native-metadata.ts";
 import { changesNeedFullCapture, prepareSettlementScope } from "../src/settlement-scope.ts";
 import { SnapshotStore, type CaptureDiagnostic } from "../src/snapshot-store.ts";
+import { RestoreEngine } from "../src/restore-engine.ts";
 import { WorkspaceLock } from "../src/workspace-lock.ts";
 import {
 	createGitRepo,
@@ -1118,6 +1119,55 @@ describe("SnapshotStore", () => {
 			clock.mockRestore();
 			await discovery.dispose();
 		}
+	});
+
+	it.skipIf(process.platform === "win32")("整棵忽略的依赖目录仅保留边界；内容变化不扩大撤回范围，跟踪文件与子仓仍受保护", async () => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		const cwd = await realpath(root);
+		const dep = "app/node_modules";
+		await writeFixtureFile(cwd, ".gitignore", "node_modules/\n*.log\n");
+		await writeFixtureFile(cwd, "app/package.json", "{}");
+		await writeFixtureFile(cwd, dep + "/pkg/index.js", "依赖");
+		await writeFixtureFile(cwd, "build.log", "普通忽略叶子");
+		await writeFixtureFile(cwd, "app/node_modules-old", "受管兄弟");
+		const git = new RecordingGitRunner(), discovery = new RootDiscovery(git);
+		const store = new SnapshotStore({ storeRoot: await temporaryRoot("pi-undo-store-"), discovery, git });
+		const restore = new RestoreEngine({ workspaceRoot: cwd, store, discovery });
+		using native = vi.spyOn(discovery, "scanIgnoredLeaves");
+		using walk = vi.spyOn(ignoredDirectoryScan, "scanIgnoredDirectories");
+		try {
+			const topology = await discovery.discover(cwd);
+			const before = await store.capture(topology);
+			expect(before.roots[0]?.ignoredPresentPaths).toEqual([dep, "build.log"]);
+			expect(native).not.toHaveBeenCalled();
+			expect(walk).not.toHaveBeenCalled();
+			expect(git.calls.filter(({ args }) => args.includes("--ignored") && !args.includes("--directory"))
+				.every(({ args }) => !args.includes(".") && !args.includes(":(top,literal)" + dep))).toBe(true);
+			await store.assertComplete(before.manifestId);
+			await writeFixtureFile(cwd, dep + "/pkg/new.js", "重新安装");
+			const delta = await store.captureIncremental(topology, before, [dep + "/pkg/new.js"], async () => {});
+			expect(delta.roots).toEqual(before.roots);
+			await writeFixtureFile(cwd, ".gitignore", "*.log\n");
+			await writeFixtureFile(cwd, "app/node_modules-old", "新版");
+			const visible = await store.captureBaseline(topology, before);
+			for (const [a, b] of [[visible, before], [before, visible]] as const) {
+				const plan = await restore.plan(a, b);
+				expect(plan.deletePaths).toEqual([]);
+				expect(plan.writePaths).toEqual([".gitignore", "app/node_modules-old"]);
+			}
+			await writeFixtureFile(cwd, ".gitignore", "node_modules/\n*.log\n");
+			await runGit(cwd, ["add", "-f", "--", dep + "/pkg/index.js"]);
+			const tracked = await store.capture(topology);
+			expect(tracked.roots[0]?.ignoredPresentPaths).not.toContain(dep);
+			expect((await store.listTree(tracked.manifestId, ".")).map((entry) => entry.relativePath)).toContain(dep + "/pkg/index.js");
+			await runGit(cwd, ["rm", "-f", "--cached", "--", dep + "/pkg/index.js"]);
+			await createNestedRepo(cwd, dep + "/repo");
+			const nested = await store.capture(await discovery.discover(cwd));
+			expect(nested.roots.map((entry) => entry.relativeRoot)).toContain(dep + "/repo");
+			expect(nested.roots[0]?.ignoredPresentPaths).not.toContain(dep);
+			await store.assertComplete(nested.manifestId);
+		} finally { await discovery.dispose(); }
 	});
 
 	it("ignored-present 路径变化时拒绝复用 baseline", async () => {

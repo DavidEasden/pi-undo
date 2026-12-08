@@ -1,5 +1,10 @@
-/** 文件后端的 ignoredPresentPaths 是实存的保护边界，而 Git 后端的证明是精确叶子。 */
+/** 文件后端记录实存的保护边界；旧 Git 证明仍按精确叶子解释。 */
 export const FILES_IGNORE_POLICY = "files-opaque-gitignore-v1";
+/** 仅把名为 node_modules 的忽略项解释为不可接管的边界，其他 Git 忽略项保持精确。 */
+export const GIT_DEPENDENCY_IGNORE_POLICY = "git-check-ignore-node-modules-v2";
+export function isDependencyBoundary(path: string): boolean {
+	return path === "node_modules" || path.endsWith("/node_modules");
+}
 
 /** 手动认领必须完整列出候选，超限时不拿截断列表代表整轮。 */
 export const MAX_MANUAL_PATHS = 256;

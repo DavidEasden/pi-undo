@@ -56,6 +56,8 @@ export class FileScope {
 		}
 	}
 
+	get empty(): boolean { return this.paths?.size === 0; }
+
 	includes(path: string): boolean {
 		if (this.paths === undefined || this.paths.has(path)) return true;
 		for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
@@ -164,7 +166,7 @@ export async function scanFileWorkspace(
 	const bindings = new Map<string, BigIntStats>();
 	const rulesByDirectory = new Map<string, readonly RuleSet[]>();
 	let directoriesVisited = 0;
-	let level: Directory[] = [{ path: ".", rules: [] }];
+	let level: Directory[] = scope.empty ? [] : [{ path: ".", rules: [] }];
 	while (level.length > 0) {
 		const next: Directory[] = [];
 		await mapConcurrentOrdered(level, IO_CONCURRENCY, async (directory) => {
@@ -211,7 +213,7 @@ export async function scanFileWorkspace(
 	// 还不存在的写入目标也要按已读取的规则判断，包括尚未创建的中间目录。
 	const excludesTarget = (path: string, directory: boolean): boolean => {
 		let parent = ".";
-		let rules = rulesByDirectory.get(parent)!;
+		let rules = rulesByDirectory.get(parent) ?? [];
 		const parts = path.split("/");
 		for (let i = 0; i < parts.length; i++) {
 			const child = parent === "." ? parts[i]! : parent + "/" + parts[i]!;

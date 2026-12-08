@@ -1,3 +1,4 @@
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -6,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { JournalStore } from "../src/journal.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
+import { SnapshotStore } from "../src/snapshot-store.ts";
 import {
 	closeHarness,
 	createFreshHarness,
@@ -265,8 +267,13 @@ describe("真实 pi 1.2.0 SDK", () => {
 	it.each([
 		{ mode: "tui", previousRun: false }, { mode: "rpc", previousRun: false },
 		{ mode: "tui", previousRun: true }, { mode: "rpc", previousRun: true },
-	] as const)("输入快照挂起时 Esc 后立即 undo 只撤回本轮（$mode，已有历史=$previousRun）", async ({ mode, previousRun }) => {
-		const { temp, harness } = await createFreshHarness(undefined, { mode });
+	] as const)("首次可写工具前 Esc，立即 undo 只等本轮空清单（$mode，已有历史=$previousRun）", async ({ mode, previousRun }) => {
+		let intercept = false, entered!: () => void, releaseUser!: () => void;
+		const ready = new Promise<void>((resolve) => { entered = resolve; });
+		const userGate = new Promise<void>((resolve) => { releaseUser = resolve; });
+		const { temp, harness } = await createFreshHarness([(pi) => pi.on("message_end", async (event) => {
+			if (event.message.role === "user" && intercept) { entered(); await userGate; }
+		})], { mode });
 		if (previousRun) {
 			setUpRun(harness.faux, "value.txt", "上一轮\n", "上一轮完成");
 			await harness.session.prompt("上一轮修改文件");
@@ -276,13 +283,11 @@ describe("真实 pi 1.2.0 SDK", () => {
 		const originalCalls = harness.faux.state.callCount;
 		const originalCount = previousRun ? 1 : 0;
 		let release!: () => void;
-		let entered!: () => void;
 		const gate = new Promise<void>((resolve) => { release = resolve; });
-		const ready = new Promise<void>((resolve) => { entered = resolve; });
-		const original = RootDiscovery.prototype.discover;
-		const scan = vi.spyOn(RootDiscovery.prototype, "discover").mockImplementation(async function (this: RootDiscovery, ...args) {
-			entered();
-			await gate;
+		const scan = vi.spyOn(RootDiscovery.prototype, "discover");
+		const original = SnapshotStore.prototype.capture;
+		const capture = vi.spyOn(SnapshotStore.prototype, "capture").mockImplementation(async function (this: SnapshotStore, ...args) {
+			if (args[1]?.length === 0) await gate;
 			return original.apply(this, args);
 		});
 		let run: Promise<void> | undefined;
@@ -291,10 +296,12 @@ describe("真实 pi 1.2.0 SDK", () => {
 		let restarted: Awaited<ReturnType<typeof createHarness>> | undefined;
 		try {
 			harness.faux.setResponses([fauxAssistantMessage("不应在取消后开始输出")]);
+			intercept = true;
 			run = harness.session.prompt("取消输入快照");
 			await ready;
 			await vi.waitFor(() => expect(harness.session.agent.signal).toBeDefined());
 			abort = harness.session.abort();
+			releaseUser();
 			const stopped = await Promise.race([abort.then(() => true), delay(500).then(() => false)]);
 			expect(stopped, "快照仍被 gate 阻塞时，Pi 必须响应 Esc 并结束 run").toBe(true);
 			expect(harness.faux.state.callCount).toBe(originalCalls);
@@ -304,10 +311,12 @@ describe("真实 pi 1.2.0 SDK", () => {
 			let undone = false;
 			undo = harness.session.prompt("/undo").then(() => { undone = true; });
 			await delay(50);
-			expect(undone, "快照未完成时不能返回 noop 或误撤上一轮").toBe(false);
+			expect(undone, "空清单未持久化时不能返回 noop 或误撤上一轮").toBe(false);
 			expect(await readValue(temp.workspace)).toBe(originalValue);
 			release();
 			await undo;
+			expect(scan).not.toHaveBeenCalled();
+			expect(capture.mock.calls.map(([, paths]) => paths)).toEqual([[]]);
 			expect(await readValue(temp.workspace)).toBe(originalValue);
 			expect(harness.runtime().controller.history()).toEqual({ undoCount: originalCount, redoCount: 1, locked: false });
 			expect(harness.notices.some(({ text }) => text.startsWith("ok files:0"))).toBe(true);
@@ -346,12 +355,37 @@ describe("真实 pi 1.2.0 SDK", () => {
 			expect(restarted.runtime().controller.history()).toEqual({ undoCount: originalCount, redoCount: 1, locked: false });
 			expect(restarted.notices.filter(({ type }) => type === "extension_error")).toEqual([]);
 		} finally {
-			release();
+			releaseUser(); release();
 			await Promise.allSettled([run, abort, undo]);
-			scan.mockRestore();
+			capture.mockRestore(); scan.mockRestore();
 			await closeHarness(harness, temp.sessionDir);
 			if (restarted !== undefined) await closeHarness(restarted, temp.sessionDir);
 		}
+	});
+
+	it("首个写工具等待文件基线时按 Esc，不放行写入也不阻塞中断", async () => {
+		const { temp, harness } = await createFreshHarness();
+		let entered!: () => void, release!: () => void;
+		const ready = new Promise<void>((r) => { entered = r; }), gate = new Promise<void>((r) => { release = r; });
+		const original = RootDiscovery.prototype.discover;
+		using scan = vi.spyOn(RootDiscovery.prototype, "discover").mockImplementation(async function (this: RootDiscovery, ...args) {
+			entered(); await gate; return original.apply(this, args);
+		});
+		let run: Promise<void> | undefined, abort: Promise<void> | undefined;
+		try {
+			setUpRun(harness.faux, "value.txt", "不能写入", "完成");
+			run = harness.session.prompt("发起写工具但立即取消");
+			await ready;
+			abort = harness.session.abort();
+			expect(await Promise.race([abort.then(() => true), delay(1_500).then(() => false)])).toBe(true);
+			expect(await readValue(temp.workspace)).toBe("before\n");
+			release();
+			await run; await harness.runtime().controller.agentSettled();
+			expect(harness.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+			await harness.session.prompt("/undo");
+			expect(await readValue(temp.workspace)).toBe("before\n");
+			expect(harness.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
+		} finally { release(); await Promise.allSettled([run, abort]); await closeHarness(harness, temp.sessionDir); }
 	});
 
 	it("TUI 的正常 settled 快照也不阻塞 prompt 和后续 Esc", async () => {
@@ -544,6 +578,35 @@ describe("真实 pi 1.2.0 SDK", () => {
 			await closeHarness(harness, temp.sessionDir);
 		}
 	}, 30_000);
+
+	it("内置只读工具不触发文件基线；tree 跨过读写轮次只恢复已证明的文件", async () => {
+		using scan = vi.spyOn(RootDiscovery.prototype, "discover");
+		using captures = vi.spyOn(SnapshotStore.prototype, "capture");
+		const { temp, harness } = await createFreshHarness(undefined, { tools: ["read", "write"] });
+		const { session, faux } = harness;
+		const personal = join(temp.workspace, "personal.txt");
+		try {
+			faux.setResponses([fauxAssistantMessage(fauxToolCall("read", { path: "value.txt" }), { stopReason: "toolUse" }), fauxAssistantMessage("已读取")]);
+			await session.prompt("只读文件");
+			const readonly = harness.runtime().controller.listCheckpoints()[0]!;
+			expect(readonly.changedPaths).toEqual([]);
+			expect(scan).not.toHaveBeenCalled();
+			expect(captures.mock.calls.map(([, paths]) => paths)).toEqual([[]]);
+			await session.prompt("/diff");
+			await writeFile(personal, "个人内容");
+			setUpRun(faux, "value.txt", "after\n", "完成");
+			await session.prompt("写文件");
+			faux.setResponses([fauxAssistantMessage("不改文件")]);
+			await session.prompt("只对话");
+			const latest = harness.runtime().controller.listCheckpoints().at(-1)!;
+			await writeFile(personal, "来自外部编辑器");
+			expect((await session.navigateTree(readonly.endLeafId)).cancelled).toBe(false);
+			expect(await readValue(temp.workspace)).toBe("before\n");
+			expect((await session.navigateTree(latest.endLeafId)).cancelled).toBe(false);
+			expect(await readValue(temp.workspace)).toBe("after\n");
+			expect(await readFile(personal, "utf8")).toBe("来自外部编辑器");
+		} finally { await closeHarness(harness, temp.sessionDir); }
+	});
 
 	it("原生 tree 导航到用户目标时按逻辑叶恢复工作区（物理父节点是 pi-undo:start）", async () => {
 		const { temp, harness } = await createFreshHarness();

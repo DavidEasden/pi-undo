@@ -513,6 +513,12 @@ async function assertNativeCandidate(path: string, candidate: NativeRepositoryCa
 	}
 }
 
+/** 空作用域没有任何待认领的文件或 Git 根，只绑定工作区本身。不能用于非空捕获。 */
+export function emptyScopeTopology(workspaceIdentity: string): RootTopology {
+	const roots = buildRoots([syntheticRoot(workspaceIdentity)]);
+	return { workspaceIdentity, roots, fingerprint: topologyFingerprint(workspaceIdentity, roots) };
+}
+
 function syntheticRoot(workspaceIdentity: string): DiscoveredRoot {
 	return {
 		absoluteRoot: workspaceIdentity,

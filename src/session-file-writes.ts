@@ -51,7 +51,8 @@ export class SessionFileWrites {
 	constructor(private readonly ownership: WorkspaceOwnership, private readonly exactModes: boolean,
 		private readonly snapshot: () => Promise<SnapshotManifest>,
 		private readonly changed: (a: SnapshotManifest, b: SnapshotManifest) => Promise<readonly string[]>,
-		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[]) => Promise<readonly string[]>) {}
+		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[]) => Promise<readonly string[]>,
+		private readonly beforeFileTool?: (signal?: AbortSignal) => Promise<void>) {}
 
 	private async observeOpaque(run: RunWrites) {
 		this.opaqueRuns.add(run);
@@ -82,8 +83,11 @@ export class SessionFileWrites {
 		return { bytes: leaf.bytes, mode: 0o100000 | (this.exactModes ? bits : bits & 0o111 ? 0o755 : 0o644) };
 	}
 
-	async before(event: ToolCallEvent, builtin: boolean): Promise<{ block: true; reason: string } | undefined> {
+	async before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal): Promise<{ block: true; reason: string } | undefined> {
 		if (!this.enabled || (builtin && READ_ONLY.has(event.toolName))) return;
+		// 不能先取工具栅栏再等输入快照的工作区锁：恢复事务使用相反的取锁顺序。
+		await this.beforeFileTool?.(signal);
+		if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };
 		const run = this.run ?? { files: new Map(), versions: new Map(), opaque: false } as RunWrites;
 		if (this.calls.has(event.toolCallId)) {
 			fail(run, new WriteProofError("duplicate_tool_call"));
