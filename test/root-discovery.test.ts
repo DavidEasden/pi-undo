@@ -568,6 +568,47 @@ describe("WorkspaceLock", () => {
 		expect(secondAcquired).toBe(true);
 	});
 
+	it.each(["交接", "取消"] as const)("可取消的工具等过普通超时；%s 不抢锁也不遗留晚到的租约", async (action) => {
+		const lockRoot = join(await temporaryRoot(), "locks");
+		const owner = new WorkspaceLock({ lockRoot });
+		const waiter = new WorkspaceLock({ lockRoot, acquireTimeoutMs: 50, retryMs: 5 });
+		const first = await owner.acquire("工具");
+		const cancel = new AbortController(), onWait = vi.fn();
+		let acquired = false, released = false;
+		const next = waiter.acquire("工具", { signal: cancel.signal, onWait }).then(async (lease) => {
+			acquired = true; await lease.release();
+		}).catch((error: unknown) => error);
+		try {
+			await vi.waitFor(() => expect(onWait).toHaveBeenCalledWith(process.pid), { timeout: 2_000 });
+			expect(acquired).toBe(false);
+			if (action === "取消") {
+				cancel.abort(new Error("取消本轮"));
+				expect(await next).toBe(cancel.signal.reason);
+				// 取消的是等待者，不是持锁方。
+				await expect(waiter.acquire("工具")).rejects.toMatchObject({ code: "lock_timeout" });
+			}
+			await first.release(); released = true;
+			if (action === "交接") expect(await next).toBeUndefined();
+			expect(acquired).toBe(action === "交接");
+			expect(onWait).toHaveBeenCalledTimes(1);
+			await (await waiter.acquire("工具")).release();
+		} finally { cancel.abort(); if (!released) await first.release(); await next; }
+	});
+
+	it.each(["损坏", "过期但进程存活", "工作区不匹配", "没有续租的远期时间戳"])("自动等待不延长不可核验的锁：%s", async (kind) => {
+		const lockRoot = join(await temporaryRoot(), "locks"), path = workspaceLockPath(lockRoot, "工具");
+		await mkdir(path, { recursive: true });
+		const content = kind === "损坏" ? "{" : JSON.stringify({
+			pid: process.pid, processStartedAt: Date.now(), nonce: "旧记录",
+			workspaceIdentity: kind === "工作区不匹配" ? "其他" : "工具",
+			leaseExpiresAt: kind === "过期但进程存活" ? Date.now() - 1 : Date.now() + 600_000,
+		});
+		await writeFile(join(path, "owner.json"), content);
+		const waiter = new WorkspaceLock({ lockRoot, acquireTimeoutMs: 50, retryMs: 5, leaseMs: 80 });
+		await expect(waiter.acquire("工具", { signal: AbortSignal.timeout(2_000) })).rejects.toMatchObject({ code: "lock_timeout" });
+		expect(await readFile(join(path, "owner.json"), "utf8")).toBe(content);
+	});
+
 	it("本实例交接会唤醒长间隔的等待者，但 release 前不能绕过磁盘租约", async () => {
 		const lock = new WorkspaceLock({ lockRoot: join(await temporaryRoot(), "locks"), retryMs: 5_000 });
 		const first = await lock.acquire("交接");

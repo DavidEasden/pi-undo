@@ -44,6 +44,12 @@ export interface WorkspaceLockOptions {
 	readonly clock?: () => number;
 }
 
+/** 只有能被宿主取消的工具调用才跟随在用租约；事务锁仍使用固定时限。 */
+export interface LiveOwnerWait {
+	readonly signal: AbortSignal;
+	readonly onWait?: (pid: number) => void;
+}
+
 export type WorkspaceLockErrorCode = "lock_timeout" | "lock_compromised";
 
 export class WorkspaceLockError extends Error {
@@ -58,7 +64,7 @@ export class WorkspaceLockError extends Error {
 
 export interface WorkspaceLock {
 	withLock<T>(workspaceIdentity: string, fn: () => Promise<T>): Promise<T>;
-	acquire(workspaceIdentity: string): Promise<WorkspaceLockLease>;
+	acquire(workspaceIdentity: string, wait?: LiveOwnerWait): Promise<WorkspaceLockLease>;
 }
 
 export interface WorkspaceLockLease {
@@ -99,58 +105,73 @@ export class WorkspaceLock {
 		});
 	}
 
-	async acquire(workspaceIdentity: string): Promise<WorkspaceLockLease> {
+	async acquire(workspaceIdentity: string, wait?: LiveOwnerWait): Promise<WorkspaceLockLease> {
 		if (workspaceIdentity.length === 0) {
 			throw new WorkspaceLockError("lock_compromised", "workspace identity 不能为空");
 		}
+		wait?.signal.throwIfAborted();
 		await mkdir(this.lockRoot, { recursive: true });
 		const lockDirectory = workspaceLockPath(this.lockRoot, workspaceIdentity);
-		const deadline = this.clock() + this.acquireTimeoutMs;
+		const ordinaryDeadline = this.clock() + this.acquireTimeoutMs;
+		let deadline = ordinaryDeadline, tryPublish = true, notified = false;
+		let observed: LockOwner | undefined;
 
 		while (true) {
 			checkOperation();
+			wait?.signal.throwIfAborted();
 			const localOwner = this.localReleases.get(lockDirectory);
-			const owner: LockOwner = {
-				pid: process.pid,
-				processStartedAt: currentProcessStartedAt(this.clock()),
-				workspaceIdentity,
-				nonce: randomBytes(16).toString("hex"),
-				leaseExpiresAt: this.clock() + this.leaseMs,
-			};
-			const candidateDirectory = `${lockDirectory}.candidate.${process.pid}.${owner.nonce}`;
-			const ownerFile = ownerFileName(owner.nonce);
-			let published = false;
-			try {
-				await mkdir(candidateDirectory);
-				await writeOwnerInitial(candidateDirectory, ownerFile, owner);
-				await rename(candidateDirectory, lockDirectory);
-				published = true;
-			} catch (error) {
-				if (!isPublishCollision(error) && !await pathExists(lockDirectory)) {
-					throw error;
-				}
-			} finally {
-				if (!published) {
-					await rm(candidateDirectory, { recursive: true, force: true }).catch(() => {});
+			if (tryPublish) {
+				const lease = await this.tryAcquire(lockDirectory, workspaceIdentity);
+				if (lease) {
+					// 取消与原子发布交错时，交还自己刚取得的锁；不能遗留迟到的租约。
+					if (wait?.signal.aborted) { await lease.release(); wait.signal.throwIfAborted(); }
+					return lease;
 				}
 			}
-
-			if (published) {
-				return this.startLease(lockDirectory, ownerFile, owner);
+			const state = await readOwnerState(lockDirectory), now = this.clock();
+			const live = wait && liveOwner(state, workspaceIdentity, now);
+			tryPublish = !live; // 健康持锁期间只读轮询，不反复创建候选目录。
+			if (live && (live.nonce !== observed?.nonce || live.leaseExpiresAt > observed.leaseExpiresAt)) {
+				observed = live;
+				// 仅交接或续租能延长等待；单条远期时间戳不能使损坏的记录永久有效。
+				deadline = Math.max(now + this.acquireTimeoutMs, Math.min(live.leaseExpiresAt, now + this.leaseMs));
 			}
-			if (await this.reclaimStaleLease(lockDirectory, workspaceIdentity)) {
-				continue;
+			if (!live && await this.reclaimStaleLease(lockDirectory, workspaceIdentity, state)) continue;
+			if (now >= deadline) throw new WorkspaceLockError("lock_timeout", "workspace lock 获取超时");
+			if (live && !notified && now >= ordinaryDeadline) {
+				notified = true;
+				try { wait.onWait?.(live.pid); } catch { /* 提示失败不影响锁协议。 */ }
 			}
-			if (this.clock() >= deadline) {
-				throw new WorkspaceLockError("lock_timeout", "workspace lock 获取超时");
-			}
-			// finalizer 通常只比前台 release 早一步。不必为同进程交接睡满跨进程轮询间隔。
-			const signal = localOwner ?? this.localReleases.get(lockDirectory);
-			if (signal === undefined) await delay(this.retryMs);
-			else await waitRetry(this.retryMs, undefined, { signal }).catch((error: unknown) => {
+			const ms = Math.min(deadline - now, live && notified ? Math.max(500, this.retryMs) : this.retryMs);
+			const released = localOwner ?? this.localReleases.get(lockDirectory);
+			const signal = released && wait ? AbortSignal.any([released, wait.signal]) : released ?? wait?.signal;
+			if (signal === undefined) await delay(ms);
+			else await waitRetry(ms, undefined, { signal }).catch((error: unknown) => {
+				wait?.signal.throwIfAborted();
 				if (!signal.aborted) throw error;
 			});
 		}
+	}
+
+	private async tryAcquire(lockDirectory: string, workspaceIdentity: string): Promise<WorkspaceLockLease | undefined> {
+		const owner: LockOwner = {
+			pid: process.pid, processStartedAt: currentProcessStartedAt(this.clock()), workspaceIdentity,
+			nonce: randomBytes(16).toString("hex"), leaseExpiresAt: this.clock() + this.leaseMs,
+		};
+		const candidateDirectory = `${lockDirectory}.candidate.${process.pid}.${owner.nonce}`;
+		const ownerFile = ownerFileName(owner.nonce);
+		let published = false;
+		try {
+			await mkdir(candidateDirectory);
+			await writeOwnerInitial(candidateDirectory, ownerFile, owner);
+			await rename(candidateDirectory, lockDirectory);
+			published = true;
+		} catch (error) {
+			if (!isPublishCollision(error) && !await pathExists(lockDirectory)) throw error;
+		} finally {
+			if (!published) await rm(candidateDirectory, { recursive: true, force: true }).catch(() => {});
+		}
+		return published ? this.startLease(lockDirectory, ownerFile, owner) : undefined;
 	}
 
 	private startLease(
@@ -214,8 +235,7 @@ export class WorkspaceLock {
 		}
 	}
 
-	private async reclaimStaleLease(lockDirectory: string, workspaceIdentity: string): Promise<boolean> {
-		const state = await readOwnerState(lockDirectory);
+	private async reclaimStaleLease(lockDirectory: string, workspaceIdentity: string, state: OwnerState): Promise<boolean> {
 		if (state.kind === "invalid") {
 			return false;
 		}
@@ -399,6 +419,11 @@ function isLockOwner(value: unknown): value is LockOwner {
 
 function currentProcessStartedAt(now: number): number {
 	return Math.floor(now - process.uptime() * 1_000);
+}
+
+function liveOwner(state: OwnerState, identity: string, now: number): LockOwner | undefined {
+	if (state.kind !== "valid" || state.owner.workspaceIdentity !== identity || state.owner.pid <= 0 || state.owner.leaseExpiresAt <= now) return;
+	try { process.kill(state.owner.pid, 0); return state.owner; } catch { return; }
 }
 
 function ownerProcessIsConfirmedDead(owner: LockOwner): boolean {

@@ -6,7 +6,7 @@ import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
 import { MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import { WriteProofError } from "./write-proof-error.ts";
-import type { WorkspaceLockLease } from "./workspace-lock.ts";
+import { WorkspaceLockError, type WorkspaceLockLease } from "./workspace-lock.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 
 export interface FileImage { readonly bytes: Buffer; readonly mode: number }
@@ -111,7 +111,8 @@ export class SessionFileWrites {
 		return { bytes: leaf.bytes, mode: 0o100000 | (this.exactModes ? bits : bits & 0o111 ? 0o755 : 0o644) };
 	}
 
-	async before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal): Promise<{ block: true; reason: string } | undefined> {
+	async before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal,
+		onWait?: (pid: number) => void): Promise<{ block: true; reason: string } | undefined> {
 		if (!this.enabled || (builtin && READ_ONLY.has(event.toolName))) return;
 		// 不能先取工具栅栏再等输入快照的工作区锁：恢复事务使用相反的取锁顺序。
 		await this.beforeFileTool?.(signal);
@@ -125,11 +126,19 @@ export class SessionFileWrites {
 		this.calls.set(event.toolCallId, call);
 		try {
 			// Pi 并行批次先发出全部 tool_call 才执行工具；同一批共用一把锁，不能逐调用等自己的锁。
-			await (this.fence ??= this.ownership.acquireToolFence());
-		} catch {
+			await (this.fence ??= this.ownership.acquireToolFence(signal ? { signal, onWait } : undefined));
+		} catch (error) {
 			this.calls.delete(event.toolCallId);
 			if (this.calls.size === 0) this.fence = undefined;
-			return { block: true, reason: "pi-undo：另一窗口的写入尚未结束，请重试此次工具调用" };
+			if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };
+			if (error instanceof WorkspaceLockError && error.code === "lock_timeout") return { block: true, reason: signal
+				? "pi-undo：无法确认写入锁仍由有效租约持有，本次工具未执行。请检查持锁窗口，不要手动删锁。"
+				: "pi-undo：等待写入锁超时，本次工具未执行。请等持锁窗口完成后重试。" };
+			return { block: true, reason: "pi-undo：无法安全取得写入锁，本次工具未执行。请检查锁记录及 Pi 配置目录权限。" };
+		}
+		if (signal?.aborted) {
+			await this.releaseCall(event.toolCallId);
+			return { block: true, reason: "pi-undo：本次工具调用已取消" };
 		}
 		// 只把本地内置 bash 的成功回执作为快进候选；不解析脚本，不从参数推断目标。
 		if (builtin && event.toolName === "bash" && this.calls.size === 1) {

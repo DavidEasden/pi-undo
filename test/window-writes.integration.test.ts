@@ -14,10 +14,10 @@ import * as nativeSync from "../src/native-sync.ts";
 import { nativeExecutable } from "../src/native-restore.ts";
 import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
-import { workspaceLockPath } from "../src/workspace-lock.ts";
+import { WorkspaceLock, workspaceLockPath } from "../src/workspace-lock.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
 import { createGitRepo } from "./fixtures.ts";
-import { closeHarness, createHarness, createTempRoot, setUpRun, waitForRecoveryDrain, type SdkHarness } from "./pi-sdk.fixture.ts";
+import { closeHarness, createHarness, createTempRoot, delay, setUpRun, waitForRecoveryDrain, type SdkHarness } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
@@ -95,6 +95,52 @@ it.each(["files", "git"])("%s 基线在工具写入之后才报错，不重采�
 		await refuses(h, "undo", "history_paused");
 		expect(await t.disk("A")).toBe("本轮");
 	} finally { release(); await task?.catch(() => {}); await t.dispose(); }
+});
+
+it.each([false, true])("不同项目共享在用锁：工具自动继续或由 Esc 取消，模型断流不占锁；取消=%s", async (cancel) => {
+	const t = await setup("files");
+	const otherRoot = join(t.root, "另一个项目");
+	await mkdir(otherRoot); await writeFile(join(otherRoot, "目标"), "原文");
+	let entered!: () => void, release!: () => void;
+	const ready = new Promise<void>((ok) => { entered = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let long: Promise<void> | undefined, writing: Promise<void> | undefined;
+	try {
+		const a = await t.open(t.workspace, undefined, (pi) => pi.on("tool_call", async (e) => {
+			if (e.toolName === "bash") { entered(); await gate; }
+		})), b = await t.open(otherRoot);
+		long = call(a, "bash", { command: "pwd" });
+		await Promise.race([ready, long.then(() => { throw new Error("未进入持锁工具"); })]);
+		// 缩短普通等待时限，锁文件、宿主 signal 和回执均使用真实实现。
+		const lock = new WorkspaceLock({ lockRoot: join(t.agentDir, "pi-undo-workspaces-v1", "locks"), acquireTimeoutMs: 50, retryMs: 5 });
+		const fence = vi.spyOn(WorkspaceOwnership.prototype, "acquireToolFence").mockImplementation((wait) => lock.acquire("tool-writes-v1", wait));
+		b.faux.setResponses([fauxAssistantMessage(fauxToolCall("write", { path: "目标", content: "已写" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated: other side closed (UND_ERR_SOCKET)" })]);
+		writing = b.session.prompt("写目标");
+		await vi.waitFor(() => expect(b.notices.filter((n) => n.text.includes("自动继续"))).toHaveLength(1), { timeout: 5_000 });
+		expect(await readFile(join(otherRoot, "目标"), "utf8")).toBe("原文");
+		if (cancel) {
+			const stopped = await Promise.race([b.session.abort().then(() => true), delay(2_000).then(() => false)]);
+			expect(stopped, "持锁工具仍在运行时，本窗口就应响应取消").toBe(true);
+			await writing;
+			expect((await lstat(workspaceLockPath(join(t.agentDir, "pi-undo-workspaces-v1", "locks"), "tool-writes-v1"))).isDirectory()).toBe(true);
+		}
+		release(); await Promise.all([long, writing]);
+		expect(fence).toHaveBeenCalledTimes(1);
+		fence.mockRestore();
+		expect(await readFile(join(otherRoot, "目标"), "utf8")).toBe(cancel ? "原文" : "已写");
+		if (!cancel) {
+			expect(b.session.messages.some((m) => m.role === "assistant" && m.errorMessage?.includes("UND_ERR_SOCKET"))).toBe(true);
+			expect(paths(b)).toEqual(["目标"]);
+		}
+		await write(a, "A", "下一轮"); expect(paths(a)).toEqual(["A"]);
+		await write(b, "目标", "继续使用"); expect(paths(b)).toEqual(["目标"]);
+		await b.session.prompt("/undo");
+		expect(await readFile(join(otherRoot, "目标"), "utf8")).toBe(cancel ? "原文" : "已写");
+		if (!cancel) {
+			await b.session.prompt("/undo"); expect(await readFile(join(otherRoot, "目标"), "utf8")).toBe("原文");
+		}
+		expect(await t.disk("A")).toBe("下一轮");
+	} finally { release(); await Promise.allSettled([long, writing]); await t.dispose(); }
 });
 
 it.skipIf(process.platform !== "darwin" || process.env.PI_UNDO_DISABLE_NATIVE === "1")(

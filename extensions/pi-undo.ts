@@ -23,7 +23,7 @@ export interface PiUndoRuntime {
 	readonly diffSource?: DiffSource;
 	readonly toolWrites?: {
 		enable(): void;
-		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal): Promise<{ block: true; reason: string } | undefined>;
+		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal, onWait?: (pid: number) => void): Promise<{ block: true; reason: string } | undefined>;
 		result(event: ToolResultEvent): Promise<void>;
 		end(id: string): Promise<void>;
 	};
@@ -493,7 +493,9 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			const observer = runtime?.toolWrites;
 			if (observer === undefined) return;
 			const builtin = pi.getAllTools?.().find((tool) => tool.name === event.toolName)?.sourceInfo?.source === "builtin";
-			return observer.before(event, builtin, context.signal);
+			return observer.before(event, builtin, context.signal, (pid) => {
+				context.ui.notify(`pi-undo：正在等待持锁的 Pi 进程（PID ${pid}）；写入结束会自动继续${context.mode === "tui" ? "，按 Esc 可取消本轮" : ""}。`, "info");
+			});
 		});
 		pi.on("tool_result", (event) => runtime?.toolWrites?.result(event));
 		pi.on("tool_execution_end", (event) => runtime?.toolWrites?.end(event.toolCallId));
