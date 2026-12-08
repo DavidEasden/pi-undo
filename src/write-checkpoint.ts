@@ -6,6 +6,7 @@ import { sortedPathOverlaps } from "./path-safety.ts";
 import type { RootTopology } from "./root-discovery.ts";
 import { sameImage, type FileImage, type RunWrites } from "./session-file-writes.ts";
 import type { SnapshotStore } from "./snapshot-store.ts";
+import { WriteProofError } from "./write-proof-error.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 
 export class WriteConflict extends Error {
@@ -25,12 +26,12 @@ function matches(image: FileImage | null, entry: RestorePath | undefined, files:
 export async function settleToolWrites(store: SnapshotStore, ownership: WorkspaceOwnership,
 	topology: RootTopology, before: SnapshotManifest, after: SnapshotManifest, run: RunWrites,
 	diff: () => Promise<readonly string[]>) {
-	if (run.failure !== undefined) throw new Error(run.failure);
+	if (run.failure !== undefined) throw run.failure;
 	const paths = [...run.files].filter(([, write]) => !sameImage(write.before, write.after)).map(([path]) => path).sort();
 	if (run.opaque) {
 		// shell、自定义工具、子进程没有路径回执。允许纯查询或有嵌套内置工具回执的调用，绝不认领不明差异。
 		const unexplained = (await diff()).filter((p) => !paths.some((path) => path === p || path.startsWith(p + "/")));
-		if (unexplained.length) throw new Error(`无法确认工具写入归属：${unexplained.slice(0, 5).join("、")}`);
+		if (unexplained.length) throw new WriteProofError("unattributed_paths", unexplained);
 	}
 	const owned = await ownership.ownedPaths(paths);
 	const ignored = [...before.roots, ...after.roots].flatMap((root) => root.ignoredPresentPaths.map((path) =>
@@ -38,17 +39,17 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 	const changedPaths = owned.filter((path) => !sortedPathOverlaps(ignored, path));
 	const beforeFix = new Map<string, FileImage | null>(), afterFix = new Map<string, FileImage | null>();
 	if (changedPaths.length) {
-		if (before.topologyFingerprint !== after.topologyFingerprint) throw new Error("工具写入期间工作区拓扑发生变化");
+		if (before.topologyFingerprint !== after.topologyFingerprint) throw new WriteProofError("topology_changed");
 		const files = before.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY;
 		const scope = new Set(changedPaths);
 		const [left, right] = await Promise.all([readLeafEntries(store, before, scope), readLeafEntries(store, after, scope)]);
 		for (const path of changedPaths) {
 			const write = run.files.get(path)!;
-			if (!left.has(path) && !right.has(path)) throw new Error(`不能证明文件在快照可见范围内：${path}`);
+			if (!left.has(path) && !right.has(path)) throw new WriteProofError("path_not_visible", [path]);
 			if (!matches(write.before, left.get(path)?.entry, files)) beforeFix.set(path, write.before);
 			if (!matches(write.after, right.get(path)?.entry, files)) afterFix.set(path, write.after);
 		}
-		if (run.opaque && (beforeFix.size || afterFix.size)) throw new Error("不明工具与另一写入版本交错");
+		if (run.opaque && (beforeFix.size || afterFix.size)) throw new WriteProofError("interleaved_writes", [...new Set([...beforeFix.keys(), ...afterFix.keys()])]);
 		await ownership.claim();
 	}
 	return {

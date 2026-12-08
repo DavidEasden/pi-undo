@@ -412,7 +412,7 @@ describe("UndoController", () => {
 			captures: [captureDiagnostic],
 			timings: expect.arrayContaining([expect.objectContaining({ phase: "settled.capture" })]),
 		});
-		expect(onSettlement).toHaveBeenCalledWith(result.settlement);
+		expect(onSettlement).toHaveBeenCalledWith(result.settlement, undefined);
 		const repeated = await controller.undo();
 		expect(repeated.settlement).toEqual(result.settlement);
 		expect(navigate).not.toHaveBeenCalled();

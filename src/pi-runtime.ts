@@ -43,6 +43,7 @@ import { WorkspaceLock } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites } from "./session-file-writes.ts";
 import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
+import { WriteProofError } from "./write-proof-error.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, runWithOperationContext, withRecoveryBudget, type ProcessDiagnostic } from "./operation-context.ts";
 
@@ -377,7 +378,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const run = await writes.take();
 			// 能证明工具确实改过本目录，但硬链接可能也是旧事务的隔离材料：保护目录，不为它造可重放的检查点。
 			if (run?.aliasedWrite) {
-				try { await ownership.claim(); } catch { run.failure = "无法发布已修改目录的归属"; }
+				try { await ownership.claim(); } catch { run.failure ??= new WriteProofError("ownership_claim_failed"); }
 			}
 			return run;
 		},
@@ -550,9 +551,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				operationTimings: result.timings ?? [], settlement: result.settlement ?? null, processes: diagnostics,
 			});
 		},
-		onSettlement: async (settlement: SettlementDiagnostic) => {
+		onSettlement: async (settlement: SettlementDiagnostic, writeProofNotice) => {
 			if (settlement.outcome === "failed" && settlement.failureStage === "settled.writeProof") {
-				context.ui.notify("本轮有无法确认写入归属的文件变化，已暂停 /undo 和 /redo；未修改文件，下一轮成功后从新起点记录。", "warning");
+				const detail = writeProofNotice ? `：${writeProofNotice}` : "";
+				context.ui.notify(`本轮无法确认文件写入归属${detail}。已暂停 /undo 和 /redo；pi-undo 未回滚文件，下一轮成功后从新起点记录。`, "warning");
 			}
 			if (settlement.outcome === "ok" && settlement.skippedNestedPaths !== undefined) {
 				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销`, "info");

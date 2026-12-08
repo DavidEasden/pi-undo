@@ -341,6 +341,14 @@ When `recovery_required` appears, first back up the workspace and Pi session JSO
 
 A transaction directory may contain `descriptor.json`, `restore-plan.json`, `state.json`, `mutations.jsonl`, `durable-pack-v1.bin`, and a native helper request. Do not delete `.pi-undo` without a backup: unresolved packs or quarantine artifacts may be the only surviving copy of a file version.
 
+### 提示“无法确认文件写入归属”（`history_paused`）
+
+这不是回滚失败：文件保持现状，pi-undo 没有把本轮记为可撤销的检查点，也不会跳过去撤上一轮。提示中的路径是**观察到的变化，不是对写入者的认定**。例如，运行导出脚本期间报告、PDF 和 Office 锁文件都可能变化；即使只开了一个 Pi 窗口，也不能从两份快照判断是脚本、Word 还是其他进程写的。
+
+- 希望撤回源码或文本改动时，用内置 `edit` / `write`，不要改用 Shell 重定向或原地格式化脚本。若提示同一文件有并行写入，改为串行。
+- 只对**不用撤销**的临时文件和生成物设置忽略规则，例如在项目的 `.gitignore` 中加入 `~$*.docx`，把可重新生成的 PDF 输出到单独的忽略目录。不要忽略需要保护的报告正文；默认 Git 后端也不会因为新加规则而排除已经跟踪的文件。如果报告本身是交付物，运行生成器或用外部应用修改前先提交或备份。
+- 已暂停的轮次不能靠 `/undo-recover` 补出写入凭据；下一轮成功后从新起点记录。排查时看 `<sessionDir>/.pi-undo/diagnostics/<sessionId>-settlement-diagnostic.json` 的 `settlement.failureStage` 和 `failureCode`。`settled.writeProof` 下的 `unattributed_paths` 表示有变化没有写入回执；当次提示最多列出三个相对路径，诊断文件不保存这些路径或工具参数。
+
 ### Troubleshooting `recovery_required`
 
 先运行 `/undo-recover`。它会等待旧 runtime 安全结束，在 workspace 独占锁内处理可恢复的遗留事务，并重新建立当前 runtime。若仍报告真实冲突，再停止可能写入同一工作区的其他 Pi 实例、编辑器、formatter 和 watcher，保留诊断及恢复材料。不要直接删除 `.pi-undo`：这既不能清除现有内存锁，也可能丢失唯一的文件恢复副本。

@@ -19,6 +19,7 @@ import type {
 } from "./model.ts";
 import type { RunWrites } from "./session-file-writes.ts";
 import { WriteConflict } from "./write-checkpoint.ts";
+import { WriteProofError } from "./write-proof-error.ts";
 import type { RestorePlan, RestoreResult } from "./restore-engine.ts";
 import type { CaptureDiagnostic } from "./snapshot-store.ts";
 
@@ -121,7 +122,8 @@ export interface ControllerDependencies {
 	readonly onOperationStart?: (opId: string) => void;
 	readonly onProcess?: (diagnostic: ProcessDiagnostic) => void;
 	readonly onOperationEnd?: (opId: string, result: OperationResult) => Promise<void>;
-	readonly onSettlement?: (diagnostic: SettlementDiagnostic) => void | Promise<void>;
+	/** 第二个参数只供当次界面提示，不进入持久诊断或历史记录。 */
+	readonly onSettlement?: (diagnostic: SettlementDiagnostic, writeProofNotice?: string) => void | Promise<void>;
 }
 
 export interface SettledChangeCursor {
@@ -838,6 +840,7 @@ export class UndoControllerImpl implements UndoController {
 		};
 		const startedAt = performance.now();
 		let failureStage = "settled.capture";
+		let writeProofNotice: string | undefined;
 		let failureName: string | undefined;
 		let failureCode: string | undefined;
 		let changedFiles: number | undefined;
@@ -889,7 +892,7 @@ export class UndoControllerImpl implements UndoController {
 			let changedPaths: readonly string[] = [];
 			let pendingTopologyFingerprint: string | undefined;
 			let checkpointBefore = staged.before;
-			if (toolWrites?.failure !== undefined) { failureStage = "settled.writeProof"; throw new Error(toolWrites.failure); }
+			if (toolWrites?.failure !== undefined) { failureStage = "settled.writeProof"; throw toolWrites.failure; }
 			if ((toolWrites !== undefined && !toolWrites.opaque && toolWrites.files.size === 0) ||
 				(probe?.trusted === true && probe.files.length === 0 && probe.directories.length === 0)) {
 				// 事件覆盖证明自输入基线以来没有工作区变化：before 就是 after，无需全量 hash。
@@ -935,7 +938,7 @@ export class UndoControllerImpl implements UndoController {
 			if (toolWrites?.versionsReady !== undefined) {
 				failureStage = "settled.writeProof";
 				await toolWrites.versionsReady;
-				if (toolWrites.failure !== undefined) throw new Error(toolWrites.failure);
+				if (toolWrites.failure !== undefined) throw toolWrites.failure;
 			}
 			changedFiles = changedPaths.length;
 			const endLeafId = this.dependencies.getLogicalLeafId() ?? staged.startEntryId;
@@ -960,6 +963,7 @@ export class UndoControllerImpl implements UndoController {
 			const candidate = error as { name?: unknown; code?: unknown };
 			failureName = safeDiagnosticLabel(candidate.name) ?? "Error";
 			failureCode = safeDiagnosticLabel(candidate.code);
+			if (failureStage === "settled.writeProof" && error instanceof WriteProofError) writeProofNotice = error.message;
 			this.recordUnsafeExit(error);
 			await this.pauseHistory("settled_capture_failed");
 		} finally {
@@ -976,7 +980,7 @@ export class UndoControllerImpl implements UndoController {
 			if (run !== undefined) run.settlement = diagnostic;
 			this.lastSettlementDiagnostic = diagnostic;
 			try {
-				const report = this.dependencies.onSettlement?.(diagnostic);
+				const report = this.dependencies.onSettlement?.(diagnostic, writeProofNotice);
 				if (report !== undefined) {
 					const task = Promise.resolve(report).catch(() => {});
 					this.backgroundTasks.add(task);

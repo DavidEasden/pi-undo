@@ -5,6 +5,7 @@ import { canonicalJson, checksum } from "./encoding.ts";
 import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
 import type { PathVersion, SnapshotManifest } from "./model.ts";
 import { assertNoSymlinkEscape } from "./path-safety.ts";
+import { WriteProofError } from "./write-proof-error.ts";
 import type { WorkspaceLockLease } from "./workspace-lock.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 
@@ -17,7 +18,7 @@ export interface RunWrites {
 	versionsReady?: Promise<void>;
 	opaque: boolean;
 	aliasedWrite?: boolean;
-	failure?: string;
+	failure?: WriteProofError;
 }
 interface Call { readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer }
 const READ_ONLY = new Set(["read", "ls", "grep", "find"]);
@@ -65,7 +66,7 @@ export class SessionFileWrites {
 		});
 		if (leaf === undefined) return null;
 		const binding = `${leaf.stat.dev}:${leaf.stat.ino}:${leaf.stat.birthtimeNs}`;
-		if (call.binding !== undefined && call.binding !== binding) throw new Error("工具执行期间文件被替换");
+		if (call.binding !== undefined && call.binding !== binding) throw new WriteProofError("file_replaced", [path]);
 		call.binding = binding;
 		if (leaf.stat.nlink !== 1n) call.aliased = true;
 		const bits = Number(leaf.stat.mode & 0o7777n);
@@ -77,7 +78,7 @@ export class SessionFileWrites {
 		if (!this.enabled || (builtin && READ_ONLY.has(event.toolName))) return;
 		const run = this.run ?? { files: new Map(), versions: new Map(), opaque: false } as RunWrites;
 		if (this.calls.has(event.toolCallId)) {
-			run.failure = "工具调用标识重复";
+			run.failure ??= new WriteProofError("duplicate_tool_call");
 			return { block: true, reason: "pi-undo：重复的工具调用标识" };
 		}
 		const call: Call = { run };
@@ -118,7 +119,9 @@ export class SessionFileWrites {
 					readFile: async (absolute) => { await read(absolute); if (!call.before) throw new Error("编辑文件缺失"); return call.before.bytes; },
 				} }).execute(event.toolCallId, event.input as EditToolInput);
 			}
-			if ([...this.calls.values()].some((other) => other !== call && other.path === call.path)) run.failure = "并行批次同时修改同一文件";
+			if ([...this.calls.values()].some((other) => other !== call && other.path === call.path)) {
+				run.failure ??= new WriteProofError("overlapping_writes", call.path ? [call.path] : []);
+			}
 			this.retained += (call.before?.bytes.length ?? 0) + (call.expected?.length ?? 0);
 		} catch { await this.observeOpaque(run); }
 	}
@@ -130,17 +133,17 @@ export class SessionFileWrites {
 			const { path, before, run } = call;
 			if (path === undefined || before === undefined) return;
 			const live = await this.observe(path, call, 0);
-			if (call.input !== checksum(canonicalJson(event.input))) throw new Error("工具参数在执行前发生变化");
+			if (call.input !== checksum(canonicalJson(event.input))) throw new WriteProofError("input_changed", [path]);
 			if (sameImage(live, before)) return;
-			if (live === null || !call.expected?.equals(live.bytes) || (before !== null && live.mode !== before.mode)) throw new Error("工具结果与现场不一致");
-			if (call.aliased) { run.aliasedWrite = true; throw new Error("文件具有其他硬链接，不能仅撤回其中一个名字"); }
+			if (live === null || !call.expected?.equals(live.bytes) || (before !== null && live.mode !== before.mode)) throw new WriteProofError("receipt_mismatch", [path]);
+			if (call.aliased) { run.aliasedWrite = true; throw new WriteProofError("hardlinked_file", [path]); }
 			const previous = run.files.get(path);
-			if (previous && !sameImage(previous.after, before)) throw new Error("本轮两次写入之间存在其他版本");
+			if (previous && !sameImage(previous.after, before)) throw new WriteProofError("interleaved_writes", [path]);
 			const after = { mode: live.mode, bytes: call.expected };
 			run.files.set(path, { before: previous ? previous.before : before, after });
 			this.batch.push({ path, run, before, after });
 		} catch (error) {
-			call.run.failure = error instanceof Error ? error.message : "工具写入无法核验";
+			call.run.failure ??= error instanceof WriteProofError ? error : new WriteProofError("file_observation_failed", call.path ? [call.path] : []);
 			if (call.path) this.unknownPaths.add(call.path);
 		} finally { await this.releaseCall(event.toolCallId); }
 	}
@@ -154,7 +157,7 @@ export class SessionFileWrites {
 				throw new Error("工具缺少结果回执");
 			}
 		} catch {
-			call.run.failure = "没有结果回执且不能证明文件未变";
+			call.run.failure ??= new WriteProofError("missing_tool_result", call.path ? [call.path] : []);
 			if (call.path) this.unknownPaths.add(call.path);
 		} finally { await this.releaseCall(id); }
 	}
@@ -171,7 +174,7 @@ export class SessionFileWrites {
 			batch.some((b) => dirname(b.path) !== dirname(batch[0]!.path))) {
 			// 只放行模型；下一批工具以及其他窗口仍须取得同一把栅栏，不能越过本批版本发布。
 			const ready = this.recordBatch(batch).finally(async () => { await (await lease)?.release(); })
-				.catch(() => { run.failure = "不能持久化窗口写入凭据或释放写入锁"; });
+				.catch(() => { run.failure ??= new WriteProofError("version_record_failed"); });
 			this.draining.add(ready);
 			run.versionsReady = ready;
 			void ready.then(() => this.draining.delete(ready));
@@ -186,26 +189,42 @@ export class SessionFileWrites {
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
 					for (const run of opaque) {
-						if (unknown.size) run.failure = "工具执行期间出现没有写入凭据的路径";
+						if (unknown.size) run.failure ??= new WriteProofError("unattributed_paths", [...unknown]);
 						else if (delta.length) run.opaque = true;
 					}
-				} catch { for (const run of opaque) run.failure = "无法核验不明工具的文件变化"; }
+				} catch { for (const run of opaque) run.failure ??= new WriteProofError("opaque_capture_failed"); }
 			}
 			if (unknown.size) await this.ownership.versions.invalidate([...unknown]);
 			await this.recordBatch(batch);
 		} catch (error) {
-			for (const { run } of batch) run.failure = "不能持久化窗口写入凭据";
+			for (const { run } of batch) run.failure ??= new WriteProofError("version_record_failed");
 			throw error;
 		} finally { await (await lease)?.release(); }
 	}
 
 	private async recordBatch(batch: typeof this.batch): Promise<void> {
+		// 外层工具未结束时，串行子调用的回执会积在同一批。版本索引按路径返回结果；
+		// 遇到重复路径就先发布前一段，不能拿最后一次写入的版本头核验所有回执。
+		const seen = new Set<string>();
+		let start = 0;
+		for (let i = 0; i < batch.length; i++) {
+			const path = batch[i]!.path;
+			if (seen.has(path)) {
+				await this.recordDistinctPaths(batch.slice(start, i));
+				start = i; seen.clear();
+			}
+			seen.add(path);
+		}
+		await this.recordDistinctPaths(start === 0 ? batch : batch.slice(start));
+	}
+
+	private async recordDistinctPaths(batch: typeof this.batch): Promise<void> {
 		const versions = await this.ownership.versions.record(batch.map((b) => ({ ...b,
 			collapse: sameImage(b.run.files.get(b.path)!.before, b.after) ? b.run.versions.get(b.path) : undefined,
 		})));
 		for (const { path, run } of batch) {
 			const v = versions.get(path)!, old = run.versions.get(path);
-			if (old !== undefined && old.after !== v.before) run.failure = "本轮写入之间出现其他窗口的文件版本";
+			if (old !== undefined && old.after !== v.before) run.failure ??= new WriteProofError("interleaved_writes", [path]);
 			run.versions.set(path, old ? { ...v, before: old.before } : v);
 		}
 	}
@@ -213,7 +232,7 @@ export class SessionFileWrites {
 	async take(): Promise<RunWrites | undefined> {
 		const run = this.run;
 		// agent_settled 保证执行已结束，收走嵌套调用因拦截而缺失的生命周期末端。
-		for (const id of [...this.calls.keys()]) await this.end(id).catch(() => { if (run) run.failure = "工具批次未安全结束"; });
+		for (const id of [...this.calls.keys()]) await this.end(id).catch(() => { if (run) run.failure ??= new WriteProofError("version_record_failed"); });
 		this.run = undefined;
 		this.retained = 0;
 		return run;

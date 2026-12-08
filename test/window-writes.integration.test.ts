@@ -380,13 +380,74 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
-	it("不能用 shell 的全目录差异猜测写入者", async () => {
+	it("嵌套工具在同一批次串行改写同一文件，保留首尾版本和原窗口的撤销顺序", async () => {
 		const t = await setup(backend);
 		try {
+			const a = await t.open(); await write(a, "A", "甲");
+			const b = await t.open(t.workspace, undefined, (pi) => pi.registerTool({ ...createWriteToolDefinition(t.workspace),
+				name: "bash",
+				execute: async (_id, { path, content }, _signal, _update, ctx) => {
+					for (const value of ["中间版本", content]) {
+						const result = await ctx.executeTool("write", { path, content: value });
+						if (result.isError) throw new Error("嵌套写入失败");
+					}
+					return { content: [{ type: "text", text: "完成" }], details: undefined };
+				},
+			}));
+			await call(b, "bash", { path: "A", content: "甲" });
+			expect(paths(b)).toEqual([]);
+			await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			await a.session.prompt("/redo"); expect(await t.disk("A")).toBe("甲");
+			await call(b, "bash", { path: "A", content: "乙" });
+			expect(await t.disk("A")).toBe("乙");
+			expect(paths(b)).toEqual(["A"]); await refuses(a, "undo", "write_conflict");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("甲");
+			await b.session.prompt("/redo"); expect(await t.disk("A")).toBe("乙");
+		} finally { await t.dispose(); }
+	});
+
+	it("同一批次并行改写同一文件仍暂停，不能当作串行回执", async () => {
+		const t = await setup(backend);
+		try {
+			const h = await t.open();
+			h.faux.setResponses([fauxAssistantMessage(["甲", "乙"].map((content) =>
+				fauxToolCall("write", { path: "A", content })), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+			await h.session.prompt("同时修改同一文件");
+			const live = await t.disk("A"); expect(["甲", "乙"]).toContain(live);
+			await refuses(h, "undo", "history_paused"); expect(await t.disk("A")).toBe(live);
+		} finally { await t.dispose(); }
+	});
+
+	it("Shell 写入可见产物仍暂停；本地提示指出路径，持久诊断不保存路径或命令", async () => {
+		const t = await setup(backend);
+		try {
+			await writeFile(join(t.workspace, "~$报告.docx"), "锁文件");
 			const h = await t.open(); await write(h, "A", "甲");
-			await call(h, "bash", { command: "printf 'shell' > B" });
-			expect(await t.disk("B")).toBe("shell");
-			await refuses(h, "undo", "history_paused"); expect(await t.disk("A")).toBe("甲");
+			await call(h, "bash", { command: "rm '~$报告.docx' && printf '私有正文' > 报告.docx && printf '导出' > 报告.pdf" });
+			const warning = h.notices.filter((n) => n.type === "warning").at(-1)?.text;
+			for (const path of ["~$报告.docx", "报告.docx", "报告.pdf"]) expect(warning).toContain(path);
+			expect(warning).not.toContain("私有正文");
+			await refuses(h, "undo", "history_paused"); await refuses(h, "redo", "history_paused");
+			expect(await Promise.all([t.disk("A"), t.disk("报告.docx"), t.disk("报告.pdf")])).toEqual(["甲", "私有正文", "导出"]);
+			const diagnosticPath = join(t.sessionDir, ".pi-undo", "diagnostics", `${h.session.sessionManager.getSessionId()}-settlement-diagnostic.json`);
+			await vi.waitFor(async () => {
+				const json = await readFile(diagnosticPath, "utf8");
+				expect(JSON.parse(json).settlement).toMatchObject({ failureStage: "settled.writeProof", failureCode: "unattributed_paths" });
+				expect(json).not.toMatch(/报告|私有正文|printf/);
+			});
+		} finally { await t.dispose(); }
+	});
+
+	it("Shell 只生成已忽略的锁文件和导出物时不截断历史", async () => {
+		const t = await setup(backend);
+		try {
+			await writeFile(join(t.workspace, ".gitignore"), "~$*.docx\n导出/\n");
+			const h = await t.open(); await write(h, "A", "甲");
+			await call(h, "bash", { command: "mkdir -p 导出 && printf '导出' > 导出/报告.pdf && printf '锁' > '~$报告.docx'" });
+			expect(paths(h)).toEqual([]);
+			await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("甲");
+			await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			expect(await t.disk("导出/报告.pdf")).toBe("导出");
 		} finally { await t.dispose(); }
 	});
 });
