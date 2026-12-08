@@ -4,6 +4,8 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileVersions } from "../src/file-versions.ts";
+import { MAX_MANUAL_PATHS } from "../src/model.ts";
+import { createGitRepo, runGit } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, setUpRun, type SdkHarness, type SdkHarnessOptions } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
@@ -214,6 +216,84 @@ describe.each(["files", "git"])("告警后手动补点 / %s", (backend) => {
 			expect(await t.disk("alias")).toBe("1"); expect(await t.disk("sub/C")).toBe("2"); expect(await t.disk("ignored")).toBe("3");
 		} finally { await t.dispose(); }
 	});
+});
+
+it("临时工作树的检出与清理不挤占主目录合并文件的补记名额", async () => {
+	const t = await setup("git"), child = ".worktrees/simulation-cancel";
+	try {
+		await createGitRepo(t.workspace);
+		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		await mkdir(join(t.workspace, "samples"));
+		await Promise.all(Array.from({ length: MAX_MANUAL_PATHS + 1 }, (_, i) => writeFile(join(t.workspace, "samples", `${i}.txt`), "样本")));
+		await runGit(t.workspace, ["add", "--", ".gitignore", "samples"]);
+		await runGit(t.workspace, ["commit", "-m", "准备工作树样本"]);
+		const first = "printf first > side.txt", merge = "git merge --ff-only feature";
+		let h = await t.open(undefined, t.workspace, { additionalExtensions: [(pi) => pi.on("tool_result", async (e) => {
+			if (e.toolName !== "bash") return;
+			if (e.input.command === first) await writeFile(join(t.workspace, "side.txt"), "栅栏外手改");
+			if (e.input.command === merge) await writeFile(join(t.workspace, "个人笔记"), "保留");
+		})] });
+		const bash = (command: string) => fauxToolCall("bash", { command });
+		h.faux.setResponses([
+			bash(`git worktree add -b feature ${child}`), bash(first),
+			fauxToolCall("write", { path: `${child}/README.md`, content: "合并结果\n" }),
+			bash(`git -C ${child} commit -am '修改说明' && cp -R ${child}/samples ${child}/generated`),
+			bash(merge),
+			bash(`git worktree remove --force ${child}`), bash("printf second > side.txt"),
+		].map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+		await h.session.prompt("在工作树开发，测试后合并并清理");
+		expect(await t.disk("README.md")).toBe("合并结果\n");
+		const head = await runGit(t.workspace, ["rev-parse", "HEAD"]);
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
+		expect(h.notices.at(-1)?.text).toContain("1 个可核验文件");
+		const p = await preview(h);
+		expect(p.files).toEqual([{ path: "README.md", status: "修改" }]);
+		await h.session.prompt(`/undo-checkpoint ${p.id} 1`);
+		h = await t.reopen(h);
+		await h.session.prompt("/undo"); expect(await t.disk("README.md")).toBe("fixture\n");
+		await h.session.prompt("/redo"); expect(await t.disk("README.md")).toBe("合并结果\n");
+		expect(await t.disk("个人笔记")).toBe("保留"); expect(await t.disk("side.txt")).toBe("second");
+		await expect(t.disk(`${child}/README.md`)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await runGit(t.workspace, ["rev-parse", "HEAD"])).toBe(head);
+	} finally { await t.dispose(); }
+});
+
+it("在已建好的工作树中独立启动会话，两轮文件写入可自动撤销、重做", async () => {
+	const t = await setup("git"), child = ".worktrees/dev";
+	try {
+		await createGitRepo(t.workspace);
+		await runGit(t.workspace, ["worktree", "add", "--detach", child]);
+		const h = await t.open(undefined, join(t.workspace, child)), path = `${child}/README.md`;
+		await write(h, "README.md", "第一版"); await write(h, "README.md", "第二版");
+		expect(h.runtime().controller.history()).toEqual({ undoCount: 2, redoCount: 0, locked: false });
+		await h.session.prompt("/undo"); expect(await t.disk(path)).toBe("第一版");
+		await h.session.prompt("/undo"); expect(await t.disk(path)).toBe("fixture\n");
+		await h.session.prompt("/redo"); await h.session.prompt("/redo"); expect(await t.disk(path)).toBe("第二版");
+		expect(await t.disk("README.md")).toBe("fixture\n");
+	} finally { await t.dispose(); }
+});
+
+it("同名普通目录超出补记上限，仍不提供被截断的候选列表", async () => {
+	const t = await setup("git");
+	try {
+		const h = await t.open();
+		await shell(h, `mkdir -p .worktrees/example && cd .worktrees/example && i=0; while [ "$i" -le ${MAX_MANUAL_PATHS} ]; do printf x > "$i.txt"; i=$((i+1)); done`);
+		expect(await t.disk(`.worktrees/example/${MAX_MANUAL_PATHS}.txt`)).toBe("x");
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
+		expect(h.runtime().controller.manualPreview!()).toBeUndefined();
+	} finally { await t.dispose(); }
+});
+
+it("轮后仍存在新增子根时不跨拓扑补记主目录文件", async () => {
+	const t = await setup("git");
+	try {
+		await createGitRepo(t.workspace);
+		const h = await t.open();
+		await shell(h, "git worktree add --detach child && printf changed > README.md");
+		expect(await t.disk("README.md")).toBe("changed");
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
+		expect(h.runtime().controller.manualPreview!()).toBeUndefined();
+	} finally { await t.dispose(); }
 });
 
 it("交互命令可在看完候选后取消，再按序号补记，不要求预先建点", async () => {

@@ -3,7 +3,7 @@ import { lstat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { readScopedEntries } from "./diff-view.ts";
-import { checksum } from "./encoding.ts";
+import { checksum, standaloneRootChanges } from "./encoding.ts";
 import { FILES_IGNORE_POLICY, MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
 import { allCompleted, checkOperation } from "./operation-context.ts";
 import { assertNoSymlinkParents, sortedPathOverlaps } from "./path-safety.ts";
@@ -42,11 +42,20 @@ async function fileStamp(workspace: string, path: string, present: boolean): Pro
 	return `${directory}/${file.dev}:${file.ino}:${file.birthtimeNs}:${file.mode}:${file.size}:${file.ctimeNs}:${file.mtimeNs}`;
 }
 
+/** 只允许跨过栅栏内已观察且排除的独立子根变化；仍逐文件核验两份完整快照。 */
+export async function manualObservationConflicts(restore: RestoreEngine, a: SnapshotManifest, b: SnapshotManifest,
+	paths: readonly string[], excluded: readonly string[]): Promise<readonly string[]> {
+	const changes = standaloneRootChanges(a, b);
+	if (!changes || changes.some((r) => !excluded.includes(r)) || paths.some((p) => sortedPathOverlaps(excluded, p))) return paths;
+	return restore.manifestConflicts(a, b, paths);
+}
+
 export async function freezeManualDraft(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
 	before: SnapshotManifest, after: SnapshotManifest, run: RunWrites): Promise<ManualDraft | undefined> {
 	if (!run.witnesses?.size || run.failure?.code !== "unattributed_paths" || before.coverage !== "complete" ||
 		after.coverage !== "complete" || before.topologyFingerprint !== after.topologyFingerprint) return;
-	const paths = [...new Set([...run.witnesses.keys(), ...run.files.keys()])].sort();
+	const excluded = run.manualExcludedRoots ?? [];
+	const paths = [...new Set([...run.witnesses.keys(), ...run.files.keys()])].filter((p) => !sortedPathOverlaps(excluded, p)).sort();
 	if (paths.length > MAX_MANUAL_PATHS) return;
 	const owned = await ownership.ownedPaths(paths), scope = new Set(owned);
 	const ignored = [...before.roots, ...after.roots].flatMap((r) => r.ignoredPresentPaths.map((p) =>
@@ -64,8 +73,7 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 		}
 		for (const [id, group] of groups) {
 			const observation = await store.loadManifest(id, { immutable: true });
-			const conflicts = observation.topologyFingerprint === reference.topologyFingerprint
-				? await restore.manifestConflicts(reference, observation, group) : group;
+			const conflicts = await manualObservationConflicts(restore, reference, observation, group, excluded);
 			for (const path of conflicts) allowed.delete(path);
 		}
 	}

@@ -44,7 +44,7 @@ import { WorkspaceLock } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites } from "./session-file-writes.ts";
 import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
-import { admitManualFiles, freezeManualDraft } from "./manual-checkpoint.ts";
+import { admitManualFiles, freezeManualDraft, manualObservationConflicts } from "./manual-checkpoint.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, runWithOperationContext, withRecoveryBudget, type ProcessDiagnostic } from "./operation-context.ts";
@@ -91,9 +91,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		? new FilesystemSnapshotStore(privateRoot, discovery)
 		: new SnapshotStore({ storeRoot: privateRoot, discovery });
 	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, () => capture(),
-		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths) => {
+		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths, excluded) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
-			return left.topologyFingerprint === right.topologyFingerprint ? restore.manifestConflicts(left, right, paths) : paths;
+			return manualObservationConflicts(restore, left, right, paths, excluded);
 		}, (signal) => controller!.beforeFileTool(signal));
 	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
@@ -585,8 +585,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		onSettlement: async (settlement: SettlementDiagnostic, writeProofNotice) => {
 			if (settlement.outcome === "failed" && settlement.failureStage === "settled.writeProof") {
 				const detail = writeProofNotice ? `：${writeProofNotice}` : "";
-				const hint = controller?.manualPreview()
-					? "发下一条消息前，可运行 /undo-checkpoint 选择文件补记本轮；若直接继续，下一轮成功后从新起点记录。"
+				const preview = controller?.manualPreview();
+				const hint = preview
+					? `发下一条消息前，可运行 /undo-checkpoint 从 ${preview.files.length} 个可核验文件中选择补记；若直接继续，下一轮成功后从新起点记录。`
 					: "下一轮成功后从新起点记录。";
 				context.ui.notify(`本轮无法确认文件写入归属${detail}。已暂停 /undo 和 /redo；pi-undo 未回滚文件。${hint}`, "warning");
 			}

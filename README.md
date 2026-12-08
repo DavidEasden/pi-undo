@@ -362,6 +362,8 @@ A transaction directory may contain `descriptor.json`, `restore-plan.json`, `sta
 这不是回滚失败：文件保持现状，pi-undo 没有把本轮记为可撤销的检查点，也不会跳过去撤上一轮。提示中的路径是**观察到的变化，不是对写入者的认定**。例如，运行导出脚本期间报告、PDF 和 Office 锁文件都可能变化；即使只开了一个 Pi 窗口，也不能从两份快照判断是脚本、Word 还是其他进程写的。
 
 - 希望撤回源码或文本改动时，用内置 `edit` / `write`，不要改用 Shell 重定向或原地格式化脚本。若提示同一文件有并行写入，改为串行。
+- **使用 Git worktree 时**：要自动撤销开发中的文件，先在会话外建好工作树，再进入该目录启动 Pi，用内置工具修改。需要使用该会话的 `/undo` 或 `/redo` 时保留工作树；合并和清理放在开发完成之后。
+- 如果在**主目录的一轮对话内**创建工作树、合并并移除，Git 后端会发现嵌套仓库，即便主仓的 `.gitignore` 已包含 `.worktrees/`。告警列出的上千项可能来自整份检出；它们不等于合并改动，也不占主目录的补记名额。Shell 合并本身没有文件回执，仍不会自动生成撤销点。若首尾仓库结构一致且合并文件通过核验，按告警运行 `/undo-checkpoint`，只选择要撤回的主目录文件。撤销只恢复所选文件，不回退 Git 提交或重建临时工作树。
 - 只对**不用撤销**的临时文件和生成物设置忽略规则，例如在项目的 `.gitignore` 中加入 `~$*.docx`，把可重新生成的 PDF 输出到单独的忽略目录。不要忽略需要保护的报告正文；默认 Git 后端也不会因为新加规则而排除已经跟踪的文件。如果报告本身是交付物，运行生成器或用外部应用修改前先提交或备份。
 - 告警提示可以补记时，运行 `/undo-checkpoint` 查看并选择文件；也可直接继续，下一轮成功后从新起点记录。`/undo-recover` 用于恢复事务，不会补造写入凭据。排查时看 `<sessionDir>/.pi-undo/diagnostics/<sessionId>-settlement-diagnostic.json` 的 `settlement.failureStage` 和 `failureCode`。`settled.writeProof` 下的 `unattributed_paths` 表示有变化没有写入回执；当次提示最多列出三个相对路径，诊断文件不保存这些路径或工具参数。
 

@@ -126,9 +126,10 @@ export class FileVersions {
 	}
 
 	/** 不明工具的变动不能获得撤销权，也不能让旧所有者借同内容复现而重新获权。 */
-	async invalidate(paths: readonly string[], witness = false) {
+	async invalidate(paths: readonly string[], candidates?: ReadonlySet<string>) {
 		const heads = new Map<string, { previous?: string; invalid: string }>();
 		await this.visit(paths.map((path) => ({ path })), (v, head) => {
+			const witness = candidates?.has(v.path);
 			if (!head && !witness) return undefined;
 			const invalid = token(checksum(randomUUID()));
 			if (witness) heads.set(v.path, { previous: head, invalid });

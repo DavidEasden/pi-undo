@@ -98,6 +98,18 @@ export function topologyFingerprint(
 	})) as TopologyFingerprint;
 }
 
+/** 补记可排除工具窗口中新建或移除的独立子根；既有根身份、子模块或覆盖范围变化都不能这样解释。 */
+export function standaloneRootChanges(left: SnapshotManifest, right: SnapshotManifest): readonly string[] | undefined {
+	if (left.workspaceIdentity !== right.workspaceIdentity || left.coverage !== "complete" || right.coverage !== "complete") return;
+	if (left.topologyFingerprint === right.topologyFingerprint) return [];
+	const a = new Set(left.roots.map((r) => r.relativeRoot)), b = new Set(right.roots.map((r) => r.relativeRoot));
+	const changes = [...left.roots.filter((r) => !b.has(r.relativeRoot)), ...right.roots.filter((r) => !a.has(r.relativeRoot))];
+	if (changes.some((r) => r.parentRoot === null || r.state !== "active" || r.gitlinkOid !== undefined) ||
+		topologyFingerprint(left.workspaceIdentity, left.roots.filter((r) => b.has(r.relativeRoot))) !==
+		topologyFingerprint(right.workspaceIdentity, right.roots.filter((r) => a.has(r.relativeRoot)))) return;
+	return changes.map((r) => r.relativeRoot).sort();
+}
+
 export function assertManifest(value: unknown): SnapshotManifest {
 	const record = assertRecord(value, "invalid_manifest", "manifest 必须是对象");
 	assertSchemaVersion(record, "manifest");

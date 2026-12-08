@@ -6,6 +6,7 @@ import {
 	canonicalJson,
 	checksum,
 	sameWorkspaceSnapshot,
+	standaloneRootChanges,
 	topologyFingerprint,
 } from "../src/encoding.ts";
 import type {
@@ -247,6 +248,18 @@ describe("canonicalJson", () => {
 			.not.toBe(topologyFingerprint("workspace-1", roots));
 	});
 
+});
+
+it("只允许完整快照中独立子根的增删参与补记路径筛选", () => {
+	const both = manifest(), [outer, child] = both.roots, single = manifest({ roots: [outer!] });
+	expect(standaloneRootChanges(single, both)).toEqual([child!.relativeRoot]);
+	expect(standaloneRootChanges(both, single)).toEqual([child!.relativeRoot]);
+	for (const changed of [
+		manifest({ roots: [{ ...outer!, sourceIdentity: "其他仓库" }, child!] }),
+		manifest({ roots: [outer!, { ...child!, gitlinkOid: "1".repeat(40) }] }),
+		manifest({ roots: [outer!, { ...child!, state: "uninitialized" }] }),
+		manifest({ workspaceIdentity: "另一个工作区" }), manifest({ coverage: "paths:" + "1".repeat(64) }),
+	]) expect(standaloneRootChanges(single, changed)).toBeUndefined();
 });
 
 describe("assertManifest", () => {

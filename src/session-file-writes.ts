@@ -1,10 +1,10 @@
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { createEditTool, createWriteTool, type EditToolInput, type ToolCallEvent, type ToolResultEvent, type WriteToolInput } from "@earendil-works/pi-coding-agent";
 
-import { canonicalJson, checksum } from "./encoding.ts";
+import { canonicalJson, checksum, standaloneRootChanges } from "./encoding.ts";
 import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
 import { MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
-import { assertNoSymlinkEscape } from "./path-safety.ts";
+import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import type { WorkspaceLockLease } from "./workspace-lock.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
@@ -13,8 +13,10 @@ export interface FileImage { readonly bytes: Buffer; readonly mode: number }
 export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage }
 export interface OpaqueWitness { readonly before: ManifestId; readonly after: ManifestId; readonly head: string; readonly interrupted: boolean }
 export interface RunWrites {
-	/** 只记工具栅栏内观察到的不明差异；无凭据的快照差集不能由命令自行扩展。null 表示超限。 */
+	/** 只记工具栅栏内观察到的不明差异；null 表示无法安全保留补记候选。 */
 	witnesses?: Map<string, OpaqueWitness> | null;
+	/** 栅栏内曾增删的独立子根（排序）。整轮不认领与其重叠的路径，但仍使已有版本头失效。 */
+	manualExcludedRoots?: readonly string[];
 	readonly files: Map<string, ToolWrite>;
 	readonly versions: Map<string, PathVersion>;
 	/** 多目录批次已取完现场证据；刷盘和释放跨窗口栅栏都完成后才可发布检查点。 */
@@ -27,6 +29,27 @@ export interface RunWrites {
 function fail(run: RunWrites, error: WriteProofError): void {
 	if (!run.failure || run.failure.code === "unattributed_paths") run.failure = error;
 }
+function excludeUnstableRoots(run: RunWrites, changes: readonly string[] | undefined): void {
+	if (run.witnesses === null || changes?.length === 0) return;
+	if (!changes) { run.witnesses = null; return; }
+	const roots = [...new Set([...(run.manualExcludedRoots ?? []), ...changes])].sort();
+	if (roots.length > MAX_MANUAL_PATHS) { run.witnesses = null; return; }
+	run.manualExcludedRoots = roots;
+	if (run.witnesses) for (const path of run.witnesses.keys()) if (sortedPathOverlaps(roots, path)) run.witnesses.delete(path);
+}
+
+function manualCandidates(run: RunWrites, unknown: ReadonlySet<string>): Set<string> | undefined {
+	if (run.witnesses === null) return;
+	const excluded = run.manualExcludedRoots ?? [], candidates = new Set<string>();
+	let count = run.witnesses?.size ?? 0;
+	for (const path of unknown) {
+		if (sortedPathOverlaps(excluded, path)) continue;
+		if (!run.witnesses?.has(path) && ++count > MAX_MANUAL_PATHS) { run.witnesses = null; return; }
+		candidates.add(path);
+	}
+	return candidates;
+}
+
 interface Call { readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer }
 const READ_ONLY = new Set(["read", "ls", "grep", "find"]);
 const BYTE_LIMIT = 128 * 1024 * 1024;
@@ -51,7 +74,7 @@ export class SessionFileWrites {
 	constructor(private readonly ownership: WorkspaceOwnership, private readonly exactModes: boolean,
 		private readonly snapshot: () => Promise<SnapshotManifest>,
 		private readonly changed: (a: SnapshotManifest, b: SnapshotManifest) => Promise<readonly string[]>,
-		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[]) => Promise<readonly string[]>,
+		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[], excludedRoots: readonly string[]) => Promise<readonly string[]>,
 		private readonly beforeFileTool?: (signal?: AbortSignal) => Promise<void>) {}
 
 	private async observeOpaque(run: RunWrites) {
@@ -203,7 +226,9 @@ export class SessionFileWrites {
 					observation = { before: before.manifestId, after: after.manifestId };
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
+					const rootChanges = standaloneRootChanges(before, after);
 					for (const run of opaque) {
+						excludeUnstableRoots(run, rootChanges);
 						if (unknown.size) run.failure ??= new WriteProofError("unattributed_paths", [...unknown]);
 						else if (delta.length) run.opaque = true;
 					}
@@ -211,10 +236,9 @@ export class SessionFileWrites {
 			}
 			if (unknown.size) {
 				const owner = run && opaque.has(run) && run.failure?.code === "unattributed_paths" ? run : undefined;
-				if (owner && (unknown.size > MAX_MANUAL_PATHS || new Set([...(owner.witnesses?.keys() ?? []), ...unknown]).size > MAX_MANUAL_PATHS)) owner.witnesses = null;
-				const witness = owner !== undefined && owner.witnesses !== null && observation !== undefined;
-				const heads = await this.ownership.versions.invalidate([...unknown], witness);
-				if (witness && owner && observation) {
+				const candidates = owner && observation ? manualCandidates(owner, unknown) : undefined;
+				const heads = await this.ownership.versions.invalidate([...unknown], candidates);
+				if (heads.size && owner && observation) {
 					const records = owner.witnesses ??= new Map<string, OpaqueWitness>();
 					// 两批之间没有持栅栏。只比较首尾会吃掉另一窗口插入的版本；
 					// 版本头可识别同字节复现，快照比较可识别未登记的外部手改。
@@ -225,7 +249,7 @@ export class SessionFileWrites {
 						if (previous.interrupted || previous.head !== head.previous) { interrupted.add(path); continue; }
 						const group = gaps.get(previous.after) ?? []; group.push(path); gaps.set(previous.after, group);
 					}
-					for (const [id, paths] of gaps) for (const path of await this.compareGap(id, observation.before, paths)) interrupted.add(path);
+					for (const [id, paths] of gaps) for (const path of await this.compareGap(id, observation.before, paths, owner.manualExcludedRoots ?? [])) interrupted.add(path);
 					for (const [path, head] of heads) records.set(path, {
 						before: records.get(path)?.before ?? observation.before, after: observation.after, head: head.invalid, interrupted: interrupted.has(path),
 					});
