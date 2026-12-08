@@ -271,7 +271,7 @@ export interface SnapshotStoreOptions {
 
 export interface CaptureOptions {
 	readonly excludePaths?: readonly string[];
-	/** 文件后端已经固定全部工作区字节并复核目录；此后仅写私有对象，尚不能使用清单。 */
+	/** 所有工作区读取及复核已完成；此后仅处理固定的私有数据，清单尚不一定可用。 */
 	readonly onWorkspaceObserved?: () => void;
 	/**
 	 * 调用方刚完成 topology discovery 时跳过重复的入口校验；枚举或捕获结束后的校验仍然执行，
@@ -390,7 +390,7 @@ export class SnapshotStore {
 	 * 同是 Linux，本地 ext4 上 `ls-files --ignored` 约 25 ms（比分区快），Parallels FUSE 上
 	 * 却是 4,590 ms（比分区慢 20 倍）。因此初始猜测只看挂载类型，之后用采样结果收敛。
 	 */
-	private readonly ignoredProofCost = new Map<string, { partitionMs?: number; gitMs?: number }>();
+	private readonly ignoredProofCost = new Map<string, { partitionMs?: number; gitMs?: number; preferFreshNative?: boolean }>();
 	/** 仅供测试：固定证明路径，跳过自适应采样。 */
 	private readonly forcedIgnoredProofPath?: "git" | "partition";
 	/** check-ignore 探针结果缓存；同一进程内同一 cwd 只验证一次，失败不缓存。 */
@@ -640,6 +640,9 @@ export class SnapshotStore {
 				await this.assertTopology(topology, "捕获期间 topology 已变化", "safety-snapshot");
 			}
 			await incremental?.verifyChanges();
+			// 所有根均已收齐并完成最后的现场核验；随后的发布、缓存和清理只访问私有目录。
+			checkOperation();
+			options.onWorkspaceObserved?.();
 			const manifest = await this.publishManifest(topology, roots, coverage);
 			for (const update of cacheUpdates) this.rememberVisibleLeaves(update);
 			// 指纹缓存落盘：让下一个进程（新会话）的首次 capture 跳过全量内容 hash。
@@ -716,6 +719,8 @@ export class SnapshotStore {
 				if (options.skipPostTopologyCheck !== true) {
 					await this.assertTopology(topology, "捕获期间 topology 已变化", "safety-snapshot");
 				}
+				checkOperation();
+				options.onWorkspaceObserved?.();
 				await this.touchStore(this.storeDirectory(topology));
 				return baseline;
 			}
@@ -967,13 +972,16 @@ export class SnapshotStore {
 
 				// 可见文件失配时已退出；命中时，私有对象库与工作区忽略证明独立读取。
 				if (baselineRoot.objectClosure !== treeObjectClosure(treeId, entries)) return false;
+				let partitionChanged = false;
 				const [, ignoredPresentPaths] = await allCompleted([
 					this.checkStoredObjects(gitDirectory, treeId, entries),
 					this.captureIgnoredPresentPaths(absoluteRoot, environment, root.gitBacked, inclusions,
-						exclusions, exactExclusions, transactionDirectory, root.relativeRoot === "." ? topology.directoriesVisited : 0),
+						exclusions, exactExclusions, transactionDirectory, root.relativeRoot === "." ? topology.directoriesVisited : 0,
+						() => { partitionChanged = true; }),
 				] as const);
 				if (diagnostic !== undefined) diagnostic.ignoredFiles += ignoredPresentPaths.length;
-				if (!samePathList(ignoredPresentPaths, baselineRoot.ignoredPresentPaths)) return false;
+				// 忽略集合碰巧未变也不能复用早于分区失效的可见普查：期间可能新增了可见文件。
+				if (partitionChanged || !samePathList(ignoredPresentPaths, baselineRoot.ignoredPresentPaths)) return false;
 				// 自建清单的路径与 closure 均不可变，和刚取得的路径逐项相等就不必再次哈希。
 				if (!knownCapture && baselineRoot.ignoreClosure !== ignoredPresentClosure({
 					coverage: baselineRoot.coverage,
@@ -1613,9 +1621,11 @@ export class SnapshotStore {
 		let partitionChanged = false;
 		const captureIgnored = () => this.captureIgnoredPresentPaths(absoluteRoot, environment, root.gitBacked,
 			inclusions, exclusions, exactExclusions, transactionDirectory, directories, () => { partitionChanged = true; });
-		// 大型冷 Git 根只读源 index 查询忽略项，建树只写私有 index；小根和合成根不扩大并发。
+		// 大型 Git 根的分区只读源 index，建树只写私有 index；前后仍校验忽略规则及可见普查。
+		const previousProof = this.ignoredProofCost.get(absoluteRoot);
 		const overlap = process.platform === "darwin" && root.gitBacked && directories >= 2_048 && inclusions?.length === 0 &&
-			this.forcedIgnoredProofPath === undefined && this.largeIgnoredRoots !== undefined && !this.ignoredProofCost.has(absoluteRoot);
+			this.forcedIgnoredProofPath === undefined && this.largeIgnoredRoots !== undefined &&
+			(previousProof === undefined || previousProof.preferFreshNative === true);
 		const [candidate, ignoredPresentPaths] = overlap ? await allCompleted([captureTree(), captureIgnored()] as const)
 			: [await captureTree(), await captureIgnored()] as const;
 		// 分区前后发现规则/index/目录已变时，精确 Git 查询取得了新的忽略集合；不能拼上旧的可见 tree。
@@ -1821,16 +1831,17 @@ export class SnapshotStore {
 			preferPartition = true;
 		}
 		const partitionAllowed = inclusions.length === 0 && this.largeIgnoredRoots !== undefined && usesDefaultGitPathspecs();
-		// 冷启动只尝试能现场复核近期目录的 APFS 常驻助手；旧助手或回退扫描不抢正式捕获的时间。
-		const coldNative = partitionAllowed && directoriesVisited >= 2_048 && measured === undefined &&
+		// 上次原生分区覆盖绝大多数忽略叶子时，继续现场验证，不为采样在下一次结算强制整根 Git 普查。
+		// 提示不携带路径或证明；助手能力、规则、index 和目录绑定每次重查，失效即走精确查询。
+		const freshNative = partitionAllowed && directoriesVisited >= 2_048 && (measured === undefined || measured.preferFreshNative === true) &&
 			this.forcedIgnoredProofPath === undefined && await this.discovery.canVerifyColdLeaves(cwd);
-		const partitionEligible = coldNative || (fullRoot && partitionAllowed && preferPartition && this.largeIgnoredRoots!.has(cwd));
+		const partitionEligible = freshNative || (fullRoot && partitionAllowed && preferPartition && this.largeIgnoredRoots!.has(cwd));
 		const gitOptions = { cwd, env: gitBacked ? sourceGitEnvironment() : environment };
 		const prefix = gitBacked ? ["-c", "core.fsmonitor=false"] : [];
 		const query = (pathspecs: readonly string[]) => this.runGitBytes([...prefix, ...IGNORED_QUERY_ARGS, "--", ...pathspecs], gitOptions);
 		let partition: { leaves: string[]; output: Uint8Array } | undefined;
 		if (partitionEligible) {
-			const plan = await optionalIgnoredProbe(() => this.scanWhollyIgnoredDirectories(gitOptions, prefix, exclusions, coldNative));
+			const plan = await optionalIgnoredProbe(() => this.scanWhollyIgnoredDirectories(gitOptions, prefix, exclusions, freshNative));
 			if (plan !== undefined) {
 				// 用正向路径避免 Git 进入已扫描的子树；空余集不能变成无 pathspec 的全根查询。
 				const output = plan.rest.length === 0 ? new Uint8Array() : await query([
@@ -1886,7 +1897,9 @@ export class SnapshotStore {
 		if (fullRoot && this.forcedIgnoredProofPath === undefined) {
 			// 两侧都计到完整证明就绪；尝试分区后回退的代价也归分区，不能算成纯 Git 样本。
 			this.ignoredProofCost.set(cwd, {
-				...this.ignoredProofCost.get(cwd),
+				...measured,
+				preferFreshNative: gitBacked && freshNative && partition !== undefined &&
+					partition.leaves.length >= IGNORED_SCAN_MIN_PATHS && partition.leaves.length >= 3 * candidates.length,
 				[partitionEligible ? "partitionMs" : "gitMs"]: performance.now() - proofStartedAt,
 			});
 		}
@@ -2952,14 +2965,10 @@ export class SnapshotStore {
 
 		const manifestPath = join(storeDirectory, "manifests", `${manifestId}${MANIFEST_SUFFIX}`);
 		const bytes = Buffer.from(canonicalJson(manifest), "utf8");
-		if (persistObjects === undefined) {
-			await this.touchStore(storeDirectory);
-			await writeContentAddressed(manifestPath, bytes);
-		} else {
-			// 清单临时 inode 可以先刷盘；依赖对象和 GC 元数据均已耐久后才发布可见名字。
-			const ready = allCompleted([persistObjects(), this.touchStore(storeDirectory)]);
-			await allCompleted([ready, writeContentAddressed(manifestPath, bytes, 0o600, { beforeLink: () => ready })]);
-		}
+		// 两种后端都可先刷清单临时 inode；依赖对象与 GC 元数据耐久后才发布名字，失败也等整批退出。
+		const ready = persistObjects === undefined ? this.touchStore(storeDirectory)
+			: allCompleted([persistObjects(), this.touchStore(storeDirectory)]);
+		await allCompleted([ready, writeContentAddressed(manifestPath, bytes, 0o600, { beforeLink: () => ready })]);
 		this.manifestLocations.set(manifestId, manifestPath);
 		// 只冻结 capture 自建的清单及其嵌套容器；弱集合不会延长路径列表的生命周期。
 		for (const root of roots) {

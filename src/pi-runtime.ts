@@ -382,7 +382,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return run;
 		},
 		requiresToolProof: () => proofEnabled,
-		captureObservedInput: backend !== "files" ? undefined : (baseline, observed) =>
+		captureObservedInput: (baseline, observed) =>
 			baseline ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(undefined, observed),
 		settleToolWrites: async (before, after, run) => {
 			const topology = captureTopologies.get(after.topologyFingerprint);

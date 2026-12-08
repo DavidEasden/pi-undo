@@ -411,6 +411,17 @@ describe("assertManifest", () => {
 		},
 	);
 
+	it.each([
+		["层", true], ["层/实际", true], ["层/实际/文件", true], ["层/实际.txt", false], ["层旁/实际", false],
+	] as const)("中间根相对的忽略项 %s 只匹配真正重叠的后代根", (path, conflict) => {
+		const { roots } = manifest();
+		const middle = { ...roots[1], ...ignoredProof("complete", [path]) };
+		const child = { ...roots[1], relativeRoot: "packages/child/层/实际", parentRoot: middle.relativeRoot };
+		const value = manifest({ roots: [roots[0], middle, child] });
+		if (conflict) expect(() => assertManifest(value)).toThrowError(expect.objectContaining({ code: "invalid_manifest" }));
+		else expect(assertManifest(value)).toBe(value);
+	});
+
 	it("拒绝 ignored-present proof closure 不匹配", () => {
 		const base = manifest();
 		const value = manifest({

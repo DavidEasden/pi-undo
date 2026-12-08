@@ -1,5 +1,5 @@
 import { lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createWriteToolDefinition, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +16,7 @@ import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { workspaceLockPath } from "../src/workspace-lock.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
+import { createGitRepo } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, setUpRun, waitForRecoveryDrain, type SdkHarness } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
@@ -60,18 +61,21 @@ async function refuses(h: SdkHarness, action: "undo" | "redo", code: string) {
 	} finally { prepare.mockRestore(); }
 }
 
-it("文件基线在工具写入之后才报错，不重采新现场、不漏报、重启不误撤上一轮", async () => {
-	const t = await setup("files");
+it.each(["files", "git"])("%s 基线在工具写入之后才报错，不重采新现场、不漏报、重启不误撤上一轮", async (backend) => {
+	const t = await setup(backend);
 	let release!: () => void;
 	const gate = new Promise<void>((resolve) => { release = resolve; });
 	let task: Promise<void> | undefined;
 	try {
+		if (backend === "git") await createGitRepo(t.workspace);
 		let h = await t.open();
 		await write(h, "A", "上一轮");
 		await writeFile(join(t.workspace, "A"), "个人的中间态");
+		let failures = 0;
 		const original = atomic.writeContentAddressed;
 		const fault = vi.spyOn(atomic, "writeContentAddressed").mockImplementation(async (...args) => {
-			if (args[0].endsWith(join("blobs", checksum("个人的中间态")))) {
+			if (backend === "git" ? basename(dirname(args[0])) === "manifests" : args[0].endsWith(join("blobs", checksum("个人的中间态")))) {
+				failures++;
 				await gate;
 				throw Object.assign(new Error("模拟迟到的输入快照错误"), { name: "SnapshotStoreError", code: "capture_failed" });
 			}
@@ -84,6 +88,7 @@ it("文件基线在工具写入之后才报错，不重采新现场、不漏报�
 		expect(start).toMatchObject({ data: { inputCapturePending: true } });
 		expect(entries.some((e) => e.parentId === start.id && e.type === "message" && e.message.role === "user")).toBe(true);
 		release(); await task; fault.mockRestore();
+		expect(failures).toBe(1);
 		expect(h.notices.filter((n) => n.text.includes("模拟迟到的输入快照错误"))).toHaveLength(1);
 		await refuses(h, "undo", "history_paused");
 		const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);

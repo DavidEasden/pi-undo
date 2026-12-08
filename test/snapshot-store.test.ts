@@ -625,11 +625,14 @@ describe("SnapshotStore", () => {
 		git.calls.length = 0;
 		const reuseDiagnostics: CaptureDiagnostic[] = [];
 		const reuseTimings: { phase: string; durationMs: number }[] = [];
+		const observed = vi.fn();
 		const reused = await store.captureBaseline(topology, baseline, undefined, {
+			onWorkspaceObserved: observed,
 			onDiagnostics: (diagnostic) => reuseDiagnostics.push(diagnostic),
 			onTiming: (phase, durationMs) => reuseTimings.push({ phase, durationMs }),
 		});
 
+		expect(observed).toHaveBeenCalledOnce();
 		expect(reuseDiagnostics).toEqual([expect.objectContaining({
 			strategy: "baseline-reused",
 			rootCount: 1,
@@ -654,11 +657,14 @@ describe("SnapshotStore", () => {
 		git.calls.length = 0;
 		const changedDiagnostics: CaptureDiagnostic[] = [];
 		const changedTimings: { phase: string; durationMs: number }[] = [];
+		observed.mockClear();
 		const changed = await store.captureBaseline(topology, baseline, undefined, {
+			onWorkspaceObserved: observed,
 			onDiagnostics: (diagnostic) => changedDiagnostics.push(diagnostic),
 			onTiming: (phase, durationMs) => changedTimings.push({ phase, durationMs }),
 		});
 
+		expect(observed).toHaveBeenCalledOnce();
 		expect(changedDiagnostics).toEqual([expect.objectContaining({
 			strategy: "baseline-fallback",
 			rootCount: 1,
@@ -743,6 +749,59 @@ describe("SnapshotStore", () => {
 		expect(reused).toEqual(baseline);
 		expect(git.calls.some((call) => call.args[0] === "hash-object")).toBe(false);
 		expect(git.calls.some((call) => call.args[0] === "write-tree")).toBe(false);
+	});
+
+	it.skipIf(process.platform !== "darwin").each(["能力消失", "index 改变", "baseline 期间新增可见文件"])("大忽略分区只记执行器偏好，每轮现场复核；%s 时退回精确 Git", async (reason) => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		await writeFixtureFile(root, ".gitignore", "deps/\n*.log\n");
+		await writeFixtureFile(root, "outside.log", "余集");
+		await mkdir(join(root, "deps"));
+		for (let i = 0; i < 1024; i += 64) {
+			await Promise.all(Array.from({ length: 64 }, (_, j) => writeFile(join(root, "deps", String(i + j)), "x")));
+		}
+		const git = new RecordingGitRunner();
+		let capable = true;
+		const scan = vi.fn((cwd: string, roots: readonly string[]) => ignoredDirectoryScan.scanIgnoredDirectories(cwd, roots));
+		const discovery = new RootDiscovery(git, { scan: async () => undefined, scanLeaves: scan, canVerifyColdLeaves: async () => capable });
+		const store = new SnapshotStore({ storeRoot: await temporaryRoot("pi-undo-store-"), discovery, git });
+		const topology = { ...await discovery.discover(root), directoriesVisited: 2_048 };
+		const capture = async (full: boolean, scans: number) => {
+			git.calls.length = 0; scan.mockClear();
+			const m = await store.capture(topology, undefined, { topologyAlreadyValidated: true, skipPostTopologyCheck: true });
+			const expected = (await runGit(root, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", "."])).split("\0").filter(Boolean).sort();
+			expect(m.roots[0]!.ignoredPresentPaths).toEqual(expected);
+			expect(scan).toHaveBeenCalledTimes(scans);
+			expect(git.calls.some(({ args }) => args.includes("--ignored") && !args.includes("--directory") && args.at(-1) === ".")).toBe(full);
+			return m;
+		};
+		try {
+			if (reason === "baseline 期间新增可见文件") await new Promise((resolve) => setTimeout(resolve, 2_100));
+			await capture(false, 1);
+			await rename(join(root, "deps", "0"), join(root, "deps", "同数新名"));
+			const before = await capture(false, 1);
+			expect(before.roots[0]!.ignoredPresentPaths).toContain("deps/同数新名");
+			if (reason === "baseline 期间新增可见文件") {
+				// 可见普查已结束。分区绑定随后失效，但整根 Git 重查返回的忽略集合仍完全相同。
+				scan.mockImplementationOnce(async (cwd, roots) => {
+					const leaves = await ignoredDirectoryScan.scanIgnoredDirectories(cwd, roots);
+					await writeFixtureFile(root, "新可见", "个人文件");
+					return leaves;
+				});
+				const after = await store.captureBaseline(topology, before, undefined, { topologyAlreadyValidated: true, skipPostTopologyCheck: true });
+				expect(after.roots[0]!.ignoredPresentPaths).toEqual(before.roots[0]!.ignoredPresentPaths);
+				expect((await store.listTree(after.manifestId, ".")).map((e) => e.relativePath)).toContain("新可见");
+				return;
+			}
+			if (reason === "能力消失") capable = false;
+			else scan.mockImplementationOnce(async (cwd, roots) => {
+				const leaves = await ignoredDirectoryScan.scanIgnoredDirectories(cwd, roots);
+				await runGit(root, ["add", "-f", "deps/1"]);
+				return leaves;
+			});
+			const m = await capture(true, capable ? 1 : 0);
+			if (capable) expect((await store.listTree(m.manifestId, ".")).map((e) => e.relativePath)).toContain("deps/1");
+		} finally { await discovery.dispose(); }
 	});
 
 	// 分区扫描不再按挂载类型启用，因此在各平台用真实临时目录验证同一契约。
@@ -3059,6 +3118,38 @@ describe("SnapshotStore", () => {
 		await expectNoPublishedManifest(storeRoot);
 	});
 
+	it("所有 Git 根观察完才能放行，GC 刷盘前只有临时清单；放行后的写入不改变 before", async () => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		const nested = (await createNestedRepo(root, "nested")).root;
+		for (const dir of [root, nested]) await writeFixtureFile(dir, "value", "输入前");
+		const storeRoot = await temporaryRoot("pi-undo-store-");
+		const topology = await new RootDiscovery().discover(root);
+		const store = new SnapshotStore({ storeRoot });
+		const observed = vi.fn(), atLink = vi.fn(), gate = deferred();
+		const writeGc = atomicFs.writeJsonAtomic, writeObject = atomicFs.writeContentAddressed;
+		const gc = vi.spyOn(atomicFs, "writeJsonAtomic").mockImplementation(async (file, data) => {
+			if (basename(file) === "gc.json") await gate.promise;
+			return writeGc(file, data);
+		});
+		const object = vi.spyOn(atomicFs, "writeContentAddressed").mockImplementation((file, bytes, mode, options) =>
+			writeObject(file, bytes, mode, { ...options, beforeLink: async () => { atLink(); await options?.beforeLink?.(); } }));
+		const captured = store.capture(topology, undefined, { onWorkspaceObserved: observed });
+		try {
+			await vi.waitFor(() => expect(atLink).toHaveBeenCalledOnce(), { timeout: 5000 });
+			expect(observed).toHaveBeenCalledOnce();
+			await expectNoPublishedManifest(storeRoot);
+			for (const dir of [root, nested]) await writeFixtureFile(dir, "value", "工具写后");
+			gate.resolve();
+			const { manifestId } = await captured;
+			const restarted = new SnapshotStore({ storeRoot });
+			for (const relativeRoot of [".", "nested"]) {
+				const entry = (await restarted.listTree(manifestId, relativeRoot)).find((item) => item.relativePath === "value")!;
+				expect(Buffer.from(await restarted.readBlob(manifestId, relativeRoot, entry.blobId!, "value")).toString()).toBe("输入前");
+			}
+		} finally { gate.resolve(); await captured.catch(() => {}); gc.mockRestore(); object.mockRestore(); }
+	});
+
 	it("发布辅助元数据失败时不会留下可见 manifest", async () => {
 		const workspace = await temporaryRoot("pi-undo-snapshot-");
 		await writeFixtureFile(workspace, "file.txt", "content\n");
@@ -3090,8 +3181,9 @@ describe("SnapshotStore", () => {
 		const topology = await new RootDiscovery().discover(workspace);
 		const git = new FailingGitRunner(shouldFail);
 		const store = new SnapshotStore({ storeRoot, git, discovery: new RootDiscovery(git) });
-
-		await expect(store.capture(topology)).rejects.toMatchObject({ code: "capture_failed" });
+		const observed = vi.fn();
+		await expect(store.capture(topology, undefined, { onWorkspaceObserved: observed })).rejects.toMatchObject({ code: "capture_failed" });
+		expect(observed).not.toHaveBeenCalled();
 		await expectNoPublishedManifest(storeRoot);
 	});
 

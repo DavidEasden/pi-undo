@@ -1,4 +1,5 @@
 import { hash } from "node:crypto";
+import { sortedPathOverlaps } from "./path-safety.ts";
 
 import type {
 	CursorState,
@@ -406,15 +407,11 @@ function assertRoots(value: unknown): asserts value is SnapshotManifest["roots"]
 		}
 	}
 	for (const { relativeRoot, paths } of ignoredPathsByRoot) {
-		const descendantRoots = rootPaths.filter((candidate) => isStrictRootAncestor(relativeRoot, candidate));
-		if (descendantRoots.length === 0) continue;
-		for (const path of paths) {
-			const workspacePath = relativeRoot === "." ? path : `${relativeRoot}/${path}`;
-			if (descendantRoots.some(
-				(descendantRoot) => workspacePath === descendantRoot ||
-					workspacePath.startsWith(`${descendantRoot}/`) ||
-					descendantRoot.startsWith(`${workspacePath}/`),
-			)) {
+		if (!paths.length) continue;
+		// 叶子已验证严格排序。逐个子根查自身、祖先和后代，不再让每个忽略叶子遍历所有子根。
+		const offset = relativeRoot === "." ? 0 : relativeRoot.length + 1;
+		for (const candidate of rootPaths) {
+			if (isStrictRootAncestor(relativeRoot, candidate) && sortedPathOverlaps(paths, candidate.slice(offset))) {
 				fail("invalid_manifest", "root ignoredPresentPaths 不能与 descendant root 冲突");
 			}
 		}
