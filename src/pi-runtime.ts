@@ -3,7 +3,7 @@ import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "./filesystem-workspace.ts";
-import { bindSnapshotBackend, recordedSnapshotBackend } from "./snapshot-backend.ts";
+import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot } from "./snapshot-backend.ts";
 import { changesNeedFullCapture, prepareSettlementScope } from "./settlement-scope.ts";
 import { writeJsonAtomic } from "./atomic-fs.ts";
 
@@ -43,6 +43,7 @@ import { WorkspaceLock } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites } from "./session-file-writes.ts";
 import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
+import { admitManualFiles, freezeManualDraft } from "./manual-checkpoint.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, runWithOperationContext, withRecoveryBudget, type ProcessDiagnostic } from "./operation-context.ts";
@@ -64,7 +65,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const reporter = new StatusReporter(context);
 	const sessionState = sessionStateFor(manager);
 	const sessionIdentity = await sessionState.getSessionIdentity() ?? volatileSessionIdentity(manager, context.cwd);
-	const privateRoot = join(manager.getSessionDir(), ".pi-undo");
+	const manualSessionBound = async () => {
+		const current = await sessionState.getSessionIdentity();
+		return current !== null && sameIdentity(current, sessionIdentity);
+	};
+	const privateRoot = await sessionPrivateRoot(manager.getSessionFile(), manager.getSessionDir(), context.cwd, sessionIdentity);
 	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, manager.getEntries());
 	const ownership = await WorkspaceOwnership.open(
 		options.workspaceRegistryDir ?? join(getAgentDir(), "pi-undo-workspaces-v1"), context.cwd, privateRoot,
@@ -83,7 +88,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		? new FilesystemSnapshotStore(privateRoot, discovery)
 		: new SnapshotStore({ storeRoot: privateRoot, discovery });
 	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, () => capture(),
-		(a, b) => dependencies.changedPaths(a, b));
+		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths) => {
+			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
+			return left.topologyFingerprint === right.topologyFingerprint ? restore.manifestConflicts(left, right, paths) : paths;
+		});
 	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
@@ -383,6 +391,13 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return run;
 		},
 		requiresToolProof: () => proofEnabled,
+		getPhysicalLeafId: () => manager.getLeafId(),
+		freezeManual: async (before, run) => await manualSessionBound()
+			? freezeManualDraft(store, ownership, restore, before, await capture(), run) : undefined,
+		admitManual: async (before, after, files) => {
+			if (!await manualSessionBound()) throw new Error("无法核验补点会话身份");
+			return admitManualFiles(store, ownership, restore, before, after, await capture(files.map((f) => f.path)), files);
+		},
 		captureObservedInput: (baseline, observed) =>
 			baseline ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(undefined, observed),
 		settleToolWrites: async (before, after, run) => {
@@ -554,7 +569,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		onSettlement: async (settlement: SettlementDiagnostic, writeProofNotice) => {
 			if (settlement.outcome === "failed" && settlement.failureStage === "settled.writeProof") {
 				const detail = writeProofNotice ? `：${writeProofNotice}` : "";
-				context.ui.notify(`本轮无法确认文件写入归属${detail}。已暂停 /undo 和 /redo；pi-undo 未回滚文件，下一轮成功后从新起点记录。`, "warning");
+				const hint = controller?.manualPreview()
+					? "发下一条消息前，可运行 /undo-checkpoint 选择文件补记本轮；若直接继续，下一轮成功后从新起点记录。"
+					: "下一轮成功后从新起点记录。";
+				context.ui.notify(`本轮无法确认文件写入归属${detail}。已暂停 /undo 和 /redo；pi-undo 未回滚文件。${hint}`, "warning");
 			}
 			if (settlement.outcome === "ok" && settlement.skippedNestedPaths !== undefined) {
 				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销`, "info");
@@ -661,7 +679,9 @@ function rebuildControllerState(
 		return { checkpoint, targetManifestId: sourceCursor.rollbackManifestId };
 	});
 	const lastBarrier = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:barrier");
-	const lastCheckpoint = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:checkpoint");
+	const trustedIds = new Set(checkpoints.map((c) => c.checkpointId));
+	const lastCheckpoint = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:checkpoint" &&
+		isRecord(entry.data) && typeof entry.data.checkpointId === "string" && trustedIds.has(entry.data.checkpointId));
 	// 已接受的输入若未结算就退出（包括基线或版本索引仍在落盘），不能恢复成可撤回上一轮。
 	// 只检查最后可信边界之后的输入：redo 的 checkpoint 可能不在物理 branch 上，
 	// 后续成功 run 的 checkpoint 也已经重新建立了安全基线。
@@ -748,7 +768,24 @@ function historyView(manager: ReadonlySessionManager, identity: SessionFileIdent
 	const branch = physicalBranch(manager, manager.getLeafId());
 	const positions = new Map(entries.map((entry, i) => [entry.id, i]));
 	const barrier = branch[findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:barrier")];
-	if (barrier !== undefined) boundaryIndex = Math.max(boundaryIndex, positions.get(barrier.id as string)! - 1);
+	// 已确认的补点仍使用告警轮原来的 start/user/end。撤销到 start 或重做到 end 后，
+	// barrier 和 checkpoint 都可能脱离物理分支；只对含该 start 的分支保留同一历史下界。
+	let branchIds: Set<unknown> | undefined;
+	let repairedBarrier = false;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i]!;
+		if (entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint" || !isRecord(entry.data) ||
+			entry.data.writeScope !== "manual-files-v1") continue;
+		branchIds ??= new Set(branch.map((e) => e.id));
+		if (!branchIds.has(entry.data.startEntryId)) continue;
+		const checkpointId = entry.data.checkpointId;
+		const cp = sessionStateFor(manager, entry.id).getCheckpoints(identity).find((c) => c.checkpointId === checkpointId);
+		if (!cp || cp.writeScope !== "manual-files-v1") continue;
+		boundaryIndex = Math.max(boundaryIndex, positions.get(cp.startEntryId)! - 1);
+		repairedBarrier = entry.parentId === barrier?.id;
+		break;
+	}
+	if (barrier !== undefined && !repairedBarrier) boundaryIndex = Math.max(boundaryIndex, positions.get(barrier.id as string)! - 1);
 	// 兼容旧版本没写 barrier 的失败轮，以及成功基线后、检查点发布前退出的普通轮。
 	// 倒序跳过完整 run（含 steering 输入）和已提交 cursor，剩下的用户消息不能借用旧检查点。
 	const first = branch.findIndex((e) => positions.get(e.id as string)! > boundaryIndex && e.type === "custom" &&

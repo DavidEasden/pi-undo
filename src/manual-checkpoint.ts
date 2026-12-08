@@ -1,0 +1,123 @@
+import { randomUUID } from "node:crypto";
+import { lstat } from "node:fs/promises";
+import { dirname, join } from "node:path";
+
+import { readScopedEntries } from "./diff-view.ts";
+import { checksum } from "./encoding.ts";
+import { FILES_IGNORE_POLICY, MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
+import { allCompleted, checkOperation } from "./operation-context.ts";
+import { assertNoSymlinkParents, sortedPathOverlaps } from "./path-safety.ts";
+import type { RestoreEngine } from "./restore-engine.ts";
+import type { RunWrites } from "./session-file-writes.ts";
+import type { SnapshotStore } from "./snapshot-store.ts";
+import type { WorkspaceOwnership } from "./workspace-ownership.ts";
+import { matches, WriteConflict } from "./write-checkpoint.ts";
+
+export interface ManualFile {
+	readonly path: string;
+	readonly status: "新增" | "修改" | "删除";
+	readonly stamp: string;
+	readonly head: string;
+	readonly proven?: PathVersion;
+	readonly beforeNonce: string;
+	readonly afterNonce: string;
+}
+export interface ManualDraft { readonly after: SnapshotManifest; readonly files: readonly ManualFile[] }
+export interface ManualPreview { readonly id: string; readonly files: readonly Pick<ManualFile, "path" | "status">[] }
+
+type Entries = Awaited<ReturnType<typeof readScopedEntries>>;
+
+/** 身份变化即拒绝，不能把目录、符号链接或其他硬链接当成可恢复的普通文件。 */
+async function fileStamp(workspace: string, path: string, present: boolean): Promise<string | undefined> {
+	const absolute = join(workspace, path);
+	const inspect = (p: string) => lstat(p, { bigint: true }).catch((error) => {
+		if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+		throw error;
+	});
+	const [parent, file] = await allCompleted([inspect(dirname(absolute)), inspect(absolute)] as const);
+	if (!parent?.isDirectory() || !parent.ino || present !== (file !== undefined)) return undefined;
+	const directory = `${parent.dev}:${parent.ino}:${parent.birthtimeNs}`;
+	if (!file) return directory + "/absent";
+	if (!file.isFile() || !file.ino || file.nlink !== 1n || (file.mode & 0o7000n) !== 0n) return undefined;
+	return `${directory}/${file.dev}:${file.ino}:${file.birthtimeNs}:${file.mode}:${file.size}:${file.ctimeNs}:${file.mtimeNs}`;
+}
+
+export async function freezeManualDraft(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
+	before: SnapshotManifest, after: SnapshotManifest, run: RunWrites): Promise<ManualDraft | undefined> {
+	if (!run.witnesses?.size || run.failure?.code !== "unattributed_paths" || before.coverage !== "complete" ||
+		after.coverage !== "complete" || before.topologyFingerprint !== after.topologyFingerprint) return;
+	const paths = [...new Set([...run.witnesses.keys(), ...run.files.keys()])].sort();
+	if (paths.length > MAX_MANUAL_PATHS) return;
+	const owned = await ownership.ownedPaths(paths), scope = new Set(owned);
+	const ignored = [...before.roots, ...after.roots].flatMap((r) => r.ignoredPresentPaths.map((p) =>
+		r.relativeRoot === "." ? p : r.relativeRoot + "/" + p)).sort();
+	const [left, right] = await allCompleted([readScopedEntries(store, before, scope, true), readScopedEntries(store, after, scope, true)] as const);
+	const filesBackend = before.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY;
+	const allowed = new Set(owned.filter((path) => !run.witnesses!.get(path)?.interrupted));
+	// 排除工具观察窗口之外发生的同路径变化。绝不从整个工作区的差集添加其他候选。
+	for (const side of ["before", "after"] as const) {
+		const reference = side === "before" ? before : after;
+		const groups = new Map<ManifestId, string[]>();
+		for (const [path, witness] of run.witnesses) {
+			if (!allowed.has(path) || witness[side] === reference.manifestId) continue;
+			const group = groups.get(witness[side]) ?? []; group.push(path); groups.set(witness[side], group);
+		}
+		for (const [id, group] of groups) {
+			const observation = await store.loadManifest(id, { immutable: true });
+			const conflicts = observation.topologyFingerprint === reference.topologyFingerprint
+				? await restore.manifestConflicts(reference, observation, group) : group;
+			for (const path of conflicts) allowed.delete(path);
+		}
+	}
+	const files: ManualFile[] = [];
+	for (const path of allowed) {
+		const a = left.get(path)?.entry, b = right.get(path)?.entry;
+		if ((a && a.kind !== "file") || (b && b.kind !== "file") || sortedPathOverlaps(ignored, path) ||
+			(a?.blobId === b?.blobId && a?.mode === b?.mode) || before.roots.some((r) => r.relativeRoot === path)) continue;
+		const write = run.files.get(path), witness = run.witnesses.get(path), proven = run.versions.get(path);
+		if (write && (witness || !proven || !matches(write.before, a, filesBackend) || !matches(write.after, b, filesBackend))) continue;
+		const head = witness?.head ?? proven?.after;
+		if (!head) continue;
+		await assertNoSymlinkParents(ownership.workspace, [path]);
+		const stamp = await fileStamp(ownership.workspace, path, b !== undefined);
+		if (stamp) files.push({ path, status: a ? b ? "修改" : "删除" : "新增", stamp, head, proven,
+			beforeNonce: randomUUID(), afterNonce: randomUUID() });
+	}
+	const invalid = new Set(await ownership.versions.conflicts(files.map((f) => ({ path: f.path, before: f.head, after: f.head }))));
+	const eligible = files.filter((f) => !invalid.has(f.path));
+	return eligible.length ? { after, files: eligible } : undefined;
+}
+
+/** 在工作区锁和工具栅栏内复核用户选中的文件。只发布版本索引，不写工作区。 */
+export async function admitManualFiles(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
+	before: SnapshotManifest, after: SnapshotManifest, live: SnapshotManifest, files: readonly ManualFile[]): Promise<PathVersion[]> {
+	const paths = files.map((f) => f.path), scope = new Set(paths);
+	await ownership.assertOwned(paths);
+	if (live.topologyFingerprint !== after.topologyFingerprint) throw new WriteConflict(paths);
+	const conflicts = await restore.manifestConflicts(after, live, paths);
+	if (conflicts.length) throw new WriteConflict(conflicts);
+	await allCompleted([store.assertComplete(before.manifestId, paths), store.assertComplete(after.manifestId, paths)]);
+	const [a, b] = await allCompleted([readScopedEntries(store, before, scope, true), readScopedEntries(store, after, scope, true)] as const);
+	const digest = async (snapshot: SnapshotManifest, entries: Entries, path: string) => {
+		const leaf = entries.get(path);
+		if (!leaf) return "absent";
+		if (leaf.entry.kind !== "file" || !leaf.entry.blobId) throw new WriteConflict([path]);
+		return snapshot.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY ? leaf.entry.blobId
+			: checksum(await store.readBlob(snapshot.manifestId, leaf.rootPath, leaf.entry.blobId, leaf.entry.relativePath));
+	};
+	const versions: PathVersion[] = [];
+	for (const f of files) {
+		checkOperation();
+		versions.push(f.proven ?? { path: f.path, before: `${await digest(before, a, f.path)}:${f.beforeNonce}`,
+			after: `${await digest(after, b, f.path)}:${f.afterNonce}` });
+	}
+	const transitions = versions.map((v, i) => ({ ...v, before: files[i]!.head }));
+	const invalid = await ownership.versions.conflicts(transitions, true);
+	if (invalid.length) throw new WriteConflict(invalid);
+	await assertNoSymlinkParents(ownership.workspace, paths);
+	for (const f of files) if (await fileStamp(ownership.workspace, f.path, f.status !== "删除") !== f.stamp) throw new WriteConflict([f.path]);
+	await ownership.claim();
+	// 已核验内置写入保留原版本链；不明工具只能从新的版本链开始，不能重新授予旧窗口撤销权。
+	await ownership.versions.advance(transitions.filter((v) => v.before !== v.after));
+	return versions;
+}

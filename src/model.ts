@@ -1,6 +1,9 @@
 /** 文件后端的 ignoredPresentPaths 是实存的保护边界，而 Git 后端的证明是精确叶子。 */
 export const FILES_IGNORE_POLICY = "files-opaque-gitignore-v1";
 
+/** 手动认领必须完整列出候选，超限时不拿截断列表代表整轮。 */
+export const MAX_MANUAL_PATHS = 256;
+
 export type RootState = "active" | "uninitialized" | "broken";
 
 export type ManifestId = string & {
@@ -72,7 +75,7 @@ export interface CheckpointRecord {
 	readonly userEntryId: string;
 	readonly endLeafId: string;
 	readonly rawPrompt: string;
-	readonly writeScope?: "tool-files-v1";
+	readonly writeScope?: "tool-files-v1" | "manual-files-v1";
 	readonly writeVersions?: readonly PathVersion[];
 	readonly beforeManifestId: ManifestId;
 	readonly afterManifestId: ManifestId;

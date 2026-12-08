@@ -12,7 +12,7 @@ import { NativeSmallObjectPublisher } from "../src/native-small-objects.ts";
 import { createOperationScope, runWithOperationContext } from "../src/operation-context.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
-import { bindSnapshotBackend } from "../src/snapshot-backend.ts";
+import { bindSnapshotBackend, sessionPrivateRoot } from "../src/snapshot-backend.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
 import { writeFile as fixtureFile } from "./fixtures.ts";
 
@@ -448,6 +448,18 @@ describe("文件快照后端", () => {
 		expect(await bindSnapshotBackend(privateRoot, cwd, identity, [start], "git")).toBe("git");
 		await expect(bindSnapshotBackend(privateRoot, cwd, identity, [], "files")).rejects.toThrow("不同格式");
 		await expect(bindSnapshotBackend(privateRoot, cwd, identity, [], "btrfs")).rejects.toThrow("未知");
+	});
+
+	it("会话文件和新会话目录分开时查找原快照，兼容已绑定目录但不猜测双重历史", async () => {
+		const { root, cwd } = await fixture(), dir = join(root, "配置目录"), file = join(root, "另一目录", "会话.jsonl");
+		const id = { path: file, headerChecksum: checksum("会话") }, a = join(dir, ".pi-undo"), b = join(root, "另一目录", ".pi-undo");
+		expect(await sessionPrivateRoot(file, dir, cwd, id)).toBe(a);
+		expect(await sessionPrivateRoot(join(cwd, "会话.jsonl"), dir, cwd, id)).toBe(a);
+		await bindSnapshotBackend(b, cwd, id, [], "files");
+		expect(await sessionPrivateRoot(file, dir, cwd, id)).toBe(b);
+		expect(await sessionPrivateRoot(file, dir, cwd, { ...id, headerChecksum: checksum("另一会话") })).toBe(a);
+		await bindSnapshotBackend(a, cwd, id, [], "files");
+		await expect(sessionPrivateRoot(file, dir, cwd, id)).rejects.toThrow("两个私有目录");
 	});
 
 	it.skipIf(process.platform === "win32")("拒绝把私有目录直接放在工作区或通过链接重定向进去", async () => {

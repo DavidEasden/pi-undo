@@ -49,6 +49,12 @@ interface DeferredPrompt {
 	readonly images?: readonly DeferredImage[];
 }
 
+/** 序号直接绑定原路径。显示时转义而非删除控制字符，避免不同文件显示成同一选择。 */
+function quoteCheckpointPath(path: string): string {
+	return JSON.stringify(path).replace(/[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+		(c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi: ExtensionAPI) => void {
 	return (pi) => {
 		if (process.env.PI_SUBAGENT_CHILD === "1") {
@@ -64,7 +70,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		let replaying: DeferredPrompt | undefined;
 		let acceptedReplay: DeferredPrompt | undefined;
 		let activeCommands = new Set<symbol>();
-		let activeAction: "undo" | "redo" | undefined;
+		let activeAction: "undo" | "redo" | "undo-checkpoint" | undefined;
 		let captureFailureNotified = false;
 		let recoveryHintNotified = false;
 		let clearTreeWatch: (() => void) | undefined;
@@ -193,6 +199,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				context.ui.notify("pi-undo session unavailable", "warning");
 				return;
 			}
+			if (activeAction === "undo-checkpoint") { context.ui.notify("正在确认补点，请稍后重试", "warning"); return; }
 			const commandToken = Symbol(action);
 			const commandSet = activeCommands;
 			// 只有当前执行命令能安装/清理导航上下文；busy 的第二个命令不得覆盖或清空它。
@@ -299,6 +306,57 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		pi.registerCommand("diff", {
 			description: "Review files changed by an Agent run (latest, or /diff N)",
 			handler: async (args: string, context: ExtensionCommandContext) => runDiff(args, context),
+		});
+		pi.registerCommand("undo-checkpoint", {
+			description: "归属告警后，选择文件为刚结束的一轮补记撤销点",
+			handler: async (args: string, context: ExtensionCommandContext) => {
+				const active = runtime, commandGeneration = generation;
+				if (!active || initializing || activeCommands.size || !context.isIdle()) {
+					context.ui.notify("请在当前轮次和撤回操作结束后补记", "warning"); return;
+				}
+				if (active.controller.history().locked) {
+					context.ui.notify("恢复事务尚未完成，不能补点；请先运行 /undo-recover", "warning"); return;
+				}
+				const preview = active.controller.manualPreview?.();
+				if (!preview || !active.controller.confirmManual) {
+					context.ui.notify("没有可以补记的归属告警；正常轮次会自动建立撤销点。", "info"); return;
+				}
+				const commandSet = activeCommands, token = Symbol("undo-checkpoint");
+				commandSet.add(token);
+				activeAction = "undo-checkpoint";
+				try {
+					const usage = `/undo-checkpoint ${preview.id} all（也可将 all 换成所选序号）`;
+					let selection: string | undefined;
+					if (!args.trim()) {
+						const lines = preview.files.map((f, i) => `${i + 1}. ${f.status} ${quoteCheckpointPath(f.path)}`);
+						context.ui.notify(`仅补记选中的文件，其他文件不会随本轮撤回：\n${lines.join("\n")}`, "info");
+						if (context.mode !== "tui") { context.ui.notify(`确认方式：${usage}`, "info"); return; }
+						selection = await context.ui.input("补记哪些文件？输入序号或「全部」，Esc 取消", "例如 1,3");
+						if (runtime !== active || generation !== commandGeneration) return;
+						if (!selection?.trim()) { context.ui.notify("已取消补点，文件和历史未变。", "info"); return; }
+					} else {
+						const [id, ...parts] = args.trim().split(/\s+/);
+						if (id !== preview.id || !parts.length) { context.ui.notify(`确认编号不匹配或缺少选择，请先运行 /undo-checkpoint。用法：${usage}`, "warning"); return; }
+						selection = parts.join(" ");
+					}
+					const value = selection.trim();
+					const indexes = value === "all" || value === "全部" ? preview.files.map((_, i) => i + 1)
+						: value.split(/\s*[,，]\s*/).map((s) => /^[1-9]\d*$/.test(s) ? Number(s) : 0);
+					if (indexes.some((i) => i < 1 || i > preview.files.length) || new Set(indexes).size !== indexes.length) {
+						context.ui.notify("文件序号无效或重复，未补记。", "warning"); return;
+					}
+					if (runtime !== active || generation !== commandGeneration) return;
+					const result = await active.controller.confirmManual(preview.id, indexes.map((i) => preview.files[i - 1]!.path));
+					if (runtime !== active || generation !== commandGeneration) return;
+					if (result.code === "ok") context.ui.notify(`已为本轮补记 ${indexes.length} 个文件的撤销点，未修改文件。可用 /diff 查看，/undo 撤回。`, "info");
+					else if (result.code === "recovery_required") context.ui.notify("补点状态需要核验，未修改文件；请运行 /undo-recover。", "error");
+					else context.ui.notify(`未补记（${result.code}）：轮次、文件版本或工作区边界已变化，或现场无法核验；未修改文件。`, "warning");
+				} finally {
+					commandSet.delete(token);
+					if (commandSet === activeCommands) activeAction = undefined;
+					resumeDeferredPrompts(active, commandGeneration, active.controller.recoveryReason?.() ?? "history_paused");
+				}
+			},
 		});
 		pi.registerCommand("undo-cancel", {
 			description: "安全停止正在执行的撤回或重做",

@@ -15,7 +15,7 @@ export class WriteConflict extends Error {
 	}
 }
 
-function matches(image: FileImage | null, entry: RestorePath | undefined, files: boolean): boolean {
+export function matches(image: FileImage | null, entry: RestorePath | undefined, files: boolean): boolean {
 	if (image === null || entry === undefined) return image === null && entry === undefined;
 	if (entry.kind !== "file" || entry.mode !== image.mode || entry.size !== image.bytes.length || !entry.blobId) return false;
 	const id = files ? checksum(image.bytes) : createHash(entry.blobId.length === 64 ? "sha256" : "sha1")
@@ -75,7 +75,7 @@ export async function treeWriteScope(store: SnapshotStore, ownership: WorkspaceO
 	};
 	const edges = [...origin.slice(common).reverse().map((cp) => ({ cp, undo: true })), ...destination.slice(common).map((cp) => ({ cp, undo: false }))];
 	for (const { cp, undo } of edges) {
-		if (cp.changedPaths.length && cp.writeScope !== "tool-files-v1") throw new Error("旧检查点缺少文件归属凭据");
+		if (cp.changedPaths.length && cp.writeScope !== "tool-files-v1" && cp.writeScope !== "manual-files-v1") throw new Error("旧检查点缺少文件归属凭据");
 		for (const v of cp.writeVersions ?? []) {
 			const edge = undo ? { path: v.path, before: v.after, after: v.before } : v;
 			const old = transitions.get(v.path);

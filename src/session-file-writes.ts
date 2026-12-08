@@ -3,7 +3,7 @@ import { createEditTool, createWriteTool, type EditToolInput, type ToolCallEvent
 
 import { canonicalJson, checksum } from "./encoding.ts";
 import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
-import type { PathVersion, SnapshotManifest } from "./model.ts";
+import { MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
 import { assertNoSymlinkEscape } from "./path-safety.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import type { WorkspaceLockLease } from "./workspace-lock.ts";
@@ -11,7 +11,10 @@ import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 
 export interface FileImage { readonly bytes: Buffer; readonly mode: number }
 export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage }
+export interface OpaqueWitness { readonly before: ManifestId; readonly after: ManifestId; readonly head: string; readonly interrupted: boolean }
 export interface RunWrites {
+	/** 只记工具栅栏内观察到的不明差异；无凭据的快照差集不能由命令自行扩展。null 表示超限。 */
+	witnesses?: Map<string, OpaqueWitness> | null;
 	readonly files: Map<string, ToolWrite>;
 	readonly versions: Map<string, PathVersion>;
 	/** 多目录批次已取完现场证据；刷盘和释放跨窗口栅栏都完成后才可发布检查点。 */
@@ -19,6 +22,10 @@ export interface RunWrites {
 	opaque: boolean;
 	aliasedWrite?: boolean;
 	failure?: WriteProofError;
+}
+/** 缺回执可以由用户认领；其他失败必须优先，不能借较早的归属告警绕过。 */
+function fail(run: RunWrites, error: WriteProofError): void {
+	if (!run.failure || run.failure.code === "unattributed_paths") run.failure = error;
 }
 interface Call { readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer }
 const READ_ONLY = new Set(["read", "ls", "grep", "find"]);
@@ -43,7 +50,8 @@ export class SessionFileWrites {
 
 	constructor(private readonly ownership: WorkspaceOwnership, private readonly exactModes: boolean,
 		private readonly snapshot: () => Promise<SnapshotManifest>,
-		private readonly changed: (a: SnapshotManifest, b: SnapshotManifest) => Promise<readonly string[]>) {}
+		private readonly changed: (a: SnapshotManifest, b: SnapshotManifest) => Promise<readonly string[]>,
+		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[]) => Promise<readonly string[]>) {}
 
 	private async observeOpaque(run: RunWrites) {
 		this.opaqueRuns.add(run);
@@ -78,7 +86,7 @@ export class SessionFileWrites {
 		if (!this.enabled || (builtin && READ_ONLY.has(event.toolName))) return;
 		const run = this.run ?? { files: new Map(), versions: new Map(), opaque: false } as RunWrites;
 		if (this.calls.has(event.toolCallId)) {
-			run.failure ??= new WriteProofError("duplicate_tool_call");
+			fail(run, new WriteProofError("duplicate_tool_call"));
 			return { block: true, reason: "pi-undo：重复的工具调用标识" };
 		}
 		const call: Call = { run };
@@ -120,7 +128,7 @@ export class SessionFileWrites {
 				} }).execute(event.toolCallId, event.input as EditToolInput);
 			}
 			if ([...this.calls.values()].some((other) => other !== call && other.path === call.path)) {
-				run.failure ??= new WriteProofError("overlapping_writes", call.path ? [call.path] : []);
+				fail(run, new WriteProofError("overlapping_writes", call.path ? [call.path] : []));
 			}
 			this.retained += (call.before?.bytes.length ?? 0) + (call.expected?.length ?? 0);
 		} catch { await this.observeOpaque(run); }
@@ -143,7 +151,7 @@ export class SessionFileWrites {
 			run.files.set(path, { before: previous ? previous.before : before, after });
 			this.batch.push({ path, run, before, after });
 		} catch (error) {
-			call.run.failure ??= error instanceof WriteProofError ? error : new WriteProofError("file_observation_failed", call.path ? [call.path] : []);
+			fail(call.run, error instanceof WriteProofError ? error : new WriteProofError("file_observation_failed", call.path ? [call.path] : []));
 			if (call.path) this.unknownPaths.add(call.path);
 		} finally { await this.releaseCall(event.toolCallId); }
 	}
@@ -157,7 +165,7 @@ export class SessionFileWrites {
 				throw new Error("工具缺少结果回执");
 			}
 		} catch {
-			call.run.failure ??= new WriteProofError("missing_tool_result", call.path ? [call.path] : []);
+			fail(call.run, new WriteProofError("missing_tool_result", call.path ? [call.path] : []));
 			if (call.path) this.unknownPaths.add(call.path);
 		} finally { await this.releaseCall(id); }
 	}
@@ -174,32 +182,61 @@ export class SessionFileWrites {
 			batch.some((b) => dirname(b.path) !== dirname(batch[0]!.path))) {
 			// 只放行模型；下一批工具以及其他窗口仍须取得同一把栅栏，不能越过本批版本发布。
 			const ready = this.recordBatch(batch).finally(async () => { await (await lease)?.release(); })
-				.catch(() => { run.failure ??= new WriteProofError("version_record_failed"); });
+				.catch(() => { fail(run, new WriteProofError("version_record_failed")); });
 			this.draining.add(ready);
 			run.versionsReady = ready;
 			void ready.then(() => this.draining.delete(ready));
 			return;
 		}
 		try {
+			let observation: { before: ManifestId; after: ManifestId } | undefined;
 			if (baseline !== undefined) {
 				try {
 					const before = await baseline;
 					if (before === undefined) throw new Error("不明工具缺少输入基线");
-					const delta = await this.changed(before, await this.snapshot());
+					const after = await this.snapshot();
+					const delta = await this.changed(before, after);
+					observation = { before: before.manifestId, after: after.manifestId };
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
 					for (const run of opaque) {
 						if (unknown.size) run.failure ??= new WriteProofError("unattributed_paths", [...unknown]);
 						else if (delta.length) run.opaque = true;
 					}
-				} catch { for (const run of opaque) run.failure ??= new WriteProofError("opaque_capture_failed"); }
+				} catch { for (const run of opaque) fail(run, new WriteProofError("opaque_capture_failed")); }
 			}
-			if (unknown.size) await this.ownership.versions.invalidate([...unknown]);
+			if (unknown.size) {
+				const owner = run && opaque.has(run) && run.failure?.code === "unattributed_paths" ? run : undefined;
+				if (owner && (unknown.size > MAX_MANUAL_PATHS || new Set([...(owner.witnesses?.keys() ?? []), ...unknown]).size > MAX_MANUAL_PATHS)) owner.witnesses = null;
+				const witness = owner !== undefined && owner.witnesses !== null && observation !== undefined;
+				const heads = await this.ownership.versions.invalidate([...unknown], witness);
+				if (witness && owner && observation) {
+					const records = owner.witnesses ??= new Map<string, OpaqueWitness>();
+					// 两批之间没有持栅栏。只比较首尾会吃掉另一窗口插入的版本；
+					// 版本头可识别同字节复现，快照比较可识别未登记的外部手改。
+					const interrupted = new Set<string>(), gaps = new Map<ManifestId, string[]>();
+					for (const [path, head] of heads) {
+						const previous = records.get(path);
+						if (!previous) continue;
+						if (previous.interrupted || previous.head !== head.previous) { interrupted.add(path); continue; }
+						const group = gaps.get(previous.after) ?? []; group.push(path); gaps.set(previous.after, group);
+					}
+					for (const [id, paths] of gaps) for (const path of await this.compareGap(id, observation.before, paths)) interrupted.add(path);
+					for (const [path, head] of heads) records.set(path, {
+						before: records.get(path)?.before ?? observation.before, after: observation.after, head: head.invalid, interrupted: interrupted.has(path),
+					});
+				}
+			}
 			await this.recordBatch(batch);
 		} catch (error) {
-			for (const { run } of batch) run.failure ??= new WriteProofError("version_record_failed");
+			for (const failed of [...opaque, ...batch.map((b) => b.run)]) fail(failed, new WriteProofError("version_record_failed"));
 			throw error;
-		} finally { await (await lease)?.release(); }
+		} finally {
+			try { await (await lease)?.release(); } catch (error) {
+				if (run) fail(run, new WriteProofError("version_record_failed"));
+				throw error;
+			}
+		}
 	}
 
 	private async recordBatch(batch: typeof this.batch): Promise<void> {
@@ -224,7 +261,7 @@ export class SessionFileWrites {
 		})));
 		for (const { path, run } of batch) {
 			const v = versions.get(path)!, old = run.versions.get(path);
-			if (old !== undefined && old.after !== v.before) run.failure ??= new WriteProofError("interleaved_writes", [path]);
+			if (old !== undefined && old.after !== v.before) fail(run, new WriteProofError("interleaved_writes", [path]));
 			run.versions.set(path, old ? { ...v, before: old.before } : v);
 		}
 	}
@@ -232,7 +269,7 @@ export class SessionFileWrites {
 	async take(): Promise<RunWrites | undefined> {
 		const run = this.run;
 		// agent_settled 保证执行已结束，收走嵌套调用因拦截而缺失的生命周期末端。
-		for (const id of [...this.calls.keys()]) await this.end(id).catch(() => { if (run) run.failure ??= new WriteProofError("version_record_failed"); });
+		for (const id of [...this.calls.keys()]) await this.end(id).catch(() => { if (run) fail(run, new WriteProofError("version_record_failed")); });
 		this.run = undefined;
 		this.retained = 0;
 		return run;

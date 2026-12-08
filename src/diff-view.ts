@@ -116,7 +116,11 @@ function* batches<T>(items: readonly T[], pathOf: (item: T) => string, sizeOf?: 
 	if (group.length) yield group;
 }
 
-export async function readLeafEntries(source: DiffSource, manifest: SnapshotManifest, paths: ReadonlySet<string>) {
+export function readLeafEntries(source: DiffSource, manifest: SnapshotManifest, paths: ReadonlySet<string>) {
+	return readScopedEntries(source, manifest, paths, false);
+}
+
+export async function readScopedEntries(source: DiffSource, manifest: SnapshotManifest, paths: ReadonlySet<string>, includeDirectories: boolean) {
 	const scopes = new Map<string, string[]>();
 	for (const root of manifest.roots) {
 		if (root.state === "active" && root.treeId !== null) scopes.set(root.relativeRoot, []);
@@ -138,7 +142,7 @@ export async function readLeafEntries(source: DiffSource, manifest: SnapshotMani
 	for (const [rootPath, scope] of scopes) {
 		for (const batch of batches(scope, (path) => path)) {
 			for (const entry of await source.listTree(manifest.manifestId, rootPath, batch)) {
-				if (entry.kind === "directory") continue;
+				if (!includeDirectories && entry.kind === "directory") continue;
 				const path = rootPath === "." ? entry.relativePath : rootPath + "/" + entry.relativePath;
 				if (paths.has(path)) leaves.set(path, { rootPath, entry });
 			}

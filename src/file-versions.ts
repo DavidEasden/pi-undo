@@ -126,8 +126,15 @@ export class FileVersions {
 	}
 
 	/** 不明工具的变动不能获得撤销权，也不能让旧所有者借同内容复现而重新获权。 */
-	async invalidate(paths: readonly string[]): Promise<void> {
-		await this.visit(paths.map((path) => ({ path })), (_v, head) => head ? token(checksum(randomUUID())) : undefined, { allowMissingDirectory: true });
+	async invalidate(paths: readonly string[], witness = false) {
+		const heads = new Map<string, { previous?: string; invalid: string }>();
+		await this.visit(paths.map((path) => ({ path })), (v, head) => {
+			if (!head && !witness) return undefined;
+			const invalid = token(checksum(randomUUID()));
+			if (witness) heads.set(v.path, { previous: head, invalid });
+			return invalid;
+		}, { allowMissingDirectory: true });
+		return heads;
 	}
 
 	async conflicts(versions: readonly PathVersion[], allowTarget = false): Promise<string[]> {

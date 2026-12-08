@@ -33,6 +33,24 @@ export async function recordedSnapshotBackend(privateRoot: string, identity: Ses
 	}
 }
 
+/** Pi 1.8 重开会话时 getSessionDir() 指向新会话目录，不一定是当前文件所属目录。 */
+export async function sessionPrivateRoot(sessionFile: string | undefined, sessionDir: string, workspace: string,
+	identity: SessionFileIdentity): Promise<string> {
+	const configured = join(sessionDir, ".pi-undo");
+	if (!sessionFile) return configured;
+	const sibling = join(dirname(sessionFile), ".pi-undo");
+	if (sibling === configured) return configured;
+	const root = await realpath(workspace), adjacent = await prospectiveCanonicalPath(sibling);
+	if (isWithin(root, adjacent)) return configured; // 显式把会话文件放在项目中时仍使用私有目录。
+	const legacy = await prospectiveCanonicalPath(configured);
+	// 新会话仍用原配置。只有已有标记与当前 JSONL 的路径和头部校验和吻合才沿用其快照目录。
+	if (legacy === adjacent || await recordedSnapshotBackend(adjacent, identity) === undefined) return configured;
+	if (!isWithin(root, legacy) && await recordedSnapshotBackend(legacy, identity) !== undefined) {
+		throw new Error("两个私有目录都有此会话的撤销历史，不能自动选择");
+	}
+	return sibling;
+}
+
 /** 会话固定一种格式。标记与首个 start 分别防止并发选择和重启时把旧历史猜成另一种格式。 */
 export async function bindSnapshotBackend(privateRoot: string, workspace: string, identity: SessionFileIdentity,
 	entries: readonly Pick<SessionEntry, "type" | "customType" | "data">[], requested = process.env.PI_UNDO_SNAPSHOT_BACKEND): Promise<SnapshotBackend> {

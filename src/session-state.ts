@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 
 import { fsyncDirectory, fsyncFile } from "./atomic-fs.ts";
 import { assertCursor, canonicalJson, checksum, validWriteVersions } from "./encoding.ts";
-import type { CheckpointRecord, CursorState, ManifestId, SessionFileIdentity } from "./model.ts";
+import { MAX_MANUAL_PATHS, type CheckpointRecord, type CursorState, type ManifestId, type SessionFileIdentity } from "./model.ts";
 
 export interface SessionEntry {
 	readonly type: string;
@@ -325,8 +325,10 @@ function checkpointFromEntry(entry: SessionEntry, expectedIdentity: SessionFileI
 		"afterManifestId", "beforeManifestId", "changedPaths", "checkpointId", "checksum", "endLeafId",
 		"rawPrompt", "runId", "schemaVersion", "sessionIdentity", "startEntryId", "userEntryId",
 	];
-	if (record.writeScope === "tool-files-v1") {
+	if (record.writeScope === "tool-files-v1" || record.writeScope === "manual-files-v1") {
 		if (!Array.isArray(record.changedPaths) || !validWriteVersions(record.writeVersions, record.changedPaths)) throw new Error("检查点写入版本无效");
+		if (record.writeScope === "manual-files-v1" && (!record.changedPaths.length || record.changedPaths.length > MAX_MANUAL_PATHS ||
+			record.changedPaths.includes(".") || record.beforeManifestId === record.afterManifestId)) throw new Error("手动检查点范围无效");
 		fields.push("writeScope", "writeVersions");
 	}
 	if (Object.keys(record).sort().join("\0") !== fields.join("\0") || record.schemaVersion !== 1 ||
@@ -361,6 +363,14 @@ function isCheckpointChainTrusted(
 	const userEntry = entries.get(checkpoint.userEntryId);
 	const endEntry = entries.get(checkpoint.endLeafId);
 	const checkpointRecord = entries.get(checkpointEntryId);
+	if (checkpoint.writeScope === "manual-files-v1") {
+		const barrier = checkpointRecord?.parentId ? entries.get(checkpointRecord.parentId) : undefined;
+		if (barrier?.type !== "custom" || barrier.customType !== "pi-undo:barrier" || !isRecord(barrier.data) ||
+			barrier.data.reason !== "settled_capture_failed" || !isRecord(barrier.data.manual)) return false;
+		const anchor = barrier.data.manual;
+		if (anchor.startEntryId !== checkpoint.startEntryId || anchor.beforeManifestId !== checkpoint.beforeManifestId ||
+			anchor.afterManifestId !== checkpoint.afterManifestId) return false;
+	}
 	return start !== undefined && user !== undefined && end !== undefined && checkpointEntry !== undefined &&
 		start < user && user <= end && end < checkpointEntry &&
 		startEntry?.type === "custom" && startEntry.customType === "pi-undo:start" &&

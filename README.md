@@ -8,7 +8,7 @@ pi-undo 为可核验的 Agent 轮次保存对话边界、文件快照和窗口�
 
 - **Persistent undo / redo** across Pi restarts. History is stored per-session and survives crashes.
 - **Diff viewer** — `/diff` and `/diff N` show before-and-after file changes with colored, scrollable output in TUI mode and a summary in non-TUI modes.
-- **对话和文件一起撤回** — 只恢复本轮有写入凭据的路径，其他窗口的文件不动。
+- **对话和文件一起撤回** — 默认只恢复本轮有工具写入凭据的路径。归属告警后，可用 `/undo-checkpoint` 手动认领列出的变化；未选择的路径不动。
 - **Safety snapshots** — `undo` captures the current workspace as a redo safety snapshot; `tree navigation` records a rescue snapshot before switching branches.
 - **Deferred prompts** — text, images, `@file` references, and paste content entered during an undo/redo are queued and processed in FIFO order once the operation completes. Prompts are never lost.
 - **Crash recovery** — a write-ahead log (WAL), mutation journal, and quarantine artifacts allow in-progress operations to be rolled forward or back on restart.
@@ -43,7 +43,7 @@ PI_UNDO_SNAPSHOT_BACKEND=files pi
 
 ### 同目录多窗口、父子目录多会话
 
-**每个独立会话只撤回自己实际写入的文件。** 甲改 A、乙改 B，即使两轮重叠，甲的 `/undo`、`/redo` 和 `/diff` 也不包含 B。两个窗口使用同一个 Pi 配置目录，并都加载本版扩展；可以使用不同的会话目录、不同的快照后端，不需要改变 `.gitignore` 或建立 Git 仓库。这里的窗口指**独立会话**，不是两个进程同时续写同一个 session JSONL。
+**自动检查点只撤回本会话实际写入的文件。** 甲改 A、乙改 B，即使两轮重叠，甲的 `/undo`、`/redo` 和 `/diff` 也不包含 B。两个窗口使用同一个 Pi 配置目录，并都加载本版扩展；可以使用不同的会话目录、不同的快照后端，不需要改变 `.gitignore` 或建立 Git 仓库。这里的窗口指**独立会话**，不是两个进程同时续写同一个 session JSONL。
 
 | 操作 | 结果 |
 | --- | --- |
@@ -52,7 +52,7 @@ PI_UNDO_SNAPSHOT_BACKEND=files pi
 | 子会话实际改 B，而父会话修改 A 时用户把子目录改名、或把 B 移出去 | 父检查点只记 A，父撤销不会删除新位置的 B。新登记的子根按目录身份保护，而不是只看名字。已接管的子根不会因为退出而自动交还；父工具仍可写进去，但不记入父的文件撤销，结算会提示。 |
 | 撤销后又手改目标文件，再重做 | 现场与预期不同就拒绝重做，保留手改。修改其他文件不妨碍重做。 |
 
-- **能证明的写入**：内置本地 `write`、`edit` 的普通文件，在调用前后核验实际内容并记录版本。纯查询和没有文件变化的轮次可以只撤对话。Shell、自定义工具（包括同名覆盖）或子进程若产生没有文件回执的差异，**工具照常执行，但该轮不支持文件撤销**；报告 `history_paused`，不把目录差异猜成自己写的。特殊文件、硬链接、写入取证超过单轮 128 MiB 预算等不能可靠取证时也保守处理。新建文件只撤文件，不为清理空目录删除父目录。
+- **能证明的写入**：内置本地 `write`、`edit` 的普通文件，在调用前后核验实际内容并记录版本。纯查询和没有文件变化的轮次可以只撤对话。Shell、自定义工具（包括同名覆盖）或子进程若产生没有文件回执的差异，**工具照常执行，但不会自动建立撤销点**；报告 `history_paused`，不把目录差异猜成自己写的。只有提示中明确列出 `/undo-checkpoint` 时，才可手动补记。特殊文件、硬链接、写入取证超过单轮 128 MiB 预算等不能可靠取证时也保守处理。新建文件只撤文件，不为清理空目录删除父目录。
 - **协作数据**：共用的 `<Pi 配置目录>/pi-undo-workspaces-v1/` 保存目录身份、工具批次锁和文件版本头（不是文件正文），须与会话快照一起保留在工作区外。可写工具批次和恢复事务在同一配置目录内协调。跨目录写完后，模型可先继续输出，但下一批写工具和其他窗口仍须等版本索引落盘、释放工具锁；检查点也不会提前发布。外部编辑器不受该锁约束，恢复仍会复核现场。无法证明受管目录身份时不会整体删除可疑目录。
 - **旧历史**：升级不会重写已有 JSONL 或迁移后端。没有窗口归属凭据的旧文件检查点可查看已保存的 `/diff`，但不默认恢复（`legacy_scope_unverified`）；旧版尚未保存的 after 不从当前现场补造。升级后正常发起的新轮次可撤销。旧版登记过的名字没有 inode 证据，保留原有保护；同一位置实际重新接管后才绑定目录身份。新检查点涉及后来接管的子目录时，返回 `nested_workspace_conflict`，不执行半次撤回。
 - **快照失败**：已执行的输入没有可靠检查点时，`/undo` 和 `/redo` 都暂停，重启不会误撤上一轮。下一轮成功后从新起点记录，失败前的历史不会重新接入。
@@ -155,6 +155,18 @@ After a successful undo, text entered during the operation is replayed into the 
 撤回会等待当前轮次的输入快照和检查点完成，再选择撤回目标；Pi 已空闲但检查点仍在生成时，不会提前撤回上一轮。检查点生成失败会明确暂停历史。
 
 刚提交输入、输入快照尚未完成时按 Esc，仍会保留这条输入的撤回边界。Esc 不等待扫描；随后 `/undo` 会等待后台检查点，只撤回这条输入并回填原文，即使没有工具调用或文件改动也可撤回。若后台快照失败，或未结算就退出后重启，历史会暂停，不会误撤上一轮。
+
+### 告警后补记撤销点：`/undo-checkpoint`
+
+**正常使用无需这条命令，也不用在修改前运行。** 如果刚结束的一轮因写入归属不明而暂停，且有可补记的文件，告警会提示：
+
+1. 在发下一条消息前输入 `/undo-checkpoint`，查看按序号列出的新增、修改、删除文件。
+2. 输入序号（如 `1,3`）或 `全部`，Esc 取消。例如可以只认领报告和 PDF，不认领 Office 锁文件。非交互模式会给出确认编号，按提示输入 `/undo-checkpoint <编号> 1,3` 或 `/undo-checkpoint <编号> all`。
+3. 确认只建立检查点，**不会修改工作区文件**。`/diff` 可查看已选变化；`/undo` 撤回这一轮对话并将所选文件恢复到轮前，`/redo` 重做。未选文件保持现状，告警前已截断的历史不重新接入。
+
+只列出工具调用期间观察到、能和轮前轮后快照对上的普通文件变化，候选范围上限为 256 个路径；忽略路径、独立子工作区、不安全的链接或中途版本不连续的路径不能认领。确认时重新核对文件身份、快照、版本和工作区边界，有冲突就拒绝整次确认。`/undo` 和 `/redo` 仍执行正常的现场冲突检查。
+
+开始下一轮对话、重载或退出会话后，就不能再补记这一轮；**已确认**的检查点随会话持久保存。旧版本产生的告警、快照失败和 `recovery_required` 不会被这个命令强行解锁。
 
 ### 取消与超时
 
@@ -347,7 +359,7 @@ A transaction directory may contain `descriptor.json`, `restore-plan.json`, `sta
 
 - 希望撤回源码或文本改动时，用内置 `edit` / `write`，不要改用 Shell 重定向或原地格式化脚本。若提示同一文件有并行写入，改为串行。
 - 只对**不用撤销**的临时文件和生成物设置忽略规则，例如在项目的 `.gitignore` 中加入 `~$*.docx`，把可重新生成的 PDF 输出到单独的忽略目录。不要忽略需要保护的报告正文；默认 Git 后端也不会因为新加规则而排除已经跟踪的文件。如果报告本身是交付物，运行生成器或用外部应用修改前先提交或备份。
-- 已暂停的轮次不能靠 `/undo-recover` 补出写入凭据；下一轮成功后从新起点记录。排查时看 `<sessionDir>/.pi-undo/diagnostics/<sessionId>-settlement-diagnostic.json` 的 `settlement.failureStage` 和 `failureCode`。`settled.writeProof` 下的 `unattributed_paths` 表示有变化没有写入回执；当次提示最多列出三个相对路径，诊断文件不保存这些路径或工具参数。
+- 告警提示可以补记时，运行 `/undo-checkpoint` 查看并选择文件；也可直接继续，下一轮成功后从新起点记录。`/undo-recover` 用于恢复事务，不会补造写入凭据。排查时看 `<sessionDir>/.pi-undo/diagnostics/<sessionId>-settlement-diagnostic.json` 的 `settlement.failureStage` 和 `failureCode`。`settled.writeProof` 下的 `unattributed_paths` 表示有变化没有写入回执；当次提示最多列出三个相对路径，诊断文件不保存这些路径或工具参数。
 
 ### Troubleshooting `recovery_required`
 
