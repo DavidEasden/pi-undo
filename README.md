@@ -21,7 +21,7 @@ pi-undo 为可核验的 Agent 轮次保存对话边界、文件快照和窗口�
 
 ## Requirements
 
-- Pi `1.2.0` 或更高版本（已在 1.2.0、1.3.0 和 1.4.0 上验证，见 [Pi 1.4.0 兼容验证记录](docs/pi-1.4.0-validation.md)）。`1.1.x` 及更早版本不再受支持，也不在 CI 中测试：早期版本的扩展生命周期行为不同（例如 `before_agent_start` 的触发范围与会话 busy 语义），不保证撤回语义正确。历史验证记录见 [Pi 0.86.1 撤回修复与验证记录](docs/pi-0.86.1-validation.md)。
+- Pi `1.2.0` 或更高版本（已在 1.2.0、1.3.0、1.4.0 和 1.9.0 上验证，见 [Pi 1.9.0 兼容验证记录](docs/pi-1.9.0-validation.md)）。`1.1.x` 及更早版本不再受支持，也不在 CI 中测试：早期版本的扩展生命周期行为不同（例如 `before_agent_start` 的触发范围与会话 busy 语义），不保证撤回语义正确。历史验证记录见 [Pi 0.86.1 撤回修复与验证记录](docs/pi-0.86.1-validation.md)。
 - Node.js `22.19.0` or later.
 - 默认 `git` 后端需要在 `PATH` 中找到 Git；可选 `files` 后端不需要 Git。
 

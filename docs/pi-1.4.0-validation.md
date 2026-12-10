@@ -41,4 +41,4 @@ pi-undo 无需改动源码即可在 Pi 1.4.0 上运行。1.3.0 → 1.4.0 的扩�
 
 ## 剩余限制
 
-未在 Windows 和 Linux 上重复完整测试。TUI 对话框栈只在类型与调用路径上验证，未做人工交互回归。1.3.0 的历史记录见 [pi-1.3.0-validation.md](pi-1.3.0-validation.md)。
+未在 Windows 和 Linux 上重复完整测试。TUI 对话框栈只在类型与调用路径上验证，未做人工交互回归。1.3.0 的历史记录见 [pi-1.3.0-validation.md](pi-1.3.0-validation.md)，1.9.0 的记录见 [pi-1.9.0-validation.md](pi-1.9.0-validation.md)。
