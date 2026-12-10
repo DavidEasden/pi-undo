@@ -477,6 +477,24 @@ export class RootDiscovery {
 		return result;
 	}
 
+	/** 在每轮开始时记录同级目录名称和已登记工作树，拒绝把已有路径当作本轮新建的工作树。 */
+	async siblingPathsAtStart(cwd: string): Promise<ReadonlySet<string> | undefined> {
+		const list = await this.gitOutput(["-C", cwd, "worktree", "list", "--porcelain", "-z"], 256 * 1024);
+		if (!list || list.includes("\\ufffd")) return;
+		const parent = dirname(cwd), nativePath = (path: string) => sep === "/" ? path : path.replaceAll("/", sep);
+		const entries = await readdir(parent, { withFileTypes: true });
+		if (entries.length > MAX_MANUAL_PATHS * 16) return;
+		const roots = new Set(entries.map((entry) => join(parent, entry.name)));
+		for (const field of list.split("\\0")) {
+			if (field.startsWith("worktree ")) {
+				const path = nativePath(field.slice(9));
+				if (!isAbsolute(path)) return;
+				roots.add(path);
+			}
+		}
+		return roots;
+	}
+
 	/** 先从本仓库的登记表选出同级目录，再核验双方 Git 目录及反向指针；不去其他项目探测仓库。 */
 	async siblingCheckout(cwd: string, root: string): Promise<SiblingCheckout | undefined> {
 		if (root === cwd || dirname(root) !== dirname(cwd)) return;

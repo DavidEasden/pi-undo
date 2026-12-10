@@ -31,7 +31,9 @@ export async function verifyWorktreeMerge(discovery: RootDiscovery, store: Snaps
 	if (!files?.size) return;
 	const paths = [...files.keys()].sort(), sourcePaths = root ? paths.map((p) => root + "/" + p) : [];
 	const writeFor = (p: string) => sibling ? sibling.files.get(p) : run.files.get(root + "/" + p);
-	if ((sibling && sibling.files.size !== paths.length) || paths.some((p) => !unknown.has(p) || !writeFor(p) || run.files.has(p)) ||
+	if ((sibling && ((!sibling.includeCommittedOutputs && sibling.files.size !== paths.length) ||
+		[...sibling.files.keys()].some((p) => !files.has(p)))) ||
+		paths.some((p) => !unknown.has(p) || (!writeFor(p) && !sibling?.includeCommittedOutputs) || run.files.has(p)) ||
 		[...unknown].some((p) => !files.has(p) && !sortedStartsWith(paths, p + "/"))) return;
 	if ((await ownership.ownedPaths([...paths, ...sourcePaths])).length !== paths.length + sourcePaths.length) return;
 	const sourceVersions = sourcePaths.flatMap((p) => run.versions.get(p) ?? []);
@@ -41,14 +43,17 @@ export async function verifyWorktreeMerge(discovery: RootDiscovery, store: Snaps
 		readScopedEntries(store, after, targets, true), root ? readScopedEntries(store, after, source, true) : undefined] as const);
 	const receipts = new Map<string, MergeReceipt>();
 	for (const [p, change] of files) {
-		const write = writeFor(p)!, x = a.get(p), y = b.get(p), z = c?.get(root + "/" + p);
-		if ((x && x.rootPath !== ".") || y?.rootPath !== "." || (root && (z?.rootPath !== root || !matches(write.after, z.entry, false))) ||
+		const write = writeFor(p), x = a.get(p), y = b.get(p), z = c?.get(root + "/" + p);
+		if ((x && x.rootPath !== ".") || y?.rootPath !== "." || (root && (z?.rootPath !== root || (write && !matches(write.after, z.entry, false)))) ||
 			(x ? x.entry.kind !== "file" || x.entry.mode !== change.oldMode || x.entry.blobId !== change.oldId : change.oldMode !== 0) ||
 			y.entry.kind !== "file" || y.entry.mode !== change.newMode || y.entry.blobId !== change.newId ||
-			!matches(write.before, x?.entry, false) || !matches(write.after, y.entry, false)) return;
+			(write && (!matches(write.before, x?.entry, false) || !matches(write.after, y.entry, false)))) return;
+		const oldBytes = x?.entry.kind === "file" && x.entry.blobId
+			? Buffer.from(await store.readBlob(before.manifestId, x.rootPath, x.entry.blobId, x.entry.relativePath)) : undefined;
 		const stamp = await fileStamp(ownership.workspace, p, true);
 		if (!stamp) return;
-		receipts.set(p, { base: write.before ? checksum(write.before.bytes) : "absent", stamp });
+		receipts.set(p, { base: write ? (write.before ? checksum(write.before.bytes) : "absent")
+			: oldBytes ? checksum(oldBytes) : "absent", stamp });
 	}
 	return receipts;
 }

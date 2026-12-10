@@ -14,6 +14,7 @@ import { sameImage, type FileImage, type ToolWrite } from "./session-file-writes
 interface SourceWrite extends ToolWrite { readonly stamp: string; readonly version: PathVersion }
 export interface SiblingMerge {
 	readonly from: string; readonly to: string; readonly common: string; readonly files: ReadonlyMap<string, ToolWrite>;
+	readonly includeCommittedOutputs: boolean;
 }
 export interface SiblingWindow { finish(): Promise<SiblingMerge | undefined>; close(): Promise<void> }
 
@@ -65,7 +66,8 @@ export class SiblingWrites {
 	invalid = false;
 	private publishing = Promise.resolve();
 	constructor(readonly binding: SiblingCheckout, private readonly workspace: string,
-		private readonly discovery: RootDiscovery, private readonly versions: FileVersions) {}
+		private readonly discovery: RootDiscovery, private readonly versions: FileVersions,
+		readonly includeCommittedOutputs: boolean) {}
 
 	record(path: string, before: FileImage | null, after: FileImage, beforeStamp: string | undefined, stamp: string): Promise<void> {
 		// 同一工具批里的并行编辑可能共享一个 JSON 分片，必须串行发布，且在工具栅栏释放前完成。
@@ -109,7 +111,7 @@ export class SiblingWrites {
 					const current = await this.discovery.siblingCheckout(this.workspace, info.root);
 					if (current ? current.key !== info.key || current.sourceHead !== m.to || current.mainHead !== m.to || !await this.unchanged()
 						: !await gone(info.root) || !await gone(info.sourceDir)) return;
-					return { from: m.from, to: m.to, common: info.common,
+					return { from: m.from, to: m.to, common: info.common, includeCommittedOutputs: this.includeCommittedOutputs,
 						files: new Map([...this.files].filter(([, w]) => !sameImage(w.before, w.after))) };
 				} catch (error) { rethrowOperationFailure(error); return; }
 			} };

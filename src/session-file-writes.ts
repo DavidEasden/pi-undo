@@ -79,6 +79,7 @@ export class SessionFileWrites {
 	private mergeShell?: { id: string; input: string; succeeded?: boolean; source?: SiblingMerge };
 	private sibling?: SiblingWrites;
 	private siblingProbe?: { root: string; lookup: Promise<SiblingCheckout | undefined> };
+	private runSiblingRoots?: Promise<ReadonlySet<string> | undefined>;
 	private retained = 0;
 	private enabled = false;
 
@@ -100,9 +101,10 @@ export class SessionFileWrites {
 		const path = safeFilePath(root, parts.slice(1).join("/"));
 		if (this.sibling && this.sibling.binding.root !== root) return;
 		if (this.siblingProbe?.root !== root) this.siblingProbe = { root, lookup: discovery.siblingCheckout(cwd, root) };
-		const binding = await this.siblingProbe.lookup;
+		const [binding, roots] = await Promise.all([this.siblingProbe.lookup, this.runSiblingRoots]);
 		if (!binding) return;
-		const sibling = this.sibling ??= new SiblingWrites(binding, cwd, discovery, this.ownership.versions.forWorkspace(root));
+		const createdInRun = roots !== undefined && !roots.has(root) && binding.mainHead === binding.sourceHead;
+		const sibling = this.sibling ??= new SiblingWrites(binding, cwd, discovery, this.ownership.versions.forWorkspace(root), createdInRun);
 		if (sibling.binding.key !== binding.key) { sibling.invalid = true; return; }
 		return { sibling, path };
 	}
@@ -117,6 +119,7 @@ export class SessionFileWrites {
 		if (!this.enabled) return;
 		this.run = { files: new Map(), versions: new Map(), opaque: false };
 		this.sibling = undefined;
+		this.runSiblingRoots = this.siblingDiscovery?.siblingPathsAtStart(this.ownership.workspace).catch(() => undefined);
 		this.retained = 0;
 	}
 
@@ -393,6 +396,7 @@ export class SessionFileWrites {
 		for (const id of [...this.calls.keys()]) await this.end(id).catch(() => { if (run) fail(run, new WriteProofError("version_record_failed")); });
 		this.run = undefined;
 		this.sibling = undefined;
+		this.runSiblingRoots = undefined;
 		this.retained = 0;
 		return run;
 	}
@@ -402,5 +406,6 @@ export class SessionFileWrites {
 		await Promise.all(this.draining);
 		this.run = undefined;
 		this.sibling = undefined;
+		this.runSiblingRoots = undefined;
 	}
 }

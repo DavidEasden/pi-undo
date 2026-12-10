@@ -347,6 +347,26 @@ it.each(["同一命令提交合并并删除", "先提交后合并再清理"])("�
 	} finally { await t.dispose(); }
 });
 
+it("本轮新建的旁置工作树中，Shell 生成且随快进提交的文件也自动撤销重做", async () => {
+	const t = await setup("git"), source = join(t.root, "new-side");
+	try {
+		await createGitRepo(t.workspace); await runGit(t.workspace, ["worktree", "add", "-b", "feature", source]);
+		await runGit(t.workspace, ["worktree", "remove", source]); await runGit(t.workspace, ["branch", "-D", "feature"]);
+		const h = await t.open(undefined, t.workspace, { tools: ["edit", "write", "bash"] }), bash = (command: string) => fauxToolCall("bash", { command });
+		h.faux.setResponses([bash("git worktree add -b feature ../new-side"),
+			fauxToolCall("edit", { path: "../new-side/README.md", edits: [{ oldText: "fixture", newText: "edited" }] }),
+			bash("printf generated > ../new-side/package-lock.json && git -C ../new-side add -A && git -C ../new-side commit -m feature && git merge --ff-only feature && git worktree remove ../new-side")]
+			.map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+		await h.session.prompt("更新源码、安装依赖并合并");
+		expect(h.session.messages.flatMap((m) => m.role === "toolResult" && m.isError ? m.content : []), JSON.stringify(h.notices)).toEqual([]);
+		expect(h.runtime().controller.isHistoryPaused!(), JSON.stringify(h.notices)).toBe(false);
+		await h.session.prompt("/undo"); expect(await t.disk("README.md")).toBe("fixture\n");
+		await expect(t.disk("package-lock.json")).rejects.toMatchObject({ code: "ENOENT" });
+		await h.session.prompt("/redo"); expect(await t.disk("README.md")).toBe("edited\n");
+		expect(await t.disk("package-lock.json")).toBe("generated");
+	} finally { await t.dispose(); }
+});
+
 it("旁置工作树的新增文件只在合并后归入主目录，未合并的工作树不会随撤销变化", async () => {
 	const t = await setup("git"), source = join(t.root, "side"), path = "新目录/新文件";
 	try {
@@ -369,13 +389,14 @@ it("旁置工作树的新增文件只在合并后归入主目录，未合并的�
 	} finally { await t.dispose(); }
 });
 
-it.each(["额外提交文件", "没有回执", "其他窗口写回同字节", "其他分支快进", "只重置没有合并", "关闭 reflog", "合并命令失败",
-	"独立仓库的同名回执", "同目录重建工作树", "源文件有硬链接", "上一轮的回执"])(
+it.each(["没有回执", "其他窗口写回同字节", "其他分支快进", "只重置没有合并", "关闭 reflog", "合并命令失败",
+	"独立仓库的同名回执", "同目录重建工作树", "源文件有硬链接", "上一轮的回执", "普通目录先存在"])(
 	"旁置工作树证据不闭合时不自动认领：%s", async (kind) => {
 		const t = await setup("git"), source = join(t.root, "side");
 		const bash = (command: string) => fauxToolCall("bash", { command });
 		try {
 			await createGitRepo(t.workspace);
+			if (kind === "普通目录先存在") await mkdir(source);
 			if (kind === "关闭 reflog") await runGit(t.workspace, ["config", "core.logAllRefUpdates", "false"]);
 			await runGit(t.workspace, ["worktree", "add", "-b", "feature", source]);
 			if (kind === "独立仓库的同名回执") await createGitRepo(join(t.root, "unrelated"));
@@ -387,14 +408,15 @@ it.each(["额外提交文件", "没有回执", "其他窗口写回同字节", "�
 			const target = kind === "独立仓库的同名回执" ? "../unrelated/README.md" : "../side/README.md";
 			if (kind === "上一轮的回执") await write(h, target, "实际版本");
 			const change = kind === "没有回执" ? bash("printf 实际版本 > ../side/README.md") : fauxToolCall("write", { path: target, content: "实际版本" });
-			const prepare = kind === "额外提交文件" ? "printf extra > ../side/extra && git -C ../side add extra" :
+			const prepare = kind === "普通目录先存在" ? "printf generated > ../side/package-lock.json && git -C ../side add package-lock.json" :
 				kind === "独立仓库的同名回执" ? "cp ../unrelated/README.md ../side/README.md" :
 				kind === "同目录重建工作树" ? "git worktree remove --force ../side && git worktree add ../side feature && printf 实际版本 > ../side/README.md" : "true";
 			const shell = [prepare, "git -C ../side commit -am feature",
 				kind === "其他分支快进" ? "git branch foreign feature && git merge --ff-only foreign"
 					: kind === "只重置没有合并" ? "git reset --hard feature" : "git merge --ff-only feature",
 				"git worktree remove ../side", kind === "合并命令失败" ? "false" : "true"].join(" && ");
-			const calls = kind === "上一轮的回执" ? [bash(shell)] : [change, bash(shell)];
+			const calls = kind === "上一轮的回执" ? [bash(shell)] : kind === "普通目录先存在"
+				? [bash("rmdir ../side && git worktree add -b feature ../side"), change, bash(shell)] : [change, bash(shell)];
 			h.faux.setResponses(calls.map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
 			await h.session.prompt("检查不应自动认领的合并");
 			expect(await t.disk("README.md")).toBe("实际版本");
