@@ -102,6 +102,40 @@ describe("pi-undo extension", () => {
 		expect(fixture.editor).toContain("必须保留的排队输入");
 		expect(fixture.sent).toEqual([]);
 	});
+	it("上一轮暂停后，下一条用户输入显示检查点进行中，成功结算后恢复 ready", async () => {
+		const handlers = new Map<string, (event: any, context: any) => any>();
+		const statuses: Array<string | undefined> = [];
+		let historyPaused = true;
+		const context = {
+			mode: "rpc" as const,
+			ui: {
+				setStatus: (_key: string, text: string | undefined) => { statuses.push(text); },
+				notify: () => {}, getEditorText: () => "", setEditorText: () => {},
+			},
+		};
+		const pi = {
+			registerCommand() {},
+			on(name: string, handler: (event: any, eventContext: any) => any) { handlers.set(name, handler); },
+		} as unknown as ExtensionAPI;
+		createPiUndoExtension(async () => ({
+			controller: {
+				history: () => ({ undoCount: historyPaused ? 0 : 1, redoCount: 0, locked: false }),
+				isHistoryPaused: () => historyPaused,
+				captureFailed: () => false, captureFailureReason: () => undefined,
+				recover: async () => {}, warmUp: () => {}, commitInput: async () => {},
+				agentSettled: async () => { historyPaused = false; },
+			},
+			reporter: new StatusReporter(context),
+		} as any))(pi);
+
+		await handlers.get("session_start")!({}, context);
+		expect(statuses.at(-1)).toBe("history_paused：等待新的成功检查点");
+		await handlers.get("message_end")!({ message: { role: "user" } }, context);
+		expect(statuses.at(-1)).toBe("checkpoint_pending：本轮结束后恢复历史");
+		await handlers.get("agent_settled")!({ aborted: false }, context);
+		expect(statuses.at(-1)).toBe("ready undo:1 redo:0");
+	});
+
 	it("注册 undo、redo 和 diff 命令", () => {
 		const commandDescriptions = new Map<string, string | undefined>();
 		const pi = {

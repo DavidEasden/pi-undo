@@ -467,8 +467,10 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			const active = runtime;
 			const messageGeneration = generation;
 			if (active === undefined || active.controller.commitInput === undefined) return;
+			const wasHistoryPaused = active.controller.isHistoryPaused?.() === true;
 			await active.controller.commitInput(context.signal);
 			if (runtime !== active || generation !== messageGeneration) return;
+			if (wasHistoryPaused) active.reporter.setPhase("checkpoint_pending：本轮结束后恢复历史");
 			notifyCaptureFailure(active, context);
 		});
 		pi.on("before_agent_start", async (event: BeforeAgentStartEvent) => {
