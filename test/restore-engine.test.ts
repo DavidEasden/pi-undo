@@ -442,7 +442,9 @@ describe("RestoreEngine", () => {
 		expect(await readFile(join(repository.root, "ignored.txt"), "utf8")).toBe("preserve-ignored\n");
 		expect((await lstat(join(repository.root, ".git"))).isDirectory()).toBe(true);
 		expect(await readGitMetadata(repository.root)).toEqual(metadataBefore);
-	});
+		// 该用例处理 5 MiB 目标文件并做完整 Git metadata 校验，本机约 8s；
+		// CI 的 macOS runner 更慢，默认 30s 会在负载下超时。
+	}, 120_000);
 
 	it("scoped restore 只修改 checkpoint changedPaths，保留 scope 外手动修改", async () => {
 		const workspace = await temporaryRoot("pi-undo-restore-workspace-");
