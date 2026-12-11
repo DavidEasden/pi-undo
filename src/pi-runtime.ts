@@ -1,5 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { FRAGMENT_BYTES } from "./text-fragments.ts";
+import { readLeafEntries } from "./diff-view.ts";
 import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
@@ -25,7 +27,7 @@ import {
 import { finalizeDurablePack, hasDurablePack, loadDurablePack } from "./durable-pack.ts";
 import { assertCursor, canonicalJson, checksum, sameWorkspaceSnapshot } from "./encoding.ts";
 import { JournalStore, finalizeCursorMarker, inspectCursorMarkers, type PendingJournal } from "./journal.ts";
-import type { CheckpointRecord, ManifestId, SessionFileIdentity, SnapshotManifest } from "./model.ts";
+import type { CheckpointRecord, ManifestId, PathVersion, SessionFileIdentity, SnapshotManifest } from "./model.ts";
 import {
 	cleanupPackedMutations,
 	materializePackedMutationJournal,
@@ -42,7 +44,7 @@ import { SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
 import { WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
-import { SessionFileWrites } from "./session-file-writes.ts";
+import { SessionFileWrites, type FileImage } from "./session-file-writes.ts";
 import { reconcileWorktree, verifyWorktreeMerge } from "./worktree-checkpoint.ts";
 import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
 import { admitManualFiles, freezeManualDraft, manualObservationConflicts } from "./manual-checkpoint.ts";
@@ -448,6 +450,33 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		treeWriteScope: (current, target, origin, destination) => treeWriteScope(store, ownership, current, target, origin, destination,
 			(a, b, paths) => restore.manifestConflicts(a, b, paths)),
+		fragmentRestore: async (versions, sourceId, targetId, conflicts) => {
+			const [rollback, source, target] = await allCompleted([capture(), store.loadManifest(sourceId, { immutable: true }),
+				store.loadManifest(targetId, { immutable: true })]);
+			const topology = toolTopologies.get(rollback);
+			if (!topology || [source, target].some(m => m.topologyFingerprint !== rollback.topologyFingerprint)) return;
+			const scope = new Set(conflicts);
+			const unchanged = versions.filter(v => !scope.has(v.path)).map(v => v.path);
+			if (unchanged.length && (await restore.manifestConflicts(source, rollback, unchanged)).length) return;
+			const [live, origin, goal] = await allCompleted([rollback, source, target].map(m => readLeafEntries(store, m, scope)));
+			const image = async (manifest: SnapshotManifest, leaf: ReturnType<typeof live.get>) => {
+				if (!leaf || leaf.entry.kind !== "file" || !leaf.entry.blobId || leaf.entry.size > FRAGMENT_BYTES) return;
+				const bytes = await store.readBlob(manifest.manifestId, leaf.rootPath, leaf.entry.blobId, leaf.entry.relativePath);
+				return { bytes: Buffer.from(bytes), mode: leaf.entry.mode };
+			};
+			const images = new Map<string, FileImage>(), edges: PathVersion[] = [];
+			for (const edge of versions) {
+				if (!scope.has(edge.path)) { edges.push(edge); continue; }
+				const [a, b] = await allCompleted([image(rollback, live.get(edge.path)), image(target, goal.get(edge.path))]);
+				const original = origin.get(edge.path)?.entry;
+				if (!a || !b || original?.kind !== "file" || original.mode !== a.mode) return;
+				const rebased = await ownership.versions.rebase(edge, a, b);
+				if (!rebased) return;
+				images.set(edge.path, rebased.image);
+				edges.push(rebased.version);
+			}
+			return { rollback, target: await store.patchFileImages(topology, target, images), versions: edges };
+		},
 		versionConflicts: (versions) => ownership.versions.conflicts(versions),
 		acquireTreeFence: () => ownership.acquireTreeFence(),
 		findUserEntryAfter: (startEntryId) => findUserEntryAfter(manager, startEntryId),

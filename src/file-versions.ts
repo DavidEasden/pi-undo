@@ -9,6 +9,7 @@ import { canSyncVersionShards, syncVersionShards } from "./native-sync.ts";
 import { isUnconfirmedExit, operationHasUnconfirmedExit } from "./operation-context.ts";
 import { assertNoSymlinkParents, relativeSafePath } from "./path-safety.ts";
 import { mapConcurrentOrdered } from "./snapshot-store.ts";
+import { FRAGMENT_BYTES, TextFragments, transplant } from "./text-fragments.ts";
 import type { FileImage } from "./session-file-writes.ts";
 
 const fingerprint = (image: FileImage | null) => image === null ? "absent" : checksum(image.bytes);
@@ -18,7 +19,12 @@ const SHARD_CONCURRENCY = 16;
 
 /** 分片仍使用 v1 的真实目录身份、JSON 和校验和；调用方持工具栅栏直到批量发布完毕。 */
 export class FileVersions {
-	constructor(private readonly directory: string, private readonly workspace: string) {}
+	private readonly lines: TextFragments;
+	private readonly points: TextFragments;
+	constructor(private readonly directory: string, private readonly workspace: string) {
+		this.lines = new TextFragments(directory);
+		this.points = new TextFragments(directory, "points");
+	}
 
 	/** 已核验的旁置工作树与独立在该目录启动的窗口共用真实父目录分片；不授予跨目录撤销权。 */
 	forWorkspace(workspace: string): FileVersions { return new FileVersions(this.directory, workspace); }
@@ -125,7 +131,41 @@ export class FileVersions {
 			versions.set(write.path, { path: write.path, before, after });
 			return after;
 		});
+		for (const write of writes) {
+			const edge = versions.get(write.path)!;
+			if (!write.before || write.before.mode !== write.after.mode || write.before.bytes.length > FRAGMENT_BYTES ||
+				write.after.bytes.length > FRAGMENT_BYTES) continue;
+			if (write.before.bytes.includes(10) || write.after.bytes.includes(10)) {
+				await this.lines.track(edge.before, edge.after, write.before.bytes, write.after.bytes);
+			}
+			if (Math.max(write.before.bytes.length, write.after.bytes.length) > 1) {
+				await this.points.track(edge.before, edge.after, write.before.bytes, write.after.bytes);
+			}
+		}
 		return versions;
+	}
+
+	/** 调用方持恢复栅栏；这里只暂存不可变的片段身份，版本头仍由原事务提交。 */
+	async rebase(edge: PathVersion, live: FileImage, target: FileImage) {
+		let head: string | undefined;
+		await this.visit([edge], (_, value) => { head = value; return undefined; }, { readOnly: true });
+		if (!head || live.mode !== target.mode || !head.startsWith(checksum(live.bytes) + ":") || !edge.after.startsWith(checksum(target.bytes) + ":")) return;
+		const candidates = [];
+		for (const table of [this.lines, this.points]) {
+			const units = table.units(live.bytes), goal = table.units(target.bytes);
+			if (!units || !goal) continue;
+			const [from, to, current] = await Promise.all([edge.before, edge.after, head].map(v => table.load(v)));
+			if (!from || !to || !current) continue;
+			const result = transplant(from, to, current, goal, units);
+			if (!result || table.units(result.bytes)?.length !== result.ids.length) continue;
+			const exact = result.ids.length === to.length && result.ids.every((v, i) => v === to[i]);
+			candidates.push({ table, ...result, exact });
+		}
+		const first = candidates[0];
+		if (!first || candidates.some(c => !c.bytes.equals(first.bytes))) return;
+		const after = candidates.every(c => c.exact) && first.bytes.equals(target.bytes) ? edge.after : token(checksum(first.bytes));
+		for (const c of candidates) await c.table.save(after, c.ids);
+		return { image: { bytes: first.bytes, mode: live.mode }, version: { path: edge.path, before: head, after } };
 	}
 
 	/** 不明工具的变动不能获得撤销权，也不能让旧所有者借同内容复现而重新获权。 */

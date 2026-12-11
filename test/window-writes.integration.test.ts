@@ -384,6 +384,75 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
+	it("同文件独立片段交错撤销、重做与重启不覆盖另一窗口", async () => {
+		const t = await setup(backend);
+		const value = (x: number, y: number) => `foo=${x}\nbar=${y}\n`;
+		try {
+			await writeFile(join(t.workspace, "A"), value(0, 0));
+			let a = await t.open(); const b = await t.open();
+			await call(a, "edit", { path: "A", edits: [{ oldText: "foo=0", newText: "foo=1" }] });
+			await write(b, "A", value(1, 2));
+			await a.session.prompt("/undo"); expect(await t.disk("A"), JSON.stringify(a.notices)).toBe(value(0, 2));
+			const file = a.session.sessionFile!; await t.close(a); a = await t.open(t.workspace, file);
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe(value(0, 0));
+			await a.session.prompt("/redo"); expect(await t.disk("A"), JSON.stringify(a.notices)).toBe(value(1, 0));
+			await b.session.prompt("/redo"); expect(await t.disk("A")).toBe(value(1, 2));
+		} finally { await t.dispose(); }
+	});
+
+	it("同一行内不同字符片段分别撤销和重做，保留 Unicode 内容", async () => {
+		const t = await setup(backend);
+		try {
+			const a = await t.open(), b = await t.open();
+			await writeFile(join(t.workspace, "A"), "主色=红；图标=🌱");
+			await write(a, "A", "主色=蓝；图标=🌱"); await write(b, "A", "主色=蓝；图标=🌳");
+			await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("主色=红；图标=🌳");
+			await a.session.prompt("/redo"); expect(await t.disk("A")).toBe("主色=蓝；图标=🌳");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("主色=蓝；图标=🌱");
+		} finally { await t.dispose(); }
+	});
+
+	it("删除两个重复字符中的一个无法唯一对齐，不猜测该撤哪个", async () => {
+		const t = await setup(backend);
+		try {
+			const a = await t.open(), b = await t.open();
+			await writeFile(join(t.workspace, "A"), "foo=aa;bar=0");
+			await write(a, "A", "foo=a;bar=0"); await write(b, "A", "foo=a;bar=1");
+			await refuses(a, "undo", "write_conflict");
+			expect(await t.disk("A")).toBe("foo=a;bar=1");
+		} finally { await t.dispose(); }
+	});
+
+	it("同一行被乙改回甲的字节时，甲不能借用乙的片段身份", async () => {
+		const t = await setup(backend);
+		try {
+			const a = await t.open(), b = await t.open();
+			await writeFile(join(t.workspace, "A"), "foo=0\nbar=0\n");
+			await write(a, "A", "foo=1\nbar=0\n");
+			await write(b, "A", "foo=3\nbar=2\n"); await write(b, "A", "foo=1\nbar=2\n");
+			await refuses(a, "undo", "write_conflict");
+			expect(await t.disk("A")).toBe("foo=1\nbar=2\n");
+		} finally { await t.dispose(); }
+	});
+
+	it("多文件检查点中独立片段和未被动过的新文件一起撤销，重做不回滚对方", async () => {
+		const t = await setup(backend);
+		try {
+			const a = await t.open(), b = await t.open();
+			await writeFile(join(t.workspace, "A"), "foo=0\nbar=0\n");
+			a.faux.setResponses([fauxAssistantMessage([
+				fauxToolCall("write", { path: "A", content: "foo=1\nbar=0\n" }),
+				fauxToolCall("write", { path: "新文件", content: "独立内容" }),
+			], { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+			await a.session.prompt("同时修改两个文件"); await write(b, "A", "foo=1\nbar=2\n");
+			await a.session.prompt("/undo");
+			expect(await t.disk("A")).toBe("foo=0\nbar=2\n");
+			await expect(t.disk("新文件")).rejects.toMatchObject({code: "ENOENT"});
+			await a.session.prompt("/redo");
+			expect(await t.disk("A")).toBe("foo=1\nbar=2\n"); expect(await t.disk("新文件")).toBe("独立内容");
+		} finally { await t.dispose(); }
+	});
+
 	it("乙写成与甲相同的字节也不是甲的版本；按真实顺序撤回才解除冲突", async () => {
 		const t = await setup(backend);
 		try {

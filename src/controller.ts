@@ -64,6 +64,9 @@ export interface ControllerDependencies {
 	}>;
 	readonly treeWriteScope?: (current: SnapshotManifest, target: SnapshotManifest, origin: readonly CheckpointRecord[],
 		destination: readonly CheckpointRecord[]) => Promise<{ paths: readonly string[]; writeVersions: readonly PathVersion[] }>;
+	/** 仅在文件版本不同且检查点有工具凭据时准备片段事务；不能证明独立则不移动会话。 */
+	readonly fragmentRestore?: (versions: readonly PathVersion[], source: ManifestId, target: ManifestId, conflicts: readonly string[]) =>
+		Promise<{ rollback: SnapshotManifest; target: SnapshotManifest; versions: PathVersion[] } | undefined>;
 	readonly versionConflicts?: (versions: readonly PathVersion[]) => Promise<readonly string[]>;
 	readonly acquireTreeFence?: () => Promise<{ release(): Promise<void> }>;
 	readonly findUserEntryAfter: (startEntryId: string) => string | null;
@@ -1428,21 +1431,30 @@ export class UndoControllerImpl implements UndoController {
 				return done({ code: "nested_workspace_conflict", changedFiles: 0,
 					message: "该检查点涉及已独立管理的子目录；未修改文件或移动会话" });
 			}
-			const writeVersions = checkpoint.writeVersions?.map((v) => action === "undo" ? { path: v.path, before: v.after, after: v.before } : v);
+			let fragment: Awaited<ReturnType<NonNullable<ControllerDependencies["fragmentRestore"]>>>;
+			let writeVersions = checkpoint.writeVersions?.map((v) => action === "undo" ? { path: v.path, before: v.after, after: v.before } : v);
 			if (writeVersions && this.dependencies.versionConflicts) {
 				const conflicts = await this.dependencies.versionConflicts(writeVersions);
-				if (conflicts.length) return done({ code: "write_conflict", changedFiles: 0, message: new WriteConflict(conflicts).message });
+				if (conflicts.length) {
+					const originalTarget = action === "undo" ? checkpoint.beforeManifestId : checkpoint.afterManifestId;
+					if (checkpoint.writeScope === "tool-files-v1" && !isCheckpointAfterPending(checkpoint)) {
+						const source = action === "undo" ? checkpoint.afterManifestId : checkpoint.beforeManifestId;
+						fragment = await this.dependencies.fragmentRestore?.(writeVersions, source, originalTarget, conflicts);
+					}
+					if (!fragment) return done({ code: "write_conflict", changedFiles: 0, message: new WriteConflict(conflicts).message });
+					writeVersions = fragment.versions;
+				}
 			}
-			const restoreTargetManifestId = targetManifestId ?? (
-				action === "undo" ? checkpoint.beforeManifestId : checkpoint.afterManifestId
-			);
+			// 片段撤销的现场备份可能包含其他窗口当时的片段，不能把它当成本轮的重做目标。
+			const restoreTargetManifestId = action === "redo" && checkpoint.writeScope === "tool-files-v1" && !isCheckpointAfterPending(checkpoint)
+				? checkpoint.afterManifestId : targetManifestId ?? (action === "undo" ? checkpoint.beforeManifestId : checkpoint.afterManifestId);
 			const referenceManifestId = action === "undo"
 				? materializedAfterId ?? checkpoint.afterManifestId
 				: checkpoint.beforeManifestId;
 			const forcePendingCapture = afterPending && materializedAfterId === undefined;
 			let rollback: SnapshotManifest;
 			try {
-				rollback = await profile.measure("capture", () =>
+				rollback = fragment?.rollback ?? await profile.measure("capture", () =>
 					forcePendingCapture || this.dependencies.captureSafety === undefined
 						? this.dependencies.capture(checkpoint.changedPaths)
 						: this.dependencies.captureSafety(
@@ -1459,7 +1471,7 @@ export class UndoControllerImpl implements UndoController {
 			let plan: RestorePlan;
 			let targetLogicalLeaf: string | null;
 			try {
-				target = await profile.measure("load", () =>
+				target = fragment?.target ?? await profile.measure("load", () =>
 					this.dependencies.loadManifest(restoreTargetManifestId));
 				plan = await profile.measure("plan", () =>
 					this.dependencies.planRestore(rollback, target, checkpoint.changedPaths));
