@@ -1,5 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import type { OriginReader } from "./fragment-lineage.ts";
 import { FRAGMENT_BYTES } from "./text-fragments.ts";
 import { readLeafEntries } from "./diff-view.ts";
 import { AfterManifestIndex } from "./after-manifest-index.ts";
@@ -395,6 +396,26 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const phases: Array<{ phase: string; elapsedMs: number }> = [];
 	const restoreTimings: Array<{ phase: string; durationMs: number }> = [];
 	let operationStarted = 0;
+	const originRoot = await realpath(privateRoot);
+	const readOrigin: OriginReader = async (edge) => {
+		const own = edge.root === originRoot && edge.backend === backend;
+		if (edge.workspace !== ownership.workspace || (!own && await realpath(edge.root).catch(() => undefined) !== edge.root)) return;
+		const other = own ? undefined : edge.backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
+		const data = !other ? store : other instanceof FilesystemDiscovery ? new FilesystemSnapshotStore(edge.root, other)
+			: new SnapshotStore({ storeRoot: edge.root, discovery: other });
+		try {
+			const images = await allCompleted([edge.left, edge.right].map(async id => {
+				const manifest = await data.loadManifest(id, { immutable: true });
+				if (manifest.workspaceIdentity !== ownership.workspace || manifest.coverage !== "complete") return;
+				const leaf = (await readLeafEntries(data, manifest, new Set([edge.path]))).get(edge.path);
+				if (!leaf || leaf.entry.kind !== "file" || !leaf.entry.blobId || leaf.entry.size > FRAGMENT_BYTES) return;
+				const bytes = await data.readBlob(id, leaf.rootPath, leaf.entry.blobId, leaf.entry.relativePath);
+				return { bytes: Buffer.from(bytes), mode: leaf.entry.mode };
+			}));
+			if (images[0] && images[1]) return [images[0], images[1]];
+		} catch (error) { rethrowOperationFailure(error); }
+		finally { await other?.dispose(); }
+	};
 	const dependencies: ControllerDependencies = {
 		workspaceIdentity: initialTopology.workspaceIdentity,
 		sessionIdentity,
@@ -446,11 +467,21 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		settleToolWrites: async (before, after, run) => {
 			const topology = captureTopologies.get(after.topologyFingerprint);
 			if (topology === undefined) throw new Error("结算拓扑已失效");
-			return settleToolWrites(store, ownership, topology, before, after, run, () => dependencies.changedPaths(before, after));
+			const settled = await settleToolWrites(store, ownership, topology, before, after, run, () => dependencies.changedPaths(before, after));
+			await run.versionsReady;
+			if (run.failure) throw run.failure;
+			for (const path of settled.changedPaths) {
+				const change = run.files.get(path), edge = run.versions.get(path);
+				if (!edge || !change?.before || change.before.mode !== change.after.mode ||
+					Math.max(change.before.bytes.length, change.after.bytes.length) > FRAGMENT_BYTES) continue;
+				await ownership.versions.lineage.register({ ...edge, root: originRoot, backend, workspace: ownership.workspace,
+					left: settled.before.manifestId, right: settled.after.manifestId });
+			}
+			return settled;
 		},
 		treeWriteScope: (current, target, origin, destination) => treeWriteScope(store, ownership, current, target, origin, destination,
 			(a, b, paths) => restore.manifestConflicts(a, b, paths)),
-		fragmentRestore: async (versions, sourceId, targetId, conflicts) => {
+		fragmentRestore: async (versions, sourceId, targetId, conflicts, action) => {
 			const [rollback, source, target] = await allCompleted([capture(), store.loadManifest(sourceId, { immutable: true }),
 				store.loadManifest(targetId, { immutable: true })]);
 			const topology = toolTopologies.get(rollback);
@@ -470,7 +501,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				const [a, b] = await allCompleted([image(rollback, live.get(edge.path)), image(target, goal.get(edge.path))]);
 				const original = origin.get(edge.path)?.entry;
 				if (!a || !b || original?.kind !== "file" || original.mode !== a.mode) return;
-				const rebased = await ownership.versions.rebase(edge, a, b);
+				const rebased = await ownership.versions.rebase(edge, a, b, action, readOrigin);
 				if (!rebased) return;
 				images.set(edge.path, rebased.image);
 				edges.push(rebased.version);

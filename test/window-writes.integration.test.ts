@@ -326,11 +326,14 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 			const file = a.session.sessionFile!; await t.close(a); a = await t.open(t.workspace, file);
 			const [first, last, middle, final] = when === "先于甲工具" ? [b, a, "乙", "甲"] as const : [a, b, "甲", "乙"] as const;
 			expect(await t.disk("A")).toBe(final);
-			await refuses(first, "undo", "write_conflict"); expect(await t.disk("A")).toBe(final);
+			await first.session.prompt("/undo"); expect(first.notices.at(-1)?.text).toContain("ok files:0");
+			expect(await t.disk("A")).toBe(final);
+			expect(first.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
+			await last.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			await last.session.prompt("/redo"); expect(await t.disk("A")).toBe(final);
+			await first.session.prompt("/redo"); expect(first.notices.at(-1)?.text).toContain("ok files:0");
+			expect(await t.disk("A")).toBe(final);
 			await last.session.prompt("/undo"); expect(await t.disk("A")).toBe(middle);
-			await first.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
-			await refuses(last, "redo", "write_conflict");
-			await first.session.prompt("/redo"); expect(await t.disk("A")).toBe(middle);
 			await last.session.prompt("/redo"); expect(await t.disk("A")).toBe(final);
 			await last.session.prompt("/undo"); await waitForRecoveryDrain(t.sessionDir);
 			await writeFile(join(t.workspace, "A"), "手改");
@@ -384,6 +387,45 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
+	it("被覆盖的片段与自己的其他改动分开撤回；跨会话目录、后端及重启仍可追溯", async () => {
+		const t = await setup(backend), otherDir = join(t.root, "乙的会话");
+		await mkdir(otherDir);
+		let b: SdkHarness | undefined;
+		try {
+			let a = await t.open();
+			vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend === "git" ? "files" : "git");
+			b = await createHarness({ workspace: t.workspace, agentDir: t.agentDir, sessionManager: SessionManager.create(t.workspace, otherDir) });
+			await writeFile(join(t.workspace, "A"), "x=A;y=0;z=0");
+			await write(a, "A", "x=B;y=1;z=0"); await write(b, "A", "x=C;y=1;z=2");
+			await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("x=C;y=0;z=2");
+			const af = a.session.sessionFile!, bf = b.session.sessionFile!;
+			await closeHarness(b, otherDir); await t.close(a);
+			b = await createHarness({ workspace: t.workspace, agentDir: t.agentDir, sessionManager: SessionManager.open(bf) });
+			vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+			a = await t.open(t.workspace, af);
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("x=A;y=0;z=0");
+			await b.session.prompt("/redo"); expect(await t.disk("A")).toBe("x=C;y=0;z=2");
+			await a.session.prompt("/redo"); expect(await t.disk("A")).toBe("x=C;y=1;z=2");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("x=B;y=1;z=0");
+		} finally { if (b) await closeHarness(b, otherDir); await t.dispose(); }
+	});
+
+	it("零文件修改事务在游标落盘后中断，恢复要补交片段开关", async () => {
+		const t = await setup(backend);
+		try {
+			let a = await t.open(); const b = await t.open();
+			await write(a, "A", "B"); await write(b, "A", "C");
+			const fault = vi.spyOn(FileVersions.prototype, "advance").mockRejectedValueOnce(new Error("模拟版本提交中断"));
+			try { await a.session.prompt("/undo"); } finally { fault.mockRestore(); }
+			expect(a.runtime().controller.history().locked).toBe(true);
+			expect(await t.disk("A")).toBe("C");
+			const file = a.session.sessionFile!; await t.close(a); a = await t.open(t.workspace, file);
+			expect(a.runtime().controller.history()).toEqual({undoCount: 0, redoCount: 1, locked: false});
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			await a.session.prompt("/redo"); expect(await t.disk("A")).toBe("B");
+		} finally { await t.dispose(); }
+	});
+
 	it("同文件独立片段交错撤销、重做与重启不覆盖另一窗口", async () => {
 		const t = await setup(backend);
 		const value = (x: number, y: number) => `foo=${x}\nbar=${y}\n`;
@@ -430,8 +472,10 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 			await writeFile(join(t.workspace, "A"), "foo=0\nbar=0\n");
 			await write(a, "A", "foo=1\nbar=0\n");
 			await write(b, "A", "foo=3\nbar=2\n"); await write(b, "A", "foo=1\nbar=2\n");
-			await refuses(a, "undo", "write_conflict");
+			await a.session.prompt("/undo"); expect(a.notices.at(-1)?.text).toContain("ok files:0");
 			expect(await t.disk("A")).toBe("foo=1\nbar=2\n");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("foo=3\nbar=2\n");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("foo=0\nbar=0\n");
 		} finally { await t.dispose(); }
 	});
 
@@ -453,15 +497,15 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
-	it("乙写成与甲相同的字节也不是甲的版本；按真实顺序撤回才解除冲突", async () => {
+	it("相同字节属于不同版本；撤销中间版本后只显露仍生效的来源", async () => {
 		const t = await setup(backend);
 		try {
 			const a = await t.open(), b = await t.open();
 			await write(a, "A", "1"); await write(b, "A", "2"); await write(b, "A", "1");
-			await refuses(a, "undo", "write_conflict");
+			await a.session.prompt("/undo"); expect(a.notices.at(-1)?.text).toContain("ok files:0");
 			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("2");
-			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("1");
-			await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			await a.session.prompt("/redo"); expect(await t.disk("A")).toBe("1");
 		} finally { await t.dispose(); }
 	});
 
@@ -575,8 +619,9 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 			await a.session.prompt("/redo"); expect(await t.disk("A")).toBe("甲");
 			await call(b, "bash", { path: "A", content: "乙" });
 			expect(await t.disk("A")).toBe("乙");
-			expect(paths(b)).toEqual(["A"]); await refuses(a, "undo", "write_conflict");
-			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("甲");
+			expect(paths(b)).toEqual(["A"]);
+			await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("乙");
+			await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
 			await b.session.prompt("/redo"); expect(await t.disk("A")).toBe("乙");
 		} finally { await t.dispose(); }
 	});

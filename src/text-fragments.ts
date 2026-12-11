@@ -6,6 +6,15 @@ import { diffArrays } from "diff";
 import { writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum, validWriteToken } from "./encoding.ts";
 
+export type TextUnit = "lines" | "points";
+
+export function splitUnits(bytes: Buffer, unit: TextUnit) {
+	if (unit === "lines") return textLines(bytes);
+	if (!bytes.length || bytes.length > 8 * 1024 || bytes.includes(0) || !isUtf8(bytes)) return;
+	const points = Array.from(bytes.toString("utf8"));
+	return points.length <= MAX_LINES ? points : undefined;
+}
+
 // 超出预算时退回原有的整文件版本检查，不能用截断的 diff 分配身份。
 export const FRAGMENT_BYTES = 128 * 1024;
 const MAX_LINES = 2048;
@@ -22,14 +31,10 @@ function parts(a: string[], b: string[]) {
 
 /** 不可变的行身份旁表，只保存随机标记和校验和，不在共用配置目录复制文件正文。 */
 export class TextFragments {
-	constructor(private readonly root: string, private readonly unit: "lines" | "points" = "lines") {}
+	constructor(private readonly root: string, readonly unit: TextUnit = "lines") {}
 
 	units(bytes: Buffer) {
-		const lines = textLines(bytes);
-		if (!lines || this.unit === "lines") return lines;
-		if (bytes.length > 8 * 1024) return;
-		const points = Array.from(bytes.toString("utf8"));
-		return points.length <= MAX_LINES ? points : undefined;
+		return splitUnits(bytes, this.unit);
 	}
 
 	private file(head: string) {
@@ -56,8 +61,8 @@ export class TextFragments {
 	async track(before: string, after: string, old: Buffer, next: Buffer) {
 		const a = this.units(old), b = this.units(next);
 		if (!a || !b || before === after) return;
-		const changes = parts(a, b);
-		if (!changes || !uniqueAlignment(a, b, changes)) return;
+		const changes = alignedChanges(a, b);
+		if (!changes) return;
 		const existing = await this.load(before), ids = existing ?? a.map(() => randomUUID());
 		if (ids.length !== a.length) throw new Error("文本片段数量与版本不符");
 		let i = 0;
@@ -70,6 +75,11 @@ export class TextFragments {
 		// 同轮次净变化为零时可能回到已有的历史版本。
 		if (!await this.load(after)) await this.save(after, out);
 	}
+}
+
+export function alignedChanges(a: string[], b: string[]) {
+	const changes = parts(a, b);
+	return changes && uniqueAlignment(a, b, changes) ? changes : undefined;
 }
 
 /** 只继承唯一最短编辑中的未变片段；两个同样合理的对齐方式不能任选一个当作归属。 */

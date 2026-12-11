@@ -65,7 +65,7 @@ export interface ControllerDependencies {
 	readonly treeWriteScope?: (current: SnapshotManifest, target: SnapshotManifest, origin: readonly CheckpointRecord[],
 		destination: readonly CheckpointRecord[]) => Promise<{ paths: readonly string[]; writeVersions: readonly PathVersion[] }>;
 	/** 仅在文件版本不同且检查点有工具凭据时准备片段事务；不能证明独立则不移动会话。 */
-	readonly fragmentRestore?: (versions: readonly PathVersion[], source: ManifestId, target: ManifestId, conflicts: readonly string[]) =>
+	readonly fragmentRestore?: (versions: readonly PathVersion[], source: ManifestId, target: ManifestId, conflicts: readonly string[], action: "undo" | "redo") =>
 		Promise<{ rollback: SnapshotManifest; target: SnapshotManifest; versions: PathVersion[] } | undefined>;
 	readonly versionConflicts?: (versions: readonly PathVersion[]) => Promise<readonly string[]>;
 	readonly acquireTreeFence?: () => Promise<{ release(): Promise<void> }>;
@@ -1439,7 +1439,7 @@ export class UndoControllerImpl implements UndoController {
 					const originalTarget = action === "undo" ? checkpoint.beforeManifestId : checkpoint.afterManifestId;
 					if (checkpoint.writeScope === "tool-files-v1" && !isCheckpointAfterPending(checkpoint)) {
 						const source = action === "undo" ? checkpoint.afterManifestId : checkpoint.beforeManifestId;
-						fragment = await this.dependencies.fragmentRestore?.(writeVersions, source, originalTarget, conflicts);
+						fragment = await this.dependencies.fragmentRestore?.(writeVersions, source, originalTarget, conflicts, action);
 					}
 					if (!fragment) return done({ code: "write_conflict", changedFiles: 0, message: new WriteConflict(conflicts).message });
 					writeVersions = fragment.versions;
@@ -1548,7 +1548,9 @@ export class UndoControllerImpl implements UndoController {
 				this.lastAppliedTargetManifest = target;
 				this.lastAppliedTargetAt = performance.now();
 			}
-			return done(this.advanceHistory(action, historyCheckpoint, { code: "ok", changedFiles: applied.verifiedPaths }));
+			const changedFiles = fragment ? new Set([...plan.deletePaths, ...plan.writePaths]).size : applied.verifiedPaths;
+			return done(this.advanceHistory(action, historyCheckpoint, { code: "ok", changedFiles,
+				...(fragment && !changedFiles ? { message: "已更新本轮修改的生效状态；保留后续写入，文件内容未变" } : {}) }));
 		} catch (error) {
 			if (this.recordUnsafeExit(error)) return done(this.recoveryResult());
 			const reason = operationFailure(error);

@@ -6,9 +6,10 @@ import { fsyncDirectory, stageJsonReplacement } from "./atomic-fs.ts";
 import { canonicalJson, checksum, validWriteToken } from "./encoding.ts";
 import type { PathVersion } from "./model.ts";
 import { canSyncVersionShards, syncVersionShards } from "./native-sync.ts";
-import { isUnconfirmedExit, operationHasUnconfirmedExit } from "./operation-context.ts";
+import { isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkParents, relativeSafePath } from "./path-safety.ts";
 import { mapConcurrentOrdered } from "./snapshot-store.ts";
+import { FragmentLineage, type OriginReader } from "./fragment-lineage.ts";
 import { FRAGMENT_BYTES, TextFragments, transplant } from "./text-fragments.ts";
 import type { FileImage } from "./session-file-writes.ts";
 
@@ -19,9 +20,11 @@ const SHARD_CONCURRENCY = 16;
 
 /** 分片仍使用 v1 的真实目录身份、JSON 和校验和；调用方持工具栅栏直到批量发布完毕。 */
 export class FileVersions {
+	readonly lineage: FragmentLineage;
 	private readonly lines: TextFragments;
 	private readonly points: TextFragments;
 	constructor(private readonly directory: string, private readonly workspace: string) {
+		this.lineage = new FragmentLineage(directory);
 		this.lines = new TextFragments(directory);
 		this.points = new TextFragments(directory, "points");
 	}
@@ -146,7 +149,7 @@ export class FileVersions {
 	}
 
 	/** 调用方持恢复栅栏；这里只暂存不可变的片段身份，版本头仍由原事务提交。 */
-	async rebase(edge: PathVersion, live: FileImage, target: FileImage) {
+	async rebase(edge: PathVersion, live: FileImage, target: FileImage, action: "undo" | "redo", readOrigin: OriginReader) {
 		let head: string | undefined;
 		await this.visit([edge], (_, value) => { head = value; return undefined; }, { readOnly: true });
 		if (!head || live.mode !== target.mode || !head.startsWith(checksum(live.bytes) + ":") || !edge.after.startsWith(checksum(target.bytes) + ":")) return;
@@ -162,7 +165,22 @@ export class FileVersions {
 			candidates.push({ table, ...result, exact });
 		}
 		const first = candidates[0];
-		if (!first || candidates.some(c => !c.bytes.equals(first.bytes))) return;
+		if (first && candidates.some(c => !c.bytes.equals(first.bytes))) return;
+		// 合成头即便字节没变也必须进入 WAL；否则下一窗口会把已撤销的中间值复活。
+		let traced;
+		try { traced = await this.lineage.resolve(edge, action, head, live, readOrigin); }
+		catch (error) { rethrowOperationFailure(error); return; }
+		if (traced) {
+			// 对旧的非重叠片段，原身份算法有时比槽重放更精细，但同样要保留版本开关。
+			if (traced.bytes && first && !first.bytes.equals(traced.bytes)) return;
+			const bytes = traced.bytes ?? first?.bytes;
+			if (!bytes) return;
+			const after = token(checksum(bytes));
+			await this.lineage.select(after, traced.selection);
+			for (const c of candidates) await c.table.save(after, c.ids);
+			return { image: { bytes, mode: live.mode }, version: { path: edge.path, before: head, after } };
+		}
+		if (!first) return;
 		const after = candidates.every(c => c.exact) && first.bytes.equals(target.bytes) ? edge.after : token(checksum(first.bytes));
 		for (const c of candidates) await c.table.save(after, c.ids);
 		return { image: { bytes: first.bytes, mode: live.mode }, version: { path: edge.path, before: head, after } };
