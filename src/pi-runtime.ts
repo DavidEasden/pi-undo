@@ -46,7 +46,7 @@ import { StatusReporter } from "./status-reporter.ts";
 import { WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites, type FileImage } from "./session-file-writes.ts";
-import { reconcileWorktree, verifyWorktreeMerge } from "./worktree-checkpoint.ts";
+import { reconcileToolChanges, verifyWorktreeMerge } from "./worktree-checkpoint.ts";
 import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
 import { admitManualFiles, freezeManualDraft, manualObservationConflicts } from "./manual-checkpoint.ts";
 import { WriteProofError } from "./write-proof-error.ts";
@@ -426,6 +426,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		ownedPaths,
 		acquireCommandLock: async (changesFiles) => {
 			const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
+			// 旧子会话可能在交还后重新打开，恢复文件前须重新登记边界。
+			if (changesFiles && proofEnabled && !ownership.hasClaim()) await ownership.claim();
 			await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 			// 空计划仍须和同根的事务、崩溃恢复互斥，但它不读写工作文件或版本头。
 			return ownership.acquireMutationLock(workspaceLock, changesFiles && proofEnabled, deadline);
@@ -446,6 +448,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		requiresToolProof: () => proofEnabled,
 		getPhysicalLeafId: () => manager.getLeafId(),
+		archivedCheckpoints: () => {
+			const branch = physicalBranch(manager, manager.getLeafId());
+			const boundary = findLastIndex(branch, (e) => e.type === "custom" && e.customType === "pi-undo:barrier");
+			return boundary < 0 ? [] : sessionStateFor(manager, branch[boundary]!.id as string).getCheckpoints(sessionIdentity);
+		},
 		reviewOpaque: async (before, run) => {
 			const after = await capture();
 			if (before.coverage !== "complete" || after.coverage !== "complete" || before.topologyFingerprint !== after.topologyFingerprint) return { after };
@@ -455,8 +462,15 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (!await manualSessionBound()) return { after };
 			let frozen: ReturnType<typeof freezeManualDraft> | undefined;
 			const manual = () => frozen ??= freezeManualDraft(store, ownership, restore, before, after, run);
-			const versions = await reconcileWorktree(store, ownership, restore, before, after, toolTopologies.get(after)!, run, delta, manual, capture);
-			return versions ? { after, versions } : { after, draft: await manual() };
+			const versions = await reconcileToolChanges(store, ownership, restore, before, after, toolTopologies.get(after)!, run, delta, manual, capture);
+			if (versions) return { after, versions };
+			const draft = await manual();
+			// 有完整首尾快照却没有可安全认领的文件时，保留该轮；只有明确跳过才可仅撤对话。
+			if (!draft) return { after, versions: [], draft: { after, files: [] } };
+			const proven = draft.files.flatMap((f) => f.proven ? [f.proven] : []);
+			const files = draft.files.filter((f) => !f.proven);
+			if (proven.length) await ownership.claim();
+			return { after, versions: proven, draft: files.length ? { after, files } : undefined };
 		},
 		admitManual: async (before, after, files) => {
 			if (!await manualSessionBound()) throw new Error("无法核验补点会话身份");
@@ -509,7 +523,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return { rollback, target: await store.patchFileImages(topology, target, images), versions: edges };
 		},
 		versionConflicts: (versions) => ownership.versions.conflicts(versions),
-		acquireTreeFence: () => ownership.acquireTreeFence(),
+		acquireTreeFence: async (changesFiles) => {
+			if (changesFiles && !ownership.hasClaim()) await ownership.claim();
+			return ownership.acquireTreeFence();
+		},
 		findUserEntryAfter: (startEntryId) => findUserEntryAfter(manager, startEntryId),
 		resolveSessionTarget: (action, checkpoint) => action === "undo"
 			? logicalLeafAt(manager, entryParent(manager, checkpoint.userEntryId))
@@ -671,14 +688,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		onSettlement: async (settlement: SettlementDiagnostic, writeProofNotice) => {
 			if (settlement.outcome === "failed" && settlement.failureStage === "settled.writeProof") {
 				const detail = writeProofNotice ? `：${writeProofNotice}` : "";
+				context.ui.notify(`本轮无法确认文件写入归属${detail}。本轮未建立撤销点，旧记录仍可用 /diff 查看。`, "warning");
+			} else if (settlement.outcome === "ok") {
 				const preview = controller?.manualPreview();
-				const hint = preview
-					? `发下一条消息前，可运行 /undo-checkpoint 从 ${preview.files.length} 个可核验文件中选择补记；若直接继续，下一轮成功后从新起点记录。`
-					: "下一轮成功后从新起点记录。";
-				context.ui.notify(`本轮无法确认文件写入归属${detail}。已暂停 /undo 和 /redo；pi-undo 未回滚文件。${hint}`, "warning");
+				if (preview && !preview.files.length) context.ui.notify("本轮有无法核验的文件变化，未授予文件恢复权限。撤销时可选择仅撤对话。", "warning");
+				else if (preview) context.ui.notify(`本轮已记录 ${settlement.changedFiles ?? 0} 个文件，另有 ${preview.files.length} 个待确认。撤销时选择，或用 /undo-checkpoint 提前确认。`, "info");
 			}
 			if (settlement.outcome === "ok" && settlement.skippedNestedPaths !== undefined) {
-				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销`, "info");
+				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销。子窗口正常退出后可用 /undo-reclaim <相对目录> 收回。`, "info");
 			}
 			if (settlement.outcome === "ok" && settlement.fastPath !== "session_only") maintenance.schedule();
 			if (settlement.outcome === "ok" && settlement.durationMs < 1_000 && settlement.fastPath === undefined) return;
@@ -688,29 +705,43 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			});
 		},
 	};
-	const startupRecovery = await recoverWithLock();
-	historyBoundary = await loadRecoveryBoundary(privateRoot, sessionIdentity);
-	const view = historyView(manager, sessionIdentity, historyBoundary);
-	const rebuilt = view.incomplete ? { undoStack: [], redoStack: [], historyPaused: true } : rebuildControllerState(view.source, sessionIdentity);
-	const pending = [...(rebuilt.undoStack ?? []), ...(rebuilt.redoStack ?? []).map((entry) => entry.checkpoint)]
-		.filter((checkpoint) => isCheckpointAfterPending(checkpoint));
-	for (const checkpoint of pending) {
-		const id = await afterIndex.load(checkpoint);
-		if (id !== undefined) resolvedAfter.set(checkpoint.checkpointId, id);
+	const endSession = await ownership.trackSession(privateRoot);
+	let startupRecovery: Awaited<ReturnType<typeof recoverWithLock>>;
+	try {
+		startupRecovery = await recoverWithLock();
+		historyBoundary = await loadRecoveryBoundary(privateRoot, sessionIdentity);
+		const view = historyView(manager, sessionIdentity, historyBoundary);
+		const rebuilt = view.incomplete ? { undoStack: [], redoStack: [], historyPaused: true } : rebuildControllerState(view.source, sessionIdentity);
+		const pending = [...(rebuilt.undoStack ?? []), ...(rebuilt.redoStack ?? []).map((entry) => entry.checkpoint)]
+			.filter((checkpoint) => isCheckpointAfterPending(checkpoint));
+		for (const checkpoint of pending) {
+			const id = await afterIndex.load(checkpoint);
+			if (id !== undefined) resolvedAfter.set(checkpoint.checkpointId, id);
+		}
+		controller = new UndoControllerImpl(dependencies, {
+			...rebuilt,
+			undoStack: rebuilt.undoStack?.map((checkpoint) => applyResolvedAfter(checkpoint, resolvedAfter)),
+			redoStack: rebuilt.redoStack?.map((entry) => ({ ...entry, checkpoint: applyResolvedAfter(entry.checkpoint, resolvedAfter) })),
+			resolvedAfter,
+			locked: startupRecovery.kind === "locked",
+			recoveryReason: startupRecovery.kind === "locked" ? startupRecovery.reason : undefined,
+			recoveryCompleted: true,
+		});
+	} catch (error) {
+		await endSession(false);
+		await discovery.dispose();
+		throw error;
 	}
-	controller = new UndoControllerImpl(dependencies, {
-		...rebuilt,
-		undoStack: rebuilt.undoStack?.map((checkpoint) => applyResolvedAfter(checkpoint, resolvedAfter)),
-		redoStack: rebuilt.redoStack?.map((entry) => ({ ...entry, checkpoint: applyResolvedAfter(entry.checkpoint, resolvedAfter) })),
-		resolvedAfter,
-		locked: startupRecovery.kind === "locked",
-		recoveryReason: startupRecovery.kind === "locked" ? startupRecovery.reason : undefined,
-		recoveryCompleted: true,
-	});
 	const activeController = controller;
-	if (activeController === undefined) throw new Error("pi-undo controller 初始化失败");
 	return {
 		controller: activeController,
+		async reclaim(path: string): Promise<void> {
+			const lease = await ownership.acquireMutationLock(workspaceLock, true, Date.now() + COMMAND_LOCK_WAIT_MS);
+			try {
+				if (activeController.history().locked || (await journal.loadPending()).length) throw new Error("请先完成恢复事务");
+				await ownership.reclaim(path);
+			} finally { await lease.release(); }
+		},
 		toolWrites: {
 			enable: () => { writes.enable(); proofEnabled = true; },
 			before: writes.before.bind(writes), result: writes.result.bind(writes), end: writes.end.bind(writes),
@@ -723,15 +754,17 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			? { reason: startupRecovery.reason, files: startupRecovery.files, opId: startupRecovery.opId }
 			: undefined,
 		async dispose(): Promise<void> {
+			let clean = false;
 			try {
 				await maintenance.dispose();
 				await activeController.dispose();
 				await writes.dispose();
 				await finalizationQueue;
 				if (isUnconfirmedExit(finalizationFailure)) throw finalizationFailure;
+				clean = !activeController.history().locked && (await journal.loadPending()).length === 0;
 			} finally {
-				await discovery.dispose();
-				reporter.endOperation();
+				try { await endSession(clean); }
+				finally { await discovery.dispose(); reporter.endOperation(); }
 			}
 		},
 		setCommandContext(next: ExtensionCommandContext | undefined): void {

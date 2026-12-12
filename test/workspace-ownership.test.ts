@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -56,6 +56,61 @@ describe("持久工作区归属边界", () => {
 		await expect(WorkspaceOwnership.register(registry, workspace, privateRoot)).rejects.toThrow();
 		await expect(WorkspaceOwnership.register(join(temp, "new-registry"), workspace, privateRoot)).rejects.toThrow();
 		await expect(WorkspaceOwnership.register(join(workspace, "bad-registry"), workspace)).rejects.toThrow();
+	});
+
+	it("异常退出只能由原存储正常结束后交还，重复关闭不影响其他窗口", async () => {
+		const sub = join(workspace, "sub");
+		await mkdir(sub);
+		const parent = await WorkspaceOwnership.open(registry, workspace);
+		const child = await WorkspaceOwnership.register(registry, sub);
+		const close = await child.trackSession("子会话目录");
+		await close(false);
+		await (await child.trackSession("其他会话目录"))(true);
+		await expect(parent.reclaim("sub")).rejects.toThrow("正常关闭");
+		const finish = await child.trackSession("子会话目录");
+		await close(true);
+		await expect(parent.reclaim("sub")).rejects.toThrow("仍在使用");
+		await finish(true); await finish(true);
+		await parent.reclaim("sub");
+		expect(await parent.ownedPaths(["sub/A"])).toEqual(["sub/A"]);
+	});
+
+	it("父项目等待子项目时，其他项目仍可写入；唤醒后须重新核对目标", async () => {
+		const sub = join(workspace, "sub"), other = join(temp, "other");
+		await mkdir(sub); await mkdir(other);
+		const parent = await WorkspaceOwnership.open(registry, workspace);
+		const child = await WorkspaceOwnership.open(registry, sub);
+		const sibling = await WorkspaceOwnership.open(registry, other);
+		const held = await child.acquireToolFence(undefined, ["A"]);
+		const waiting = vi.spyOn(WorkspaceLock.prototype, "waitForRelease");
+		const queued = parent.acquireToolFence(undefined, ["B"]);
+		try {
+			await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+			await (await sibling.acquireToolFence({ deadlineMs: Date.now() + 1000, label: "独立项目" }, ["中文 文件"])).release();
+		} finally {
+			waiting.mockRestore();
+			await held.release();
+			await (await queued).release();
+		}
+	});
+
+	it("父子范围、硬链接和全局恢复都与在途局部工具互斥", async () => {
+		const sub = join(workspace, "sub"), other = join(temp, "other");
+		await mkdir(sub); await mkdir(other);
+		await writeFile(join(sub, "A"), "子");
+		await link(join(sub, "A"), join(other, "alias"));
+		const parent = await WorkspaceOwnership.open(registry, workspace);
+		const child = await WorkspaceOwnership.open(registry, sub);
+		const sibling = await WorkspaceOwnership.open(registry, other);
+		const active = await child.acquireToolFence(undefined, ["B"]);
+		const limit = () => ({ deadlineMs: Date.now() + 80, label: "测试" });
+		try {
+			await expect(parent.acquireToolFence(limit(), ["C"])).rejects.toMatchObject({ code: "lock_timeout" });
+			await expect(sibling.acquireToolFence(limit(), ["alias"])).rejects.toMatchObject({ code: "lock_timeout" });
+			await expect(sibling.acquireToolFence(limit())).rejects.toMatchObject({ code: "lock_timeout" });
+			await (await sibling.acquireToolFence(undefined, ["C"])).release();
+		} finally { await active.release(); }
+		await (await parent.acquireToolFence()).release();
 	});
 
 	it("实际进程共用工具批次锁和版本头：另一进程不能穿过本次写入或冒领其版本", async () => {

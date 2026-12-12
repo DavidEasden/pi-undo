@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 
 import { fsyncDirectory, fsyncFile } from "./atomic-fs.ts";
 import { assertCursor, canonicalJson, checksum, validWriteVersions } from "./encoding.ts";
+import { applyDecision, validReview } from "./review.ts";
 import { MAX_MANUAL_PATHS, type CheckpointRecord, type CursorState, type ManifestId, type SessionFileIdentity } from "./model.ts";
 
 export interface SessionEntry {
@@ -47,15 +48,26 @@ export class SessionState {
 	 */
 	getCheckpoints(sessionIdentity: SessionFileIdentity): readonly CheckpointRecord[] {
 		assertSessionFileIdentity(sessionIdentity);
-		const branch = this.physicalBranch();
+		const all = this.entryIndex();
+		const branch = this.physicalBranch(all);
 		const positions = new Map(branch.map((entry, index) => [entry.id, index]));
 		const entries = new Map(branch.map((entry) => [entry.id, entry]));
 		const candidates: CheckpointRecord[] = [];
+		// 撤销后决定可脱离物理分支。按原检查点一次建索引，重复决定一律不生效。
+		const decisions = new Map<string, SessionEntry | null>();
+		for (const entry of all.values()) {
+			if (entry.type !== "custom" || entry.customType !== "pi-undo:review" || !isRecord(entry.data)) continue;
+			const id = entry.data.checkpointId;
+			if (typeof id === "string") decisions.set(id, decisions.has(id) ? null : entry);
+		}
 		for (const entry of branch) {
 			if (entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint") continue;
 			try {
 				const checkpoint = checkpointFromEntry(entry, sessionIdentity);
-				if (isCheckpointChainTrusted(checkpoint, entry.id, positions, entries)) candidates.push(checkpoint);
+				if (!isCheckpointChainTrusted(checkpoint, entry.id, positions, entries)) continue;
+				const decision = checkpoint.review && decisions.get(checkpoint.checkpointId);
+				candidates.push(decision && logicalLeafFrom(all, decision.parentId) === checkpoint.endLeafId
+					? applyDecision(checkpoint, decision.data) : checkpoint);
 			} catch {
 				// Session 历史是外部持久化输入；无效 checkpoint 只能被排除。
 			}
@@ -137,8 +149,7 @@ export class SessionState {
 		return checkpoint.afterManifestId;
 	}
 
-	private physicalBranch(): readonly SessionEntry[] {
-		const entries = this.entryIndex();
+	private physicalBranch(entries = this.entryIndex()): readonly SessionEntry[] {
 		const result: SessionEntry[] = [];
 		let current = this.source.getLeafId();
 		const visited = new Set<string>();
@@ -329,6 +340,12 @@ function checkpointFromEntry(entry: SessionEntry, expectedIdentity: SessionFileI
 		if (!Array.isArray(record.changedPaths) || !validWriteVersions(record.writeVersions, record.changedPaths)) throw new Error("检查点写入版本无效");
 		if (record.writeScope === "manual-files-v1" && (!record.changedPaths.length || record.changedPaths.length > MAX_MANUAL_PATHS ||
 			record.changedPaths.includes(".") || record.beforeManifestId === record.afterManifestId)) throw new Error("手动检查点范围无效");
+		if (record.review !== undefined) {
+			if (record.writeScope !== "tool-files-v1" || record.beforeManifestId === record.afterManifestId ||
+				!validReview(record.review, record.changedPaths) || !isCanonicalChangedPaths(record.review.map((f) => f.path))) throw new Error("待确认范围无效");
+			fields.push("review");
+			fields.sort();
+		}
 		fields.push("writeScope", "writeVersions");
 	}
 	if (Object.keys(record).sort().join("\0") !== fields.join("\0") || record.schemaVersion !== 1 ||

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 
 import { readScopedEntries } from "./diff-view.ts";
 import { checksum, standaloneRootChanges } from "./encoding.ts";
-import { FILES_IGNORE_POLICY, MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
+import { FILES_IGNORE_POLICY, type ReviewFile, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
 import { allCompleted, checkOperation } from "./operation-context.ts";
 import { assertNoSymlinkParents, sortedPathOverlaps } from "./path-safety.ts";
 import type { RestoreEngine } from "./restore-engine.ts";
@@ -14,14 +14,8 @@ import type { SnapshotStore } from "./snapshot-store.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { matches, WriteConflict } from "./write-checkpoint.ts";
 
-export interface ManualFile {
-	readonly path: string;
-	readonly status: "新增" | "修改" | "删除";
-	readonly stamp: string;
-	readonly head: string;
+export interface ManualFile extends ReviewFile {
 	readonly proven?: PathVersion;
-	readonly beforeNonce: string;
-	readonly afterNonce: string;
 }
 export interface ManualDraft { readonly after: SnapshotManifest; readonly files: readonly ManualFile[] }
 export interface ManualPreview { readonly id: string; readonly files: readonly Pick<ManualFile, "path" | "status">[] }
@@ -60,7 +54,6 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 		after.coverage !== "complete" || before.topologyFingerprint !== after.topologyFingerprint) return;
 	const excluded = run.manualExcludedRoots ?? [];
 	const paths = [...new Set([...run.witnesses.keys(), ...run.files.keys()])].filter((p) => !sortedPathOverlaps(excluded, p)).sort();
-	if (paths.length > MAX_MANUAL_PATHS) return;
 	const owned = await ownership.ownedPaths(paths), scope = new Set(owned);
 	const ignored = [...before.roots, ...after.roots].flatMap((r) => r.ignoredPresentPaths.map((p) =>
 		r.relativeRoot === "." ? p : r.relativeRoot + "/" + p)).sort();
@@ -73,6 +66,8 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 		const groups = new Map<ManifestId, string[]>();
 		for (const [path, witness] of run.witnesses) {
 			if (!allowed.has(path) || witness[side] === reference.manifestId) continue;
+			// 内置编辑后又格式化：工具窗口开始时必须正好接上该编辑的内容和版本。
+			if (side === "before" && run.files.has(path)) continue;
 			const group = groups.get(witness[side]) ?? []; group.push(path); groups.set(witness[side], group);
 		}
 		for (const [id, group] of groups) {
@@ -81,18 +76,34 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 			for (const path of conflicts) allowed.delete(path);
 		}
 	}
+	const mixed = new Map<ManifestId, string[]>();
+	for (const [path, witness] of run.witnesses) {
+		if (!allowed.has(path) || !run.files.has(path)) continue;
+		const group = mixed.get(witness.before) ?? []; group.push(path); mixed.set(witness.before, group);
+	}
+	for (const [id, group] of mixed) {
+		const snapshot = await store.loadManifest(id, { immutable: true });
+		const entries = await readScopedEntries(store, snapshot, new Set(group), true);
+		for (const path of group) {
+			const version = run.versions.get(path);
+			if (!version || version.after !== run.witnesses.get(path)!.preceding ||
+				!matches(run.files.get(path)!.after, entries.get(path)?.entry, filesBackend)) allowed.delete(path);
+		}
+	}
 	const files: ManualFile[] = [];
 	for (const path of allowed) {
 		const a = left.get(path)?.entry, b = right.get(path)?.entry;
 		if ((a && a.kind !== "file") || (b && b.kind !== "file") || sortedPathOverlaps(ignored, path) ||
 			(a?.blobId === b?.blobId && a?.mode === b?.mode) || before.roots.some((r) => r.relativeRoot === path)) continue;
 		const write = run.files.get(path), witness = run.witnesses.get(path), proven = run.versions.get(path);
-		if (write && (witness || !proven || !matches(write.before, a, filesBackend) || !matches(write.after, b, filesBackend))) continue;
+		if (write && (!proven || !matches(write.before, a, filesBackend) || (!witness && !matches(write.after, b, filesBackend)))) continue;
 		const head = witness?.head ?? proven?.after;
 		if (!head) continue;
 		await assertNoSymlinkParents(ownership.workspace, [path]);
 		const stamp = await fileStamp(ownership.workspace, path, b !== undefined);
-		if (stamp) files.push({ path, status: a ? b ? "修改" : "删除" : "新增", stamp, head, proven,
+		const prior = write ? proven?.before : witness?.preceding;
+		if (stamp) files.push({ path, status: a ? b ? "修改" : "删除" : "新增", stamp, head,
+			...(!witness && proven ? { proven } : {}), ...(prior ? { prior } : {}),
 			beforeNonce: randomUUID(), afterNonce: randomUUID() });
 	}
 	const invalid = new Set(await ownership.versions.conflicts(files.map((f) => ({ path: f.path, before: f.head, after: f.head }))));
@@ -124,7 +135,9 @@ export async function admitManualFiles(store: SnapshotStore, ownership: Workspac
 		if (f.proven) { versions.push(f.proven); continue; }
 		const old = await digest(before, a, f.path), base = mergeBases?.get(f.path);
 		if (base !== undefined && base !== old && !base.startsWith(old + ":")) throw new WriteConflict([f.path]);
-		versions.push({ path: f.path, before: base?.startsWith(old + ":") ? base : `${old}:${f.beforeNonce}`,
+		// 只衔接工具开始时记录的版本，且其摘要必须和轮前快照吻合，不从当前文件反推版本。
+		const previous = base ?? f.prior;
+		versions.push({ path: f.path, before: previous?.startsWith(old + ":") ? previous : `${old}:${f.beforeNonce}`,
 			after: `${await digest(after, b, f.path)}:${f.afterNonce}` });
 	}
 	const transitions = versions.map((v, i) => ({ ...v, before: files[i]!.head }));
@@ -133,7 +146,6 @@ export async function admitManualFiles(store: SnapshotStore, ownership: Workspac
 	await assertNoSymlinkParents(ownership.workspace, paths);
 	for (const f of files) if (await fileStamp(ownership.workspace, f.path, f.status !== "删除") !== f.stamp) throw new WriteConflict([f.path]);
 	await ownership.claim();
-	// 只有内置回执和已核验快进才能衔接原版本链；手动认领的不明工具从新版本链开始。
 	await ownership.versions.advance(transitions.filter((v) => v.before !== v.after));
 	return versions;
 }

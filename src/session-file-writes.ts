@@ -15,7 +15,7 @@ import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 export interface FileImage { readonly bytes: Buffer; readonly mode: number }
 export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage }
 export interface MergeReceipt { readonly base: string; readonly stamp: string }
-export interface OpaqueWitness { readonly before: ManifestId; readonly after: ManifestId; readonly head: string; readonly interrupted: boolean; readonly merge?: MergeReceipt }
+export interface OpaqueWitness { readonly before: ManifestId; readonly after: ManifestId; readonly head: string; readonly interrupted: boolean; readonly preceding?: string; readonly merge?: MergeReceipt }
 export interface RunWrites {
 	/** 只记工具栅栏内观察到的不明差异；null 表示无法安全保留补记候选。 */
 	witnesses?: Map<string, OpaqueWitness> | null;
@@ -46,10 +46,8 @@ function excludeUnstableRoots(run: RunWrites, changes: readonly string[] | undef
 function manualCandidates(run: RunWrites, unknown: ReadonlySet<string>): Set<string> | undefined {
 	if (run.witnesses === null) return;
 	const excluded = run.manualExcludedRoots ?? [], candidates = new Set<string>();
-	let count = run.witnesses?.size ?? 0;
 	for (const path of unknown) {
 		if (sortedPathOverlaps(excluded, path)) continue;
-		if (!run.witnesses?.has(path) && ++count > MAX_MANUAL_PATHS) { run.witnesses = null; return; }
 		candidates.add(path);
 	}
 	return candidates;
@@ -145,7 +143,7 @@ export class SessionFileWrites {
 	}
 
 	async before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal,
-		onWait?: (pid: number) => void): Promise<{ block: true; reason: string } | undefined> {
+		onWait?: (pid: number) => void, localPaths?: readonly string[]): Promise<{ block: true; reason: string } | undefined> {
 		if (!this.enabled || (builtin && READ_ONLY.has(event.toolName))) return;
 		// 不能先取工具栅栏再等输入快照的工作区锁：恢复事务使用相反的取锁顺序。
 		await this.beforeFileTool?.(signal);
@@ -159,7 +157,7 @@ export class SessionFileWrites {
 		this.calls.set(event.toolCallId, call);
 		try {
 			// Pi 并行批次先发出全部 tool_call 才执行工具；同一批共用一把锁，不能逐调用等自己的锁。
-			await (this.fence ??= this.ownership.acquireToolFence(signal ? { signal, onWait } : undefined));
+			await (this.fence ??= this.ownership.acquireToolFence(signal ? { signal, onWait } : undefined, localPaths));
 		} catch (error) {
 			this.calls.delete(event.toolCallId);
 			if (this.calls.size === 0) this.fence = undefined;
@@ -345,7 +343,7 @@ export class SessionFileWrites {
 					for (const [path, head] of heads) {
 						const previous = records.get(path), receipt = !previous ? mergeReceipts?.get(path) : undefined;
 						records.set(path, { before: previous?.before ?? observation.before, after: observation.after,
-							head: head.invalid, interrupted: interrupted.has(path),
+							head: head.invalid, interrupted: interrupted.has(path), preceding: previous ? previous.preceding : head.previous,
 							...(receipt ? { merge: { stamp: receipt.stamp, base: head.previous?.startsWith(receipt.base + ":")
 								? head.previous : receipt.base } } : {}) });
 					}

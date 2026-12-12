@@ -108,7 +108,40 @@ export class WorkspaceLock {
 		});
 	}
 
+	/** 仅用于由外层入口锁保护发布的独立锁目录；释放和续租仍可能与读取交错。 */
+	async activeIdentities(): Promise<string[]> {
+		const result: string[] = [];
+		const names = await readdir(this.lockRoot).catch((error) => {
+			if (hasErrorCode(error, "ENOENT")) return [];
+			throw error;
+		});
+		for (const name of names) {
+			if (!name.endsWith(".lock")) continue;
+			const dir = join(this.lockRoot, name);
+			let state = await readOwnerState(dir);
+			for (let i = 0; state.kind === "invalid" && i < RELEASE_HANDOFF_RETRIES; i++) {
+				await delay(RELEASE_HANDOFF_RETRY_MS);
+				state = await readOwnerState(dir);
+			}
+			if (state.kind === "missing") continue;
+			if (state.kind !== "valid" || workspaceLockPath(this.lockRoot, state.owner.workspaceIdentity) !== dir) {
+				throw new WorkspaceLockError("lock_compromised", "无法核验在用的工作区写入锁");
+			}
+			result.push(state.owner.workspaceIdentity);
+		}
+		return result;
+	}
+
 	async acquire(workspaceIdentity: string, options?: WorkspaceLockWait): Promise<WorkspaceLockLease> {
+		return (await this.waitForTurn(workspaceIdentity, options, true))!;
+	}
+
+	/** 只等待当前租约结束，不发布新租约；调用方须回到入口锁内重新核验所有冲突范围。 */
+	async waitForRelease(workspaceIdentity: string, options?: WorkspaceLockWait): Promise<void> {
+		await this.waitForTurn(workspaceIdentity, options, false);
+	}
+
+	private async waitForTurn(workspaceIdentity: string, options: WorkspaceLockWait | undefined, publish: boolean) {
 		if (workspaceIdentity.length === 0) {
 			throw new WorkspaceLockError("lock_compromised", "workspace identity 不能为空");
 		}
@@ -127,7 +160,7 @@ export class WorkspaceLock {
 			wait?.signal.throwIfAborted();
 			if (limit && this.clock() >= ordinaryDeadline) throw timedOut();
 			const localOwner = this.localReleases.get(lockDirectory);
-			if (tryPublish) {
+			if (publish && tryPublish) {
 				const lease = await this.tryAcquire(lockDirectory, workspaceIdentity);
 				if (lease) {
 					// 取消与原子发布交错时，交还自己刚取得的锁；不能遗留迟到的租约。
@@ -137,6 +170,7 @@ export class WorkspaceLock {
 				}
 			}
 			const state = await readOwnerState(lockDirectory), now = this.clock();
+			if (!publish && state.kind === "missing") return;
 			const live = wait && liveOwner(state, workspaceIdentity, now);
 			tryPublish = !live; // 健康持锁期间只读轮询，不反复创建候选目录。
 			if (live && (live.nonce !== observed?.nonce || live.leaseExpiresAt > observed.leaseExpiresAt)) {

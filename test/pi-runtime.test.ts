@@ -48,7 +48,7 @@ describe("Pi runtime restart", () => {
 			expect(await runtime.controller.redo()).toMatchObject({ code: "noop" });
 			const manifests = vi.spyOn(SnapshotStore.prototype, "loadManifest");
 			try {
-				expect(await runtime.controller.beforeTree({ targetLeafId: "assistant-1" })).toEqual({ cancel: true });
+			await expect(runtime.controller.beforeTree({ targetLeafId: "assistant-1" })).resolves.toEqual({ cancel: true, sessionOnlyAvailable: true });
 				expect(manifests).not.toHaveBeenCalled();
 			} finally { manifests.mockRestore(); }
 		},

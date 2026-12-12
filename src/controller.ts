@@ -20,6 +20,7 @@ import type {
 import type { ManualDraft, ManualFile, ManualPreview } from "./manual-checkpoint.ts";
 import type { RunWrites } from "./session-file-writes.ts";
 import { WriteConflict } from "./write-checkpoint.ts";
+import { applyDecision, reviewDecision } from "./review.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { WorkspaceLockError } from "./workspace-lock.ts";
 import type { RestorePlan, RestoreResult } from "./restore-engine.ts";
@@ -55,6 +56,7 @@ export interface ControllerDependencies {
 	readonly takeToolWrites?: () => Promise<RunWrites | undefined>;
 	readonly requiresToolProof?: () => boolean;
 	readonly getPhysicalLeafId?: () => string | null;
+	readonly archivedCheckpoints?: () => readonly CheckpointRecord[];
 	readonly reviewOpaque?: (before: SnapshotManifest, run: RunWrites) => Promise<{
 		readonly after: SnapshotManifest; readonly versions?: readonly PathVersion[]; readonly draft?: ManualDraft;
 	}>;
@@ -68,7 +70,7 @@ export interface ControllerDependencies {
 	readonly fragmentRestore?: (versions: readonly PathVersion[], source: ManifestId, target: ManifestId, conflicts: readonly string[], action: "undo" | "redo") =>
 		Promise<{ rollback: SnapshotManifest; target: SnapshotManifest; versions: PathVersion[] } | undefined>;
 	readonly versionConflicts?: (versions: readonly PathVersion[]) => Promise<readonly string[]>;
-	readonly acquireTreeFence?: () => Promise<{ release(): Promise<void> }>;
+	readonly acquireTreeFence?: (changesFiles?: boolean) => Promise<{ release(): Promise<void> }>;
 	readonly findUserEntryAfter: (startEntryId: string) => string | null;
 	readonly resolveSessionTarget: (action: "undo" | "redo", checkpoint: CheckpointRecord) => string | null;
 	readonly navigateSession: (action: "undo" | "redo", checkpoint: CheckpointRecord) => Promise<{
@@ -234,11 +236,13 @@ export interface InputContext {
 }
 
 export interface SessionBeforeTreeEvent {
+	readonly sessionOnly?: boolean;
 	readonly targetLeafId: string | null;
 	readonly signal?: AbortSignal;
 }
 
 export interface SessionBeforeTreeResult {
+	readonly sessionOnlyAvailable?: boolean;
 	readonly cancel: true;
 }
 
@@ -256,6 +260,7 @@ export interface HistoryState {
 export interface UndoController {
 	/** 只读的 undo 栈视图（栈底在前）；仅供 /diff 等展示使用。 */
 	listCheckpoints(): readonly CheckpointRecord[];
+	listDiffCheckpoints?(): readonly CheckpointRecord[];
 	manualPreview?(): ManualPreview | undefined;
 	confirmManual?(id: string, paths: readonly string[]): Promise<OperationResult>;
 	prepareInput(text: string, context: InputContext): Promise<InputEventResult>;
@@ -350,8 +355,8 @@ export class UndoControllerImpl implements UndoController {
 		readonly cursor?: SettledChangeCursor;
 	}>();
 	private staged: StagedRun | undefined;
-	private manual?: { barrier: string; staged: StagedRun; user: string; end: string; draft: ManualDraft };
 	private pendingTree: PendingTree | undefined;
+	private conversationLease?: { release(): Promise<void> };
 	private locked = false;
 	private lockedReason: string | undefined;
 	private historyPaused = false;
@@ -417,7 +422,6 @@ export class UndoControllerImpl implements UndoController {
 
 	async dispose(): Promise<void> {
 		this.disposed = true;
-		this.manual = undefined;
 		this.stopKeepAlive();
 		this.cancelOperation();
 		for (const scope of this.backgroundScopes) scope.cancel();
@@ -537,6 +541,12 @@ export class UndoControllerImpl implements UndoController {
 
 	listCheckpoints(): readonly CheckpointRecord[] {
 		return [...this.undoStack];
+	}
+
+	listDiffCheckpoints(): readonly CheckpointRecord[] {
+		const current = new Set(this.undoStack.map((cp) => cp.checkpointId));
+		const archived = this.dependencies.archivedCheckpoints?.().filter((cp) => !current.has(cp.checkpointId)) ?? [];
+		return [...archived, ...this.undoStack];
 	}
 
 	async prepareInput(text: string, context: InputContext): Promise<InputEventResult> {
@@ -677,7 +687,6 @@ export class UndoControllerImpl implements UndoController {
 	}
 
 	private beginRun(): RunCompletion {
-		this.manual = undefined;
 		this.lastSettlementDiagnostic = undefined;
 		this.dependencies.beginToolWrites?.();
 		this.finishRun(this.runCompletion);
@@ -828,17 +837,14 @@ export class UndoControllerImpl implements UndoController {
 		else this.startKeepAlive();
 	}
 
-	private async pauseHistory(reason: string, manual?: Pick<CheckpointRecord, "startEntryId" | "beforeManifestId" | "afterManifestId">): Promise<string | null> {
-		this.manual = undefined;
+	private async pauseHistory(reason: string): Promise<void> {
 		this.historyPaused = true;
 		this.undoStack.length = 0;
 		this.redoStack.length = 0;
 		try {
-			const id = await this.dependencies.appendControl("pi-undo:barrier", { reason, ...(manual ? { manual } : {}) });
-			if (id !== null) return id;
+			if (await this.dependencies.appendControl("pi-undo:barrier", { reason }) !== null) return;
 		} catch { /* 没有可靠的物理边界时不能恢复旧栈。 */ }
 		this.lock("barrier_entry_missing");
-		return null;
 	}
 
 	private recordCaptureFailure(error: unknown): void {
@@ -912,7 +918,7 @@ export class UndoControllerImpl implements UndoController {
 		const startedAt = performance.now();
 		let failureStage = "settled.capture";
 		let writeProofNotice: string | undefined;
-		let draft: ManualDraft | undefined, reviewedLeaf: string | null | undefined;
+		let draft: ManualDraft | undefined;
 		let failureName: string | undefined;
 		let failureCode: string | undefined;
 		let changedFiles: number | undefined;
@@ -968,12 +974,16 @@ export class UndoControllerImpl implements UndoController {
 				failureStage = "settled.writeProof";
 				await toolWrites.versionsReady;
 				if (toolWrites.failure.code === "unattributed_paths" && this.dependencies.reviewOpaque) {
-					reviewedLeaf = this.dependencies.getLogicalLeafId();
+					const reviewedLeaf = this.dependencies.getLogicalLeafId();
 					const review = await measure(failureStage, () => this.withCaptureLock(() =>
 						this.dependencies.reviewOpaque!(staged.before, toolWrites), true));
 					if (!this.locked && !this.disposed && reviewedLeaf === this.dependencies.getLogicalLeafId()) {
-						if (review.versions) { after = review.after; reconciledVersions = review.versions; changedPaths = review.versions.map((v) => v.path); }
-						else draft = review.draft;
+						if (review.versions) {
+							after = review.after;
+							reconciledVersions = review.versions;
+							changedPaths = review.versions.map((v) => v.path);
+							draft = review.draft;
+						}
 					}
 				}
 				if (!after) throw toolWrites.failure;
@@ -1026,7 +1036,8 @@ export class UndoControllerImpl implements UndoController {
 			}
 			changedFiles = changedPaths.length;
 			const endLeafId = this.dependencies.getLogicalLeafId() ?? staged.startEntryId;
-			const checkpoint = this.createCheckpoint({ ...staged, before: checkpointBefore }, after, changedPaths, userEntryId, endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)));
+			const checkpoint = this.createCheckpoint({ ...staged, before: checkpointBefore }, after, changedPaths, userEntryId,
+				endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)), draft?.files);
 			failureStage = "settled.checkpoint";
 			const checkpointEntryId = await measure("settled.checkpoint", () =>
 				this.dependencies.appendControl("pi-undo:checkpoint", checkpoint));
@@ -1049,11 +1060,7 @@ export class UndoControllerImpl implements UndoController {
 			failureCode = safeDiagnosticLabel(candidate.code);
 			if (failureStage === "settled.writeProof" && error instanceof WriteProofError) writeProofNotice = error.message;
 			this.recordUnsafeExit(error);
-			const end = this.dependencies.getLogicalLeafId();
-			if (this.disposed || this.locked || !end || reviewedLeaf !== end) draft = undefined;
-			const barrier = await this.pauseHistory("settled_capture_failed", draft ? { startEntryId: staged.startEntryId,
-				beforeManifestId: staged.before.manifestId, afterManifestId: draft.after.manifestId } : undefined);
-			if (barrier && draft && end) this.manual = { barrier, staged, user: userEntryId, end, draft };
+			await this.pauseHistory("settled_capture_failed");
 		} finally {
 			const diagnostic: SettlementDiagnostic = {
 				outcome,
@@ -1079,38 +1086,41 @@ export class UndoControllerImpl implements UndoController {
 	}
 
 	manualPreview(): ManualPreview | undefined {
-		const m = this.manual;
-		if (this.disposed || this.locked || !this.historyPaused || !m || this.dependencies.getPhysicalLeafId?.() !== m.barrier) return;
-		return { id: m.barrier, files: m.draft.files.map(({ path, status }) => ({ path, status })) };
+		const cp = this.undoStack.at(-1);
+		if (this.disposed || this.locked || this.historyPaused || !cp?.review) return;
+		return { id: cp.checkpointId, files: cp.review.map(({ path, status }) => ({ path, status })) };
 	}
 
 	async confirmManual(id: string, paths: readonly string[]): Promise<OperationResult> {
 		if (this.locked) return this.recoveryResult();
 		if (this.disposed || this.operationInFlight || this.settling || this.runCompletion || !this.dependencies.isAgentIdle()) return { code: "busy", changedFiles: 0 };
-		const m = this.manual, admit = this.dependencies.admitManual;
-		const current = () => this.manual === m && !this.disposed && !this.locked && this.historyPaused &&
-			this.dependencies.getPhysicalLeafId?.() === id && this.dependencies.getLogicalLeafId() === m?.end;
-		if (!m || !admit || m.barrier !== id || !current()) return { code: "noop", changedFiles: 0 };
-		const selected = new Set(paths), files = m.draft.files.filter((f) => selected.has(f.path));
-		if (!files.length || files.length !== paths.length) return { code: "noop", changedFiles: 0 };
+		const cp = this.undoStack.at(-1), admit = this.dependencies.admitManual;
+		const leaf = this.dependencies.getPhysicalLeafId?.();
+		const current = () => this.undoStack.at(-1) === cp && !this.disposed && !this.locked && !this.historyPaused &&
+			this.dependencies.getPhysicalLeafId?.() === leaf && this.dependencies.getLogicalLeafId() === cp?.endLeafId;
+		if (!cp?.review || !admit || cp.checkpointId !== id || !current()) return { code: "noop", changedFiles: 0 };
+		const selected = new Set(paths), files = cp.review.filter((f) => selected.has(f.path));
+		if (files.length !== paths.length) return { code: "noop", changedFiles: 0 };
 		this.operationInFlight = true;
 		try {
 			return await this.runBackground(() => this.withCaptureLock(async (): Promise<OperationResult> => {
 				if (!current()) return { code: "busy", changedFiles: 0 };
-				const versions = await admit(m.staged.before, m.draft.after, files);
+				const versions = files.length ? await admit(await this.dependencies.loadManifest(cp.beforeManifestId),
+					await this.dependencies.loadManifest(cp.afterManifestId), files) : [];
 				checkOperation();
 				if (!current()) return { code: "busy", changedFiles: 0 };
-				const cp = this.createCheckpoint(m.staged, m.draft.after, files.map((f) => f.path), m.user, m.end, versions, "manual-files-v1");
+				const decision = reviewDecision(cp, versions);
+				const resolved = applyDecision(cp, decision);
+				if (resolved.review) return { code: "write_conflict", changedFiles: 0 };
 				try {
-					if (!await this.dependencies.appendControl("pi-undo:checkpoint", cp)) throw new Error("checkpoint_entry_missing");
+					if (!await this.dependencies.appendControl("pi-undo:review", decision)) throw new Error("review_entry_missing");
 				} catch {
 					this.lock("manual_checkpoint_append_ambiguous");
 					return this.recoveryResult();
 				}
-				this.undoStack.push(cp);
-				this.historyPaused = false; this.manual = undefined; this.lastSettlementDiagnostic = undefined;
+				this.undoStack[this.undoStack.length - 1] = resolved;
 				return { code: "ok", changedFiles: 0 };
-			}, true));
+			}, files.length > 0));
 		} catch (error) {
 			if (this.recordUnsafeExit(error) || this.locked) return this.recoveryResult();
 			if (error instanceof WriteConflict) return { code: "write_conflict", changedFiles: 0 };
@@ -1150,7 +1160,7 @@ export class UndoControllerImpl implements UndoController {
 		const preparation = runWithOperationContext(scope.context, () => this.prepareTree(event));
 		this.treePreparation = preparation.finally(() => {
 			this.treePreparation = undefined;
-			if (this.pendingTree === undefined) this.finishTreeScope();
+			if (!this.pendingTree && !this.conversationLease) this.finishTreeScope();
 		});
 		return this.treePreparation;
 	}
@@ -1161,22 +1171,25 @@ export class UndoControllerImpl implements UndoController {
 	}
 
 	private async prepareTree(event: SessionBeforeTreeEvent): Promise<SessionBeforeTreeResult | undefined> {
-		// Pi 0.86+ 在树导航期间也会让 isIdle() 暂时返回 false；只有 pi-undo
-		// 已经记录了尚未 settle 的 run 时，才需要中止并取消导航。
-		if (this.staged !== undefined || this.pendingInputCapture !== undefined ||
-			this.runCompletion !== undefined || this.settling !== undefined || this.disposed) {
-			await this.dependencies.abortAgent();
-			return { cancel: true };
-		}
-		if (this.locked || this.historyPaused || this.operationInFlight || this.treeCancellationRequested) return { cancel: true };
+		// 导航请求不应中止正在生成的回复，也不应让上一轮未结算的检查点跨分支。
+		if (this.staged || this.pendingInputCapture || this.runCompletion || this.settling || this.disposed ||
+			this.locked || this.operationInFlight || this.treeCancellationRequested) return { cancel: true };
+		if (this.historyPaused && !event.sessionOnly) return { cancel: true, sessionOnlyAvailable: true };
 		this.operationInFlight = true;
 		let lease: { release(): Promise<void> } | undefined;
+		let preparingJournal = false;
 		try {
 			// 后台物化任务会持有 workspace lock；先等它结束，再进入树导航事务。
 			await this.awaitAllPendingAfter();
 			checkOperation();
 			const scoped = this.dependencies.requiresToolProof?.() === true;
-			lease = await this.dependencies.acquireWorkspaceLock(!scoped);
+			lease = await this.dependencies.acquireWorkspaceLock(!event.sessionOnly && !scoped);
+			if (event.sessionOnly) {
+				if ((await this.dependencies.journal.loadPending()).length) throw new Error("仍有未完成事务");
+				checkOperation();
+				this.conversationLease = lease;
+				return undefined;
+			}
 			const rollback = await this.dependencies.capture();
 			checkOperation();
 			const targetState = await this.dependencies.resolveTreeTarget(event.targetLeafId);
@@ -1199,6 +1212,7 @@ export class UndoControllerImpl implements UndoController {
 			const scope = scoped ? await this.dependencies.treeWriteScope!(rollback, target, this.undoStack, targetState.undoStack) : undefined;
 			const plan = await this.dependencies.planRestore(rollback, target, scope?.paths);
 			const descriptor = this.createDescriptor("tree", rollback, target, plan, targetState.logicalLeafId, scope?.writeVersions);
+			preparingJournal = true;
 			await this.dependencies.journal.prepare(descriptor, plan);
 			this.pendingTree = { descriptor, rollback, target, plan, undoStack: targetState.undoStack, lease };
 			if (this.treeCancellationRequested || this.treeScope?.context.signal.aborted) {
@@ -1212,6 +1226,8 @@ export class UndoControllerImpl implements UndoController {
 				await lease.release().catch(() => { this.lock("workspace_lock_release_failed"); });
 			}
 			this.operationInFlight = false;
+			if (!preparingJournal && !event.sessionOnly && !this.locked && !this.unsafeExit && !this.treeCancellationRequested &&
+				!operationFailure(error)) return { cancel: true, sessionOnlyAvailable: true };
 			return { cancel: true };
 		}
 	}
@@ -1226,15 +1242,32 @@ export class UndoControllerImpl implements UndoController {
 		return this.treeApplication;
 	}
 
+	private async finishConversationTree(moved: boolean): Promise<void> {
+		const lease = this.conversationLease;
+		if (!lease) return;
+		this.conversationLease = undefined;
+		try {
+			// 仅在 Pi 实际移动后截断目标分支的文件历史。其他扩展取消导航时不留屏障。
+			if (moved) {
+				this.lastAppliedTargetManifest = this.warmUpManifest = undefined;
+				await this.pauseHistory("tree_session_only");
+			}
+		} finally {
+			await lease.release().catch(() => this.lock("workspace_lock_release_failed"));
+			this.operationInFlight = false;
+		}
+	}
+
 	private async applyPreparedTree(event: SessionTreeEvent): Promise<void> {
+		if (this.conversationLease) return this.finishConversationTree(true);
 		const pending = this.pendingTree;
 		if (pending === undefined) return;
 		this.pendingTree = undefined;
 		let fence: { release(): Promise<void> } | undefined;
 		try {
 			if (this.dependencies.requiresToolProof?.()) {
-				fence = await this.dependencies.acquireTreeFence!();
 				const paths = pending.descriptor.scopePaths;
+				fence = await this.dependencies.acquireTreeFence!(paths.length > 0);
 				if ((await this.dependencies.ownedPaths!(paths)).length !== paths.length) throw new Error("nested_workspace_conflict");
 				const invalid = await this.dependencies.versionConflicts!(pending.descriptor.writeVersions ?? []);
 				if (invalid.length) throw new WriteConflict(invalid);
@@ -1291,6 +1324,7 @@ export class UndoControllerImpl implements UndoController {
 		this.treeScope?.cancel();
 		await this.treePreparation;
 		await this.treeApplication;
+		await this.finishConversationTree(false);
 		if (this.pendingTree !== undefined) await this.withRecoveryBudget(() => this.cancelPreparedTree());
 		this.finishTreeScope();
 	}
@@ -1397,6 +1431,8 @@ export class UndoControllerImpl implements UndoController {
 			const redo = action === "redo" ? this.redoStack.at(-1) : undefined;
 			const checkpoint = action === "undo" ? this.undoStack.at(-1) : redo?.checkpoint;
 			if (checkpoint === undefined) return done(noop());
+			if (checkpoint.review) return done({ code: "review_required", changedFiles: 0,
+				message: "本轮还有待确认文件，请运行 /undo-checkpoint 选择范围" });
 			if (checkpoint.changedPaths.length && this.dependencies.requiresToolProof?.() && checkpoint.writeScope === undefined) {
 				return done({ code: "legacy_scope_unverified", changedFiles: 0, message: "旧检查点没有窗口写入凭据；可用 /diff 查看，未更改文件或会话" });
 			}
@@ -2002,7 +2038,7 @@ export class UndoControllerImpl implements UndoController {
 		userEntryId: string,
 		endLeafId: string,
 		writeVersions?: readonly PathVersion[],
-		writeScope: NonNullable<CheckpointRecord["writeScope"]> = "tool-files-v1",
+		review?: CheckpointRecord["review"],
 	): CheckpointRecord {
 		const payload = {
 			schemaVersion: 1 as const,
@@ -2013,7 +2049,8 @@ export class UndoControllerImpl implements UndoController {
 			userEntryId,
 			endLeafId,
 			rawPrompt: staged.rawPrompt,
-			...(writeVersions ? { writeScope, writeVersions } : {}),
+			...(writeVersions ? { writeScope: "tool-files-v1" as const, writeVersions } : {}),
+			...(review ? { review } : {}),
 			beforeManifestId: staged.before.manifestId,
 			afterManifestId: after.manifestId,
 			changedPaths: [...changedPaths].sort(),

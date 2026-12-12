@@ -75,6 +75,7 @@ export async function treeWriteScope(store: SnapshotStore, ownership: WorkspaceO
 	};
 	const edges = [...origin.slice(common).reverse().map((cp) => ({ cp, undo: true })), ...destination.slice(common).map((cp) => ({ cp, undo: false }))];
 	for (const { cp, undo } of edges) {
+		if (cp.review) throw new Error("跨越的轮次还有待确认文件");
 		if (cp.changedPaths.length && cp.writeScope !== "tool-files-v1" && cp.writeScope !== "manual-files-v1") throw new Error("旧检查点缺少文件归属凭据");
 		for (const v of cp.writeVersions ?? []) {
 			const edge = undo ? { path: v.path, before: v.after, after: v.before } : v;

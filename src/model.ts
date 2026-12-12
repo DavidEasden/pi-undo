@@ -6,7 +6,7 @@ export function isDependencyBoundary(path: string): boolean {
 	return path === "node_modules" || path.endsWith("/node_modules");
 }
 
-/** 手动认领必须完整列出候选，超限时不拿截断列表代表整轮。 */
+/** 兼容旧版手动检查点的范围校验；新记录按文件保存待确认项。 */
 export const MAX_MANUAL_PATHS = 256;
 
 export type RootState = "active" | "uninitialized" | "broken";
@@ -32,6 +32,7 @@ export type ResultCode =
 	| "legacy_scope_unverified"
 	| "partial_restore"
 	| "recovery_required"
+	| "review_required"
 	| "history_paused"
 	| "refill_skipped"
 	| "refill_failed";
@@ -73,6 +74,16 @@ export interface SnapshotManifest {
 
 export interface PathVersion { readonly path: string; readonly before: string; readonly after: string }
 
+export interface ReviewFile {
+	readonly path: string;
+	readonly status: "新增" | "修改" | "删除";
+	readonly stamp: string;
+	readonly head: string;
+	readonly prior?: string;
+	readonly beforeNonce: string;
+	readonly afterNonce: string;
+}
+
 export interface CheckpointRecord {
 	readonly schemaVersion: 1;
 	readonly checkpointId: string;
@@ -82,6 +93,7 @@ export interface CheckpointRecord {
 	readonly userEntryId: string;
 	readonly endLeafId: string;
 	readonly rawPrompt: string;
+	readonly review?: readonly ReviewFile[];
 	readonly writeScope?: "tool-files-v1" | "manual-files-v1";
 	readonly writeVersions?: readonly PathVersion[];
 	readonly beforeManifestId: ManifestId;

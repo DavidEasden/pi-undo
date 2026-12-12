@@ -7,7 +7,7 @@ import { fsyncDirectory, writeContentAddressed, writeJsonAtomic } from "./atomic
 import { FileVersions } from "./file-versions.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { operationHasUnconfirmedExit } from "./operation-context.ts";
-import { relativeSafePath } from "./path-safety.ts";
+import { assertNoSymlinkEscape, assertNoSymlinkParents, relativeSafePath } from "./path-safety.ts";
 import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 import { WorkspaceLock, type WorkspaceLockLease, type WorkspaceLockWait } from "./workspace-lock.ts";
 
@@ -15,6 +15,13 @@ const fold = (path: string) => path.normalize("NFC").toUpperCase().normalize("NF
 const covers = (parent: string, path: string) => parent === "." || parent === path || path.startsWith(`${parent}/`);
 interface Child { readonly path: string; readonly identity: string | null }
 interface OwnershipIndex { readonly id: string; readonly children: Child[] }
+interface ActiveSession { readonly id: string; readonly pid: number; readonly store: string }
+
+function hasExited(pid: number): boolean {
+	if (pid === 0) return true;
+	try { process.kill(pid, 0); return false; }
+	catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+}
 
 async function directoryIdentity(path: string): Promise<string | undefined> {
 	const stat = await lstat(path, { bigint: true }).catch((error) => {
@@ -29,12 +36,14 @@ async function directoryIdentity(path: string): Promise<string | undefined> {
 /** 打开目录只加载历史；真正产生文件修改才向祖先发布持久边界。 */
 export class WorkspaceOwnership {
 	private readonly locks: WorkspaceLock;
+	private readonly scopes: WorkspaceLock;
 	readonly versions: FileVersions;
 	private indexId?: string;
 	private claimed = false;
 
 	private constructor(private readonly directory: string, readonly workspace: string, private readonly identity: string) {
 		this.locks = new WorkspaceLock({ lockRoot: join(directory, "locks") });
+		this.scopes = new WorkspaceLock({ lockRoot: join(directory, "tool-scopes-v1") });
 		this.versions = new FileVersions(join(directory, "file-versions-v1"), workspace);
 	}
 
@@ -70,6 +79,8 @@ export class WorkspaceOwnership {
 		if (await directoryIdentity(this.workspace) !== this.identity) throw new Error("workspace_identity_changed：工作区目录已替换或移动");
 	}
 
+	hasClaim(): boolean { return this.claimed; }
+
 	async claim(): Promise<void> {
 		await this.checkIdentity();
 		if (this.claimed) return;
@@ -82,8 +93,58 @@ export class WorkspaceOwnership {
 		this.claimed = true;
 	}
 
-	/** 同一配置目录的实际工具批次共享栅栏；仅持有至版本发布完毕，不等待模型输出或下一条输入。 */
-	acquireToolFence(wait?: WorkspaceLockWait): Promise<WorkspaceLockLease> { return this.locks.acquire("tool-writes-v1", wait); }
+	/** 入口串行化范围登记，不互相覆盖的本地批次只持各自的范围锁。未知工具和恢复必须等所有在途批次。 */
+	async acquireToolFence(wait?: WorkspaceLockWait, paths?: readonly string[]): Promise<WorkspaceLockLease> {
+		const root = fold(this.workspace);
+		for (;;) {
+			const gate = await this.locks.acquire("tool-writes-v1", wait);
+			let blocking: string | undefined, scoped: WorkspaceLockLease | undefined;
+			try {
+				const active = await this.scopes.activeIdentities();
+				if (paths?.length) blocking = active.find((other) => isWithin(root, other) || isWithin(other, root));
+				if (!blocking) {
+					if (!paths?.length || !await this.localTargets(paths)) {
+						for (const other of active) {
+							if (isWithin(root, other) || isWithin(other, root)) {
+								await this.scopes.waitForRelease(other, wait);
+								await gate.release();
+								await this.scopes.waitForRelease(other, wait);
+								return this.acquireToolFence(wait, paths);
+							}
+							await this.scopes.waitForRelease(other, wait);
+						}
+						return gate;
+					}
+					scoped = await this.scopes.acquire(root, wait);
+				}
+			} catch (error) {
+				await gate.release();
+				throw error;
+			}
+			try { await gate.release(); }
+			catch (error) { await scoped?.release(); throw error; }
+			if (scoped) return scoped;
+			// 仅本项目排队时不能堵住其他项目。醒来后重新核对范围和实际文件，不能直接开始写。
+			await this.scopes.waitForRelease(blocking!, wait);
+		}
+	}
+
+	private async localTargets(paths: readonly string[]): Promise<boolean> {
+		try {
+			await this.checkIdentity();
+			// 排除 Pi 会展开或改写的路径（~、@、特殊空格等）；普通中文文件名和空格无需全局锁。
+			if (paths.some((p) => !/^[\p{L}\p{N}\p{M}_./ -]+$/u.test(p))) return false;
+			await assertNoSymlinkParents(this.workspace, paths);
+			for (const path of paths) {
+				const file = await lstat(join(this.workspace, path)).catch((error) => {
+					if (error.code !== "ENOENT") throw error;
+					return undefined;
+				});
+				if (file && (!file.isFile() || file.nlink !== 1)) return false;
+			}
+			return true;
+		} catch { return false; }
+	}
 
 	async withToolFence<T>(operation: () => Promise<T>): Promise<T> {
 		const lease = await this.acquireToolFence();
@@ -119,6 +180,60 @@ export class WorkspaceOwnership {
 			}
 			return { id: record.id, children };
 		} finally { await file.close(); }
+	}
+
+	/** 目录身份而不是路径绑定在用窗口。崩溃或未完成恢复的窗口，须由同一存储完成恢复后再正常关闭。 */
+	private async withSessions<T>(identity: string, fn: (active: ActiveSession[] | undefined) => Promise<T>) {
+		const key = "sessions-" + checksum(identity);
+		return this.locks.withLock(key, async () => {
+			const file = join(this.directory, key + ".json");
+			const raw = await readFile(file, "utf8").catch((error) => {
+				if (error.code !== "ENOENT") throw error;
+				return undefined;
+			});
+			const record = raw === undefined ? undefined : JSON.parse(raw);
+			if (raw !== undefined && (!Array.isArray(record?.active) ||
+				record.checksum !== checksum(canonicalJson({ identity, active: record.active })))) throw new Error("子工作区会话登记无法核验");
+			const active: ActiveSession[] | undefined = record?.active;
+			return fn(active);
+		});
+	}
+
+	async trackSession(privateRoot: string) {
+		const identity = this.identity, store = checksum(privateRoot), id = randomUUID();
+		const save = (active: ActiveSession[]) => writeJsonAtomic(join(this.directory, "sessions-" + checksum(identity) + ".json"),
+			{ active, checksum: checksum(canonicalJson({ identity, active })) });
+		await this.withSessions(identity, async (active) => {
+			await this.checkIdentity();
+			await save([...(active ?? []), { id, pid: process.pid, store }]);
+		});
+		let closed = false;
+		return (clean: boolean) => this.withSessions(identity, async (active) => {
+			if (closed) return;
+			if (!active?.some((s) => s.id === id)) { closed = true; return; }
+			await save(clean ? active.filter((s) => s.id !== id && (s.store !== store || !hasExited(s.pid)))
+				: active.map((s) => s.id === id ? { ...s, pid: 0 } : s));
+			closed = true;
+		});
+	}
+
+	/** 调用方已持有父目录事务锁、登记锁与工具栅栏。交还仅解除当前父根的一条登记，不动文件、版本或更深的子根。 */
+	async reclaim(path: string): Promise<void> {
+		if (path === ".") throw new Error("请选择独立的子工作区");
+		await assertNoSymlinkEscape(this.workspace, path);
+		const absolute = join(this.workspace, path);
+		const identity = await directoryIdentity(absolute);
+		if (!identity) throw new Error("子工作区不存在或不是普通目录");
+		await this.withSessions(identity, async (active) => {
+			if (!active || active.length) throw new Error("子工作区仍在使用或未确认正常关闭，请先在对应子会话中完成恢复并退出");
+			const index = await this.index();
+			const children = index.children.filter((c) => c.identity !== identity || fold(c.path) !== fold(path));
+			if (children.length === index.children.length) throw new Error("没有与该目录身份匹配的独立子工作区登记");
+			await assertNoSymlinkEscape(this.workspace, path);
+			if (await directoryIdentity(absolute) !== identity) throw new Error("子工作区身份已变化");
+			const value = { schemaVersion: 2, root: fold(this.workspace), id: index.id, children };
+			await writeJsonAtomic(this.indexPath(this.workspace), { ...value, checksum: checksum(canonicalJson(value)) });
+		});
 	}
 
 	private async registerBelow(root: string, child?: Child): Promise<OwnershipIndex> {

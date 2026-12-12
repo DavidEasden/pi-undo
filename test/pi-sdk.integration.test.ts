@@ -27,6 +27,46 @@ import {
  */
 
 describe("真实 pi 1.2.0 SDK", () => {
+	it("待确认轮次不自动跨越；显式仅切换对话后文件不变、重启不接回原栈", async () => {
+		const { temp, harness } = await createFreshHarness(undefined, { tools: ["bash", "write"] });
+		let h = harness;
+		try {
+			setUpRun(h.faux, "value.txt", "第一轮", "完成"); await h.session.prompt("第一轮");
+			const target = h.runtime().controller.listCheckpoints()[0]!.endLeafId;
+			h.faux.setResponses([fauxAssistantMessage(fauxToolCall("bash", { command: "printf 第二轮 > value.txt" }),
+				{ stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+			await h.session.prompt("第二轮");
+			expect((await h.session.navigateTree(target, { summarize: false })).cancelled).toBe(true);
+			expect(h.notices.at(-1)?.text).toContain("/undo-tree");
+			await h.session.prompt("/undo-tree " + target);
+			expect(h.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 0, locked: false });
+			expect(await readValue(temp.workspace)).toBe("第二轮");
+			const file = h.session.sessionFile!; await closeHarness(h, temp.sessionDir);
+			h = await createHarness({ ...temp, sessionManager: SessionManager.open(file) });
+			expect(h.runtime().controller.history().undoCount).toBe(0);
+			setUpRun(h.faux, "value.txt", "第三轮", "完成"); await h.session.prompt("第三轮");
+			await h.session.prompt("/undo"); expect(await readValue(temp.workspace)).toBe("第二轮");
+			expect(h.runtime().controller.history().undoCount).toBe(0);
+		} finally { await closeHarness(h, temp.sessionDir); }
+	});
+
+	it("交互式树导航遇到外部修改：取消保留历史，确认后仅移动对话", async () => {
+		const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+		const { temp, harness: h } = await createFreshHarness(undefined, { mode: "tui", uiConfirm: confirm });
+		try {
+			setUpRun(h.faux, "value.txt", "已修改", "完成");
+			await h.session.prompt("修改"); await h.runtime().controller.agentSettled();
+			const cp = h.runtime().controller.listCheckpoints()[0]!;
+			await writeFile(join(temp.workspace, "value.txt"), "手改");
+			expect((await h.session.navigateTree(cp.userEntryId, { summarize: false })).cancelled).toBe(true);
+			expect(h.runtime().controller.history().undoCount).toBe(1);
+			expect((await h.session.navigateTree(cp.userEntryId, { summarize: false })).cancelled).toBe(false);
+			expect(confirm).toHaveBeenCalledTimes(2);
+			expect(await readValue(temp.workspace)).toBe("手改");
+			expect(h.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 0, locked: false });
+		} finally { await closeHarness(h, temp.sessionDir); }
+	});
+
 	it("摘要失败没有 session_tree 事件时终结 PREPARED，后续 undo 可用", async () => {
 		const { temp, harness } = await createFreshHarness();
 		try {

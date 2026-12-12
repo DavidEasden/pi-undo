@@ -58,42 +58,41 @@ export async function verifyWorktreeMerge(discovery: RootDiscovery, store: Snaps
 	return receipts;
 }
 
-/** 不以名字判断临时目录。只放行轮前轮后均不存在的独立子根；被普通目录、链接等取代也不能跳过。 */
-async function onlyTemporaryOrProvenWrites(before: SnapshotManifest, after: SnapshotManifest, run: RunWrites,
-	delta: readonly string[], proven: readonly string[]): Promise<boolean> {
+/** 只跳过已消失的临时根；未解释的净变化交回通用的按文件确认流程。 */
+async function explainedDelta(before: SnapshotManifest, after: SnapshotManifest, run: RunWrites,
+	changed: ReadonlySet<string>, proven: readonly string[]): Promise<boolean> {
 	const roots = run.manualExcludedRoots ?? [];
-	if (run.witnesses === null || before.coverage !== "complete" || after.coverage !== "complete" ||
-		before.topologyFingerprint !== after.topologyFingerprint || before.workspaceIdentity !== after.workspaceIdentity ||
-		before.roots.some((r) => roots.includes(r.relativeRoot)) || delta.some((p) => sortedPathOverlaps(roots, p))) return false;
+	if (before.workspaceIdentity !== after.workspaceIdentity || before.roots.some((r) => roots.includes(r.relativeRoot)) ||
+		(roots.length && [...changed].some((p) => sortedPathOverlaps(roots, p)))) return false;
 	for (const root of roots) {
 		try { await lstat(join(after.workspaceIdentity, root)); return false; }
 		catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 	}
-	const changed = new Set(delta), done = new Set(proven);
-	// 栅栏外的个人改动不是候选。栅栏内仍有未解释的净差异则整轮维持原有保护，不做半个检查点。
+	const done = new Set(proven);
 	return [...(run.witnesses?.keys() ?? [])].every((p) => !changed.has(p) || done.has(p) || sortedStartsWith(proven, p + "/"));
 }
 
-/** 自动补记与手动兜底共用轮后快照。没有净差异时无文件版本要发布；否则不允许只认领半个不明写入批次。 */
-export async function reconcileWorktree(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
+/** 普通工具与工作树共用净变化核验；只有合并回执需要额外发布版本。 */
+export async function reconcileToolChanges(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
 	before: SnapshotManifest, after: SnapshotManifest, topology: RootTopology, run: RunWrites, delta: readonly string[],
 	manual: () => Promise<ManualDraft | undefined>, capture: (paths: readonly string[]) => Promise<SnapshotManifest>): Promise<readonly PathVersion[] | undefined> {
 	const excluded = run.manualExcludedRoots ?? [];
-	if (run.witnesses === null || run.incompleteWitnesses ||
-		(!excluded.length && ![...(run.witnesses?.values() ?? [])].some((w) => w.merge && !w.interrupted))) return;
-	const stable = new Map([...run.files].filter(([p]) => !sortedPathOverlaps(excluded, p)));
+	if (run.witnesses === null || run.incompleteWitnesses) return;
+	const stable = new Map([...run.files].filter(([p]) => !sortedPathOverlaps(excluded, p) && !run.witnesses?.has(p)));
 	const direct = await settleToolWrites(store, ownership, topology, before, after,
 		{ ...run, failure: undefined, opaque: false, files: stable }, () => Promise.resolve(delta));
 	if (direct.before !== before || direct.after !== after) return;
+	const changed = new Set(delta);
 	const merged = new Map([...(run.witnesses ?? [])].flatMap(([p, w]) =>
-		w.merge && !w.interrupted && delta.includes(p) ? [[p, w.merge] as const] : []));
+		w.merge && !w.interrupted && changed.has(p) ? [[p, w.merge] as const] : []));
 	const paths = [...new Set([...direct.changedPaths, ...merged.keys()])].sort();
-	if (!await onlyTemporaryOrProvenWrites(before, after, run, delta, paths)) return;
+	if (!await explainedDelta(before, after, run, changed, paths)) return;
 	const directVersions = direct.changedPaths.flatMap((p) => run.versions.get(p) ?? []);
 	if (directVersions.length !== direct.changedPaths.length ||
 		(await ownership.versions.conflicts(directVersions.map((v) => ({ ...v, before: v.after })))).length) return;
 	if (!merged.size) return directVersions;
-	const files = (await manual())?.files.filter((f) => paths.includes(f.path));
+	const expected = new Set(paths);
+	const files = (await manual())?.files.filter((f) => expected.has(f.path));
 	if (!files || files.length !== paths.length || files.some((f) => merged.has(f.path) && merged.get(f.path)!.stamp !== f.stamp)) return;
 	const bases = new Map([...merged].map(([p, receipt]) => [p, receipt.base]));
 	return admitManualFiles(store, ownership, restore, before, after, await capture(paths), files, bases);

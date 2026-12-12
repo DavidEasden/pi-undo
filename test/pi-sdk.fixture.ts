@@ -64,10 +64,11 @@ export async function createTempRoot(): Promise<TempRoot> {
 }
 
 /** 只提供 pi-undo 会调用的 UI 方法；其余 TUI 方法在离线测试中不参与断言。 */
-function createUiContext(record: { statuses: string[]; notices: SdkHarness["notices"] }, input?: ExtensionUIContext["input"]): ExtensionUIContext {
+function createUiContext(record: { statuses: string[]; notices: SdkHarness["notices"] }, input?: ExtensionUIContext["input"], confirm?: ExtensionUIContext["confirm"]): ExtensionUIContext {
 	const editor = { text: "" };
 	return {
 		...(input ? { input } : {}),
+		...(confirm ? { confirm } : {}),
 		setStatus: (_key: string, text: string | undefined): void => {
 			if (text !== undefined) record.statuses.push(text);
 		},
@@ -88,6 +89,7 @@ export interface SdkHarnessOptions {
 	/** 测试绑定模式；TUI 模式用于验证交互事件不能被后台快照阻塞。 */
 	readonly mode?: "rpc" | "tui";
 	readonly uiInput?: ExtensionUIContext["input"];
+	readonly uiConfirm?: ExtensionUIContext["confirm"];
 	/** faux provider 流速（tokens/s）；默认极快，测试流式中断时可调慢。 */
 	readonly tokensPerSecond?: number;
 }
@@ -160,7 +162,7 @@ async function bindHarness(options: SdkHarnessOptions): Promise<SdkHarness> {
 	const notices: SdkHarness["notices"] = [];
 	await session.bindExtensions({
 		mode: options.mode ?? "rpc",
-		uiContext: createUiContext({ statuses, notices }, options.uiInput),
+		uiContext: createUiContext({ statuses, notices }, options.uiInput, options.uiConfirm),
 		commandContextActions: {
 			waitForIdle: () => session.waitForIdle(),
 			newSession: async () => ({ cancelled: false }),

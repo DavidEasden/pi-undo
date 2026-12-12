@@ -70,6 +70,31 @@ describe.each(["git", "files"])("父子独立 Pi 会话 / %s", (backend) => {
 		}
 	});
 
+	it("只允许收回已正常关闭的子工作区，子会话再次修改时自动重新登记", async () => {
+		const t = await setup(backend);
+		let child = await t.openChild();
+		const parent = await t.openParent(), second = await t.openChild();
+		try {
+			setUpRun(child.faux, "B.txt", "子修改", "完成"); await child.session.prompt("子修改");
+			await closeHarness(child, t.otherSessions);
+			await parent.session.prompt("/undo-reclaim sub");
+			expect(parent.notices.at(-1)?.text).toContain("仍在使用");
+			await closeHarness(second, t.otherSessions);
+			await parent.session.prompt("/undo-reclaim ../sub"); expect(parent.notices.at(-1)?.text).toContain("未收回");
+			await parent.session.prompt("/undo-reclaim sub"); expect(parent.notices.at(-1)?.text).toContain("已收回");
+			expect(await t.contents()).toEqual(["a0", "子修改"]);
+			setUpRun(parent.faux, "sub/B.txt", "父修改", "完成"); await parent.session.prompt("父修改");
+			expect(parent.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["sub/B.txt"]);
+			await parent.session.prompt("/undo"); expect(await t.contents()).toEqual(["a0", "子修改"]);
+			child = await t.openChild();
+			setUpRun(child.faux, "B.txt", "子再次修改", "完成"); await child.session.prompt("子再次修改");
+			await parent.session.prompt("/redo"); expect(parent.notices.at(-1)?.text).toContain("nested_workspace_conflict");
+			expect(await t.contents()).toEqual(["a0", "子再次修改"]);
+		} finally {
+			await closeHarness(parent, t.sessionDir); await closeHarness(child, t.otherSessions); await closeHarness(second, t.otherSessions);
+		}
+	});
+
 	it("子工作区已经登记时，父工具即使写入子目录，新父检查点也只撤会话，不冒领文件", async () => {
 		const t = await setup(backend);
 		const child = await t.openChild(), parent = await t.openParent();

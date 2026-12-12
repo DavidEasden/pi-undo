@@ -1826,7 +1826,7 @@ describe("UndoController", () => {
 		expect(await controller.prepareInput("下一条", { streaming: false })).toEqual({ action: "continue" });
 	});
 
-	it("已记录 run 时树导航只请求 abort 并取消", async () => {
+	it("已记录 run 时只取消树导航，不中断 Agent", async () => {
 		const deps = dependencies({ isAgentIdle: () => false });
 		const controller = new UndoControllerImpl(deps);
 
@@ -1835,7 +1835,7 @@ describe("UndoController", () => {
 		deps.calls.length = 0;
 
 		expect(await controller.beforeTree({ targetLeafId: "old" })).toEqual({ cancel: true });
-		expect(deps.calls).toEqual(["abort"]);
+		expect(deps.calls).toEqual([]);
 	});
 
 	it("树导航期间 isIdle 为 false 仍准备恢复事务", async () => {

@@ -157,6 +157,32 @@ it.each(["工作区事务锁", "工作区归属锁", "工具写入锁", "后台�
 	} finally { await release?.(); await pending?.catch(() => {}); await t.dispose(); }
 });
 
+it("两个独立项目的内置写入可并发，未知范围的 Shell 仍等本地写入结束", async () => {
+	const t = await setup("files"), otherRoot = join(t.root, "另一个项目");
+	await mkdir(otherRoot);
+	let entered!: () => void, release!: () => void;
+	const ready = new Promise<void>((ok) => { entered = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let active: Promise<void> | undefined, shell: Promise<void> | undefined, independent: Promise<void> | undefined;
+	try {
+		const a = await t.open(t.workspace, undefined, (pi) => pi.on("tool_call", async (e) => {
+			if (e.toolName === "write") { entered(); await gate; }
+		})), b = await t.open(otherRoot);
+		active = write(a, "A", "甲");
+		await Promise.race([ready, active.then(() => { throw new Error("未进入工具"); })]);
+		independent = write(b, "中文 文件.txt", "乙");
+		expect(await Promise.race([independent.then(() => true), delay(3000).then(() => false)])).toBe(true);
+		expect(await t.disk("A")).toBe("0");
+		expect(await readFile(join(otherRoot, "中文 文件.txt"), "utf8")).toBe("乙");
+		const fence = vi.spyOn(WorkspaceOwnership.prototype, "acquireToolFence");
+		shell = call(b, "bash", { command: "printf 1 > X" });
+		await vi.waitFor(() => expect(fence).toHaveBeenCalled());
+		expect(await Promise.race([shell.then(() => true), delay(100).then(() => false)])).toBe(false);
+		release(); await Promise.all([active, shell]);
+		expect(await t.disk("A")).toBe("甲");
+		expect(await readFile(join(otherRoot, "X"), "utf8")).toBe("1");
+	} finally { release(); await Promise.allSettled([active, independent, shell]); await t.dispose(); }
+});
+
 it.each([false, true])("不同项目共享在用锁：工具自动继续或由 Esc 取消，模型断流不占锁；取消=%s", async (cancel) => {
 	const t = await setup("files");
 	const otherRoot = join(t.root, "另一个项目");
@@ -280,7 +306,7 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 			other = write(b, "B", "乙");
 			await vi.waitFor(() => expect(fence).toHaveBeenCalled(), { timeout: 5_000 });
 			expect(await t.disk("B")).toBe("0");
-			expect((await lstat(workspaceLockPath(join(t.agentDir, "pi-undo-workspaces-v1", "locks"), "tool-writes-v1"))).isDirectory()).toBe(true);
+			expect((await lstat(workspaceLockPath(join(t.agentDir, "pi-undo-workspaces-v1", "tool-scopes-v1"), t.workspace.normalize("NFC").toUpperCase().normalize("NFC")))).isDirectory()).toBe(true);
 			release(); await Promise.all([first, other]);
 			if (fail) {
 				await refuses(a, "undo", "history_paused");
@@ -559,6 +585,10 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 			await refuses(h, "undo", "history_paused"); await refuses(h, "redo", "history_paused");
 			let file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
 			await refuses(h, "undo", "history_paused");
+			if (!redo) {
+				await h.session.prompt("/diff"); expect(h.notices.at(-1)?.text).toContain("A");
+				expect(h.runtime().controller.history().undoCount).toBe(0);
+			}
 			await write(h, "A", "3"); file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
 			expect(h.runtime().controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
 			await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("2");
@@ -594,7 +624,7 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 				execute: async () => { await writeFile(join(t.workspace, "B"), "实际目标"); return { content: [{ type: "text", text: "完成" }], details: undefined }; },
 			}));
 			await write(h, "A", "参数目标");
-			await refuses(h, "undo", "history_paused");
+			await refuses(h, "undo", "review_required");
 			expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["0", "实际目标"]);
 		} finally { await t.dispose(); }
 	});
@@ -638,23 +668,25 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
-	it("Shell 写入可见产物仍暂停；本地提示指出路径，持久诊断不保存路径或命令", async () => {
+	it("Shell 写入可见产物待确认；撤销时列出路径，检查点不保存正文或命令", async () => {
 		const t = await setup(backend);
 		try {
 			await writeFile(join(t.workspace, "~$报告.docx"), "锁文件");
 			const h = await t.open(); await write(h, "A", "甲");
 			await call(h, "bash", { command: "rm '~$报告.docx' && printf '私有正文' > 报告.docx && printf '导出' > 报告.pdf" });
-			const warning = h.notices.filter((n) => n.type === "warning").at(-1)?.text;
+			await refuses(h, "undo", "review_required");
+			const warning = h.notices.at(-2)?.text;
 			for (const path of ["~$报告.docx", "报告.docx", "报告.pdf"]) expect(warning).toContain(path);
 			expect(warning).not.toContain("私有正文");
-			await refuses(h, "undo", "history_paused"); await refuses(h, "redo", "history_paused");
+			expect(h.runtime().controller.history().undoCount).toBe(2);
 			expect(await Promise.all([t.disk("A"), t.disk("报告.docx"), t.disk("报告.pdf")])).toEqual(["甲", "私有正文", "导出"]);
-			const diagnosticPath = join(t.sessionDir, ".pi-undo", "diagnostics", `${h.session.sessionManager.getSessionId()}-settlement-diagnostic.json`);
-			await vi.waitFor(async () => {
-				const json = await readFile(diagnosticPath, "utf8");
-				expect(JSON.parse(json).settlement).toMatchObject({ failureStage: "settled.writeProof", failureCode: "unattributed_paths" });
-				expect(json).not.toMatch(/报告|私有正文|printf/);
-			});
+			const entries = h.session.sessionManager.getEntries();
+			const cp = entries.filter((e) => e.type === "custom" && e.customType === "pi-undo:checkpoint").at(-1);
+			expect(JSON.stringify(cp)).not.toMatch(/私有正文|printf/);
+			const pending = h.runtime().controller.manualPreview!()!;
+			await h.session.prompt(`/undo ${pending.id} none`);
+			expect(await t.disk("报告.pdf")).toBe("导出");
+			await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
 		} finally { await t.dispose(); }
 	});
 
