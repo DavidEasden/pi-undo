@@ -400,7 +400,7 @@ it("同根不同文件的真实工具能够并行执行，版本头独立撤回�
 	} finally { release(); await Promise.allSettled([first, second]); await t.dispose(); }
 });
 
-it("两个独立项目的内置写入可并发，未知范围的 Shell 仍等本地写入结束", async () => {
+it("独立项目的 Bash 能在另一项目写入期间完成执行和待确认结算", async () => {
 	const t = await setup("files"), otherRoot = join(t.root, "另一个项目");
 	await mkdir(otherRoot);
 	let entered!: () => void, release!: () => void;
@@ -416,20 +416,88 @@ it("两个独立项目的内置写入可并发，未知范围的 Shell 仍等本
 		expect(await Promise.race([independent.then(() => true), delay(3000).then(() => false)])).toBe(true);
 		expect(await t.disk("A")).toBe("0");
 		expect(await readFile(join(otherRoot, "中文 文件.txt"), "utf8")).toBe("乙");
-		const fence = vi.spyOn(WorkspaceOwnership.prototype, "acquireToolFence");
 		shell = call(b, "bash", { command: "printf 1 > X" });
-		await vi.waitFor(() => expect(fence).toHaveBeenCalled());
-		expect(await Promise.race([shell.then(() => true), delay(100).then(() => false)])).toBe(false);
-		release(); await Promise.all([active, shell]);
+		expect(await Promise.race([shell.then(() => true), delay(3000).then(() => false)])).toBe(true);
+		expect(b.runtime().controller.manualPreview!()?.files.map((file) => file.path)).toEqual(["X"]);
+		expect(await t.disk("A")).toBe("0");
+		release(); await active;
 		expect(await t.disk("A")).toBe("甲");
 		expect(await readFile(join(otherRoot, "X"), "utf8")).toBe("1");
 	} finally { release(); await Promise.allSettled([active, independent, shell]); await t.dispose(); }
 });
 
-it.each([false, true])("不同项目共享在用锁：工具自动继续或由 Esc 取消，模型断流不占锁；取消=%s", async (cancel) => {
+it.each(["files", "git"])("%s 长 Bash 不阻塞独立项目的写入和 Bash，两个窗口分别确认撤销", async (backend) => {
+	const t = await setup(backend), otherRoot = join(t.root, "独立项目");
+	await mkdir(otherRoot);
+	let start!: () => void, release!: () => void;
+	const ready = new Promise<void>((ok) => { start = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let long: Promise<void> | undefined, work: Promise<void> | undefined;
+	try {
+		const a = await t.open(t.workspace, undefined, (pi) => pi.on("tool_call", async (event) => {
+			if (event.toolName === "bash") { start(); await gate; }
+		})), b = await t.open(otherRoot);
+		long = call(a, "bash", { command: "printf 甲 > A" });
+		await Promise.race([ready, long.then(() => { throw new Error("未进入 Bash"); })]);
+		await expectBlocked(t, "B");
+		work = write(b, "A", "乙").then(() => call(b, "bash", { command: "printf 丙 > A" }));
+		expect(await Promise.race([work.then(() => true), delay(5000).then(() => false)])).toBe(true);
+		expect(await t.disk("A")).toBe("0");
+		expect(await readFile(join(otherRoot, "A"), "utf8")).toBe("丙");
+		release(); await long;
+		for (const h of [a, b]) {
+			const preview = h.runtime().controller.manualPreview!()!;
+			expect(preview.files.map((file) => file.path)).toEqual(["A"]);
+			await h.session.prompt("/undo " + preview.id + " all");
+		}
+		expect(await t.disk("A")).toBe("0");
+		expect(await readFile(join(otherRoot, "A"), "utf8")).toBe("乙");
+	} finally { release(); await Promise.allSettled([long, work]); await t.dispose(); }
+});
+
+it.each(["Bash 在前", "写工具在前", "嵌套"])("%s：内置 Bash 不因混合已知工具或 codemode 退回全局", async (kind) => {
+	const t = await setup("files"), otherRoot = join(t.root, "独立项目");
+	await mkdir(otherRoot);
+	const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), otherRoot);
+	const held = await owner.acquireToolFence(undefined, ["A"]);
+	vi.stubEnv("PI_UNDO_TOOL_WAIT_MS", "500");
+	try {
+		const h = await t.open(t.workspace, undefined, undefined, ["codemode"]);
+		if (kind === "嵌套") await call(h, "codemode", { code: 'return await tools.bash({ command: "printf 新 > B" })' });
+		else {
+			const tools = [fauxToolCall("bash", { command: "printf 新 > B" }), fauxToolCall("write", { path: "A", content: "写" })];
+			if (kind === "写工具在前") tools.reverse();
+			h.faux.setResponses([fauxAssistantMessage(tools, { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+			await h.session.prompt("写入并生成文件");
+			expect(await t.disk("A")).toBe("写");
+		}
+		expect(await t.disk("B")).toBe("新");
+		expect(h.runtime().controller.manualPreview!()?.files.map((file) => file.path)).toEqual(["B"]);
+	} finally { await held.release(); await t.dispose(); }
+});
+
+it("同名自定义 bash 和混合未知工具仍须全局协调", async () => {
+	const t = await setup("files"), otherRoot = join(t.root, "独立项目");
+	await mkdir(otherRoot);
+	const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), otherRoot);
+	const held = await owner.acquireToolFence(undefined, ["A"]);
+	vi.stubEnv("PI_UNDO_TOOL_WAIT_MS", "150");
+	try {
+		const custom = (name: string) => (pi: ExtensionAPI) => pi.registerTool({ ...createWriteToolDefinition(t.workspace), name });
+		const h = await t.open(t.workspace, undefined, custom("bash"));
+		await call(h, "bash", { path: "A", content: "覆盖" });
+		const mixed = await t.open(t.workspace, undefined, custom("custom"), ["custom"]);
+		mixed.faux.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: "printf 新 > B" }),
+			fauxToolCall("custom", { path: "A", content: "覆盖" })], { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+		await mixed.session.prompt("混合未知写入");
+		for (const session of [h, mixed]) expect(JSON.stringify(session.session.messages)).toContain("等待写入锁超时");
+		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["0", "0"]);
+	} finally { await held.release(); await t.dispose(); }
+});
+
+it.each([false, true])("父目录 Bash 仍保护子项目：工具自动继续或由 Esc 取消，模型断流不占锁；取消=%s", async (cancel) => {
 	const t = await setup("files");
-	const otherRoot = join(t.root, "另一个项目");
-	await mkdir(otherRoot); await writeFile(join(otherRoot, "目标"), "原文");
+	const otherRoot = t.sub;
+	await writeFile(join(otherRoot, "目标"), "原文");
 	let entered!: () => void, release!: () => void;
 	const ready = new Promise<void>((ok) => { entered = ok; }), gate = new Promise<void>((ok) => { release = ok; });
 	let long: Promise<void> | undefined, writing: Promise<void> | undefined;

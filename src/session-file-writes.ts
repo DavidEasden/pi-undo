@@ -10,8 +10,8 @@ import type { RootDiscovery, SiblingCheckout } from "./root-discovery.ts";
 import { SiblingWrites, type SiblingMerge, type SiblingWindow } from "./sibling-worktree.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { configuredTimeout } from "./operation-context.ts";
-import { DEFAULT_TOOL_WAIT_MS, WorkspaceLockError, type WorkspaceLockLease } from "./workspace-lock.ts";
-import type { WorkspaceOwnership } from "./workspace-ownership.ts";
+import { DEFAULT_TOOL_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
+import type { ToolFence, ToolScope, WorkspaceOwnership } from "./workspace-ownership.ts";
 
 export interface FileImage { readonly bytes: Buffer; readonly mode: number }
 export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage }
@@ -28,6 +28,7 @@ export interface RunWrites {
 	/** 多目录批次已取完现场证据；刷盘和释放跨窗口栅栏都完成后才可发布检查点。 */
 	versionsReady?: Promise<void>;
 	opaque: boolean;
+	workspaceReview?: boolean;
 	aliasedWrite?: boolean;
 	failure?: WriteProofError;
 }
@@ -68,7 +69,7 @@ export function sameImage(a: FileImage | null, b: FileImage | null): boolean {
 export class SessionFileWrites {
 	private run?: RunWrites;
 	private readonly calls = new Map<string, Call>();
-	private fence?: Promise<WorkspaceLockLease>;
+	private fence?: Promise<ToolFence>;
 	private failedBatch?: { id: string; reason: string };
 	private batch: { path: string; before: FileImage | null; after: FileImage; run: RunWrites }[] = [];
 	private readonly draining = new Set<Promise<void>>();
@@ -108,7 +109,9 @@ export class SessionFileWrites {
 		return { sibling, path };
 	}
 
-	private async observeOpaque(run: RunWrites) {
+	private async observeOpaque(run: RunWrites, workspaceWide = false) {
+		// 只有全部不明变更都在整根租约内观察时，结算才沿用该范围。
+		run.workspaceReview = workspaceWide && run.workspaceReview !== false;
 		this.opaqueRuns.add(run);
 		await (this.opaqueBefore ??= this.snapshot().catch(() => undefined));
 	}
@@ -145,7 +148,7 @@ export class SessionFileWrites {
 	}
 
 	async before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal,
-		onWait?: (pid: number, detail?: string) => void, localPaths?: readonly string[], batchId?: string): Promise<{ block: true; reason: string } | undefined> {
+		onWait?: (pid: number, detail?: string) => void, scope?: ToolScope, batchId?: string): Promise<{ block: true; reason: string } | undefined> {
 		if (!this.enabled) return;
 		// Pi 逐项预检。一次争用失败后，同一条助手消息的其余写入不能各自再排一轮队。
 		if (batchId && this.failedBatch?.id === batchId) return { block: true, reason: this.failedBatch.reason };
@@ -159,17 +162,24 @@ export class SessionFileWrites {
 		}
 		const call: Call = { run };
 		this.calls.set(event.toolCallId, call);
+		let held: ToolFence;
 		try {
 			// Pi 并行批次先发出全部 tool_call 才执行工具；同一批共用一把锁，不能逐调用等自己的锁。
 			const startedAt = Date.now(), deadlineMs = startedAt + configuredTimeout("PI_UNDO_TOOL_WAIT_MS", DEFAULT_TOOL_WAIT_MS);
 			const tool = /^[\p{L}\p{N}_.:-]{1,96}$/u.test(event.toolName) ? event.toolName : "tool";
-			const held = await (this.fence ??= this.ownership.acquireToolFence({
+			if (scope && "workspacePaths" in scope && this.sibling) scope = { ...scope, sibling: this.sibling.binding.root };
+			held = await (this.fence ??= this.ownership.acquireToolFence({
 				signal: signal ?? new AbortController().signal, onWait, deadlineMs, startedAt, tool, custom: !builtin, label: "工具写入锁",
-			}, localPaths));
-			if (held.localPaths) {
+			}, scope));
+			if (held.localPaths || held.workspaceWide) {
 				const path = "path" in event.input ? event.input.path : undefined;
 				const target = typeof path === "string" && isAbsolute(path) ? relative(this.ownership.workspace, path).split(sep).join("/") : path;
-				if (!localPaths || typeof target !== "string" || !held.localPaths.includes(target)) {
+				// codemode 可在执行中并发追加调用。未知工具或越界写入不能借用已取得的较小范围。
+				const covered = held.workspaceWide
+					? builtin && (event.toolName === "bash" || ((event.toolName === "write" || event.toolName === "edit") &&
+						typeof path === "string" && await this.ownership.localTargets([path]) !== undefined))
+					: Array.isArray(scope) && typeof target === "string" && held.localPaths!.includes(target);
+				if (!covered) {
 					await this.releaseCall(event.toolCallId);
 					return { block: true, reason: "pi-undo：批次的实际目标与预检范围不符，未执行工具。" };
 				}
@@ -200,7 +210,7 @@ export class SessionFileWrites {
 				}
 			}
 		} else this.mergeShell = undefined;
-		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) { await this.observeOpaque(run); return; }
+		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) { await this.observeOpaque(run, held.workspaceWide); return; }
 		try {
 			await this.ownership.checkIdentity();
 			call.input = checksum(canonicalJson(event.input));

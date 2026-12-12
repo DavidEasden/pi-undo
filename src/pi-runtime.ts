@@ -437,7 +437,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const ready = maintenance.pause().then(waitForFinalization);
 			if (deadlineMs === undefined) await ready;
 			else await waitForCommandBackground(ready, deadlineMs);
-			return forMutation ? ownership.acquireMutationLock(workspaceLock, proofEnabled, deadlineMs)
+			return forMutation ? ownership.acquireMutationLock(workspaceLock, proofEnabled && forMutation, deadlineMs)
 				: workspaceLock.acquire(initialTopology.workspaceIdentity, deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区事务锁" });
 		},
 		beginToolWrites: () => writes.begin(),

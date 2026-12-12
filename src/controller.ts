@@ -23,6 +23,7 @@ import { WriteConflict } from "./write-checkpoint.ts";
 import { applyDecision, reviewDecision } from "./review.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
+import type { MutationFence } from "./workspace-ownership.ts";
 import type { RestorePlan, RestoreResult } from "./restore-engine.ts";
 import type { CaptureDiagnostic } from "./snapshot-store.ts";
 
@@ -47,7 +48,7 @@ export interface ControllerDependencies {
 	readonly abortAgent: () => Promise<void>;
 	readonly waitForIdle: (deadlineMs: number) => Promise<boolean>;
 	readonly getLogicalLeafId: () => string | null;
-	readonly acquireWorkspaceLock: (forMutation?: boolean, deadlineMs?: number) => Promise<{ release(): Promise<void> }>;
+	readonly acquireWorkspaceLock: (forMutation?: MutationFence, deadlineMs?: number) => Promise<{ release(): Promise<void> }>;
 	/** 只用于 /undo、/redo 的事务入口；不改变捕获、树导航或恢复的等待策略。 */
 	readonly acquireCommandLock?: (changesFiles: boolean) => Promise<{ release(): Promise<void> }>;
 	/** 排除独立子工作区、其中的路径以及能替换子根的祖先目录。 */
@@ -977,7 +978,7 @@ export class UndoControllerImpl implements UndoController {
 				if (toolWrites.failure.code === "unattributed_paths" && this.dependencies.reviewOpaque) {
 					const reviewedLeaf = this.dependencies.getLogicalLeafId();
 					const review = await measure(failureStage, () => this.withCaptureLock(() =>
-						this.dependencies.reviewOpaque!(staged.before, toolWrites), true));
+						this.dependencies.reviewOpaque!(staged.before, toolWrites), toolWrites.workspaceReview ? "workspace" : true));
 					if (!this.locked && !this.disposed && reviewedLeaf === this.dependencies.getLogicalLeafId()) {
 						if (review.versions) {
 							after = review.after;
@@ -1786,7 +1787,7 @@ export class UndoControllerImpl implements UndoController {
 		return this.withCaptureLock(() => this.dependencies.capture(scopePaths));
 	}
 
-	private async withCaptureLock<T>(capture: () => Promise<T>, forMutation?: boolean, deadlineMs?: number): Promise<T> {
+	private async withCaptureLock<T>(capture: () => Promise<T>, forMutation?: MutationFence, deadlineMs?: number): Promise<T> {
 		const lease = await this.dependencies.acquireWorkspaceLock(forMutation, deadlineMs);
 		try {
 			checkOperation();

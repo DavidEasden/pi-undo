@@ -113,6 +113,34 @@ describe("持久工作区归属边界", () => {
 		await (await parent.acquireToolFence()).release();
 	});
 
+	it("整根 Bash 保护同根、父子及已知旁置工作树，不影响无关项目；越界混合目标不能降级", async () => {
+		const parent = await WorkspaceOwnership.open(registry, workspace);
+		const create = async (root: string) => {
+			await mkdir(root);
+			return WorkspaceOwnership.open(registry, root);
+		};
+		const [child, side, other] = await Promise.all([
+			create(join(workspace, "子目录")), create(join(temp, "side")), create(join(temp, "other")),
+		]);
+		const limit = () => ({ deadlineMs: Date.now() + 100, label: "整根" });
+		const scope = { workspacePaths: ["A"], sibling: side.workspace };
+		const lease = await parent.acquireToolFence(undefined, scope);
+		try {
+			expect(lease.workspaceWide).toBe(true);
+			await expect(parent.acquireToolFence(limit(), { workspacePaths: [] })).rejects.toMatchObject({ code: "lock_timeout" });
+			await expect(child.acquireToolFence(limit(), ["B"])).rejects.toMatchObject({ code: "lock_timeout" });
+			await expect(side.acquireToolFence(limit(), ["B"])).rejects.toMatchObject({ code: "lock_timeout" });
+			await expect(other.acquireToolFence(limit(), { workspacePaths: ["../side/B"] })).rejects.toMatchObject({ code: "lock_timeout" });
+			await expect(other.acquireToolFence(limit())).rejects.toMatchObject({ code: "lock_timeout" });
+			await (await other.acquireToolFence(undefined, { workspacePaths: [] })).release();
+		} finally { await lease.release(); }
+		const occupied = await side.acquireToolFence(undefined, ["B"]);
+		try {
+			await expect(parent.acquireToolFence(limit(), scope)).rejects.toMatchObject({ code: "lock_timeout" });
+			await (await parent.acquireToolFence(undefined, ["A"])).release();
+		} finally { await occupied.release(); }
+	});
+
 	it("全局工具排队不能占住入口，其他工作区仍能发布独立批次", async () => {
 		const other = join(temp, "other");
 		await mkdir(other);

@@ -2,7 +2,7 @@ import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agen
 
 type Tool = ReturnType<ExtensionAPI["getAllTools"]>[number];
 type Call = { id: string; name: string; arguments: Record<string, unknown> };
-type Kind = "read" | "local" | "delegate" | "sandbox" | "unknown";
+type Kind = "read" | "local" | "shell" | "delegate" | "sandbox" | "unknown";
 
 const readers = new Set(["read", "ls", "grep", "find"]);
 // 兼容只提供来源的宿主；若同时给出注册路径，不能把其他内置扩展的工具当作本地文件工具。
@@ -15,6 +15,7 @@ function kind(tool?: Tool): Kind {
 	const { name, sourceInfo, annotations } = tool;
 	if (builtin(tool) && readers.has(name)) return "read";
 	if (builtin(tool) && (name === "write" || name === "edit")) return "local";
+	if (builtin(tool) && name === "bash") return "shell";
 	if (sourceInfo?.source === "builtin") {
 		if (name === "tool_search" && sourceInfo.path === "builtin:tool-search") return "read";
 		// Pi 内置沙箱通过 ctx.executeTool 派发，具体写入仍经过每一次嵌套工具的钩子。
@@ -41,7 +42,20 @@ export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: 
 		if (role === "delegate") return { block: true, reason: "pi-undo：独立 Agent 调度请与写入工具分批调用。" } as const;
 	}
 	const path = "path" in event.input ? event.input.path : undefined;
-	const local = role === "local" && !event.parentToolCallId && call && call.arguments.path === path &&
-		writers.every((c) => kind(registry.get(c.name)) === "local" && typeof c.arguments.path === "string");
-	return { builtin: builtin(tool), paths: local ? writers.map((c) => c.arguments.path as string) : undefined };
+	// 内置 Bash 按启动工作区协调，不从脚本推断读写范围。嵌套调用不属于外层消息的工具列表。
+	if (role === "shell" && (event.parentToolCallId || !batch.length)) {
+		return { builtin: true, scope: { workspacePaths: [] } };
+	}
+	if (!event.parentToolCallId && call && (role === "shell" || (role === "local" && call.arguments.path === path))) {
+		const paths: string[] = [];
+		let shell = false;
+		for (const writer of writers) {
+			const entry = kind(registry.get(writer.name));
+			if (entry === "shell") shell = true;
+			else if (entry === "local" && typeof writer.arguments.path === "string") paths.push(writer.arguments.path);
+			else return { builtin: true, scope: undefined };
+		}
+		return { builtin: true, scope: shell ? { workspacePaths: paths } : paths };
+	}
+	return { builtin: builtin(tool), scope: undefined };
 }

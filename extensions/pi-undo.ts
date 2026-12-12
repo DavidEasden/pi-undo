@@ -18,6 +18,7 @@ import { createPiUndoRuntime, type PiUndoRecoveryOptions } from "../src/pi-runti
 import { StatusReporter } from "../src/status-reporter.ts";
 import { toolPolicy } from "../src/tool-policy.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "../src/workspace-lock.ts";
+import type { ToolScope } from "../src/workspace-ownership.ts";
 
 export interface PiUndoRuntime {
 	readonly controller: UndoController;
@@ -25,7 +26,7 @@ export interface PiUndoRuntime {
 	readonly diffSource?: DiffSource;
 	readonly toolWrites?: {
 		enable(): void;
-		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal, onWait?: (pid: number, detail?: string) => void, localPaths?: readonly string[], batchId?: string): Promise<{ block: true; reason: string } | undefined>;
+		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal, onWait?: (pid: number, detail?: string) => void, scope?: ToolScope, batchId?: string): Promise<{ block: true; reason: string } | undefined>;
 		result(event: ToolResultEvent): Promise<void>;
 		end(id: string): Promise<void>;
 	};
@@ -581,7 +582,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			if ("block" in policy) return policy;
 			return observer.before(event, policy.builtin, context.signal, (pid, detail) => {
 				context.ui.notify(`pi-undo：${detail ?? `正在等待持锁的 Pi 进程（PID ${pid}）`}；期限内写入结束会自动继续${context.mode === "tui" ? "，按 Esc 可取消本轮" : ""}。`, "info");
-			}, policy.paths, !event.parentToolCallId && batch.length ? leaf?.id : undefined);
+			}, policy.scope, !event.parentToolCallId && batch.length ? leaf?.id : undefined);
 		});
 		pi.on("tool_result", (event) => runtime?.toolWrites?.result(event));
 		pi.on("tool_execution_end", (event) => runtime?.toolWrites?.end(event.toolCallId));
