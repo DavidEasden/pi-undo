@@ -43,7 +43,7 @@ import { emptyScopeTopology, RootDiscovery, type RootTopology } from "./root-dis
 import { DurableCursorWriter, SessionState, type SessionEntrySource } from "./session-state.ts";
 import { SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
-import { WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
+import { COMMAND_LOCK_WAIT_MS, WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites, type FileImage } from "./session-file-writes.ts";
 import { reconcileToolChanges, verifyWorktreeMerge } from "./worktree-checkpoint.ts";
@@ -55,11 +55,10 @@ import { allCompleted, checkOperation, configuredTimeout, currentOperationContex
 
 type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
-/** 容忍短暂交接，但不让未开始的撤回长期占住交互输入。 */
-const COMMAND_LOCK_WAIT_MS = 350;
-
 export interface PiUndoRecoveryOptions {
 	readonly recoverForeignSessions?: boolean;
+	/** 旧任务安全退出后首次取登记锁时起算，跨运行时交接共用。 */
+	readonly lockDeadline?: () => number;
 	/** 宿主接入工具回执时，首次实际文件捕获才需要发现 Git 根。 */
 	readonly deferRootDiscovery?: boolean;
 	/** SDK 宿主可指定共用的私有登记目录；命令行默认取同一 Pi 配置目录。 */
@@ -81,8 +80,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	};
 	const privateRoot = await sessionPrivateRoot(manager.getSessionFile(), manager.getSessionDir(), context.cwd, sessionIdentity);
 	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, manager.getEntries());
+	const recoveryDeadline = options.recoverForeignSessions ? options.lockDeadline?.() ?? Date.now() + COMMAND_LOCK_WAIT_MS : undefined;
 	const ownership = await WorkspaceOwnership.open(
-		options.workspaceRegistryDir ?? join(getAgentDir(), "pi-undo-workspaces-v1"), context.cwd, privateRoot,
+		options.workspaceRegistryDir ?? join(getAgentDir(), "pi-undo-workspaces-v1"), context.cwd, privateRoot, recoveryDeadline,
 	);
 	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
 	const emptyTopology = backend === "files" ? fileTopology(ownership.workspace) : emptyScopeTopology(ownership.workspace);
@@ -315,12 +315,13 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		} : {}),
 	});
 
-	const recoverWithLock = async () => {
-		const lease = await ownership.acquireMutationLock(workspaceLock);
-		try {
-			if ((await journal.loadPending().catch(() => undefined))?.length === 0) return recovery.recover([]);
-			return await ownership.withToolFence(() => recovery.recover());
-		}
+	const recoverWithLock = async (deadlineMs?: number) => {
+		let pending = false;
+		const lease = await ownership.acquireMutationLock(workspaceLock, async () => {
+			pending = (await journal.loadPending().catch(() => undefined))?.length !== 0;
+			return pending;
+		}, deadlineMs);
+		try { return await recovery.recover(pending ? undefined : []); }
 		finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
 	};
 
@@ -427,15 +428,17 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		acquireCommandLock: async (changesFiles) => {
 			const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
 			// 旧子会话可能在交还后重新打开，恢复文件前须重新登记边界。
-			if (changesFiles && proofEnabled && !ownership.hasClaim()) await ownership.claim();
+			if (changesFiles && proofEnabled && !ownership.hasClaim()) await ownership.claim(deadline);
 			await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 			// 空计划仍须和同根的事务、崩溃恢复互斥，但它不读写工作文件或版本头。
 			return ownership.acquireMutationLock(workspaceLock, changesFiles && proofEnabled, deadline);
 		},
-		acquireWorkspaceLock: async (forMutation) => {
-			await maintenance.pause();
-			await waitForFinalization();
-			return forMutation ? ownership.acquireMutationLock(workspaceLock, proofEnabled) : workspaceLock.acquire(initialTopology.workspaceIdentity);
+		acquireWorkspaceLock: async (forMutation, deadlineMs) => {
+			const ready = maintenance.pause().then(waitForFinalization);
+			if (deadlineMs === undefined) await ready;
+			else await waitForCommandBackground(ready, deadlineMs);
+			return forMutation ? ownership.acquireMutationLock(workspaceLock, proofEnabled, deadlineMs)
+				: workspaceLock.acquire(initialTopology.workspaceIdentity, deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区事务锁" });
 		},
 		beginToolWrites: () => writes.begin(),
 		takeToolWrites: async () => {
@@ -472,9 +475,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (proven.length) await ownership.claim();
 			return { after, versions: proven, draft: files.length ? { after, files } : undefined };
 		},
-		admitManual: async (before, after, files) => {
+		admitManual: async (before, after, files, claimBudgetMs) => {
 			if (!await manualSessionBound()) throw new Error("无法核验补点会话身份");
-			return admitManualFiles(store, ownership, restore, before, after, await capture(files.map((f) => f.path)), files);
+			return admitManualFiles(store, ownership, restore, before, after, await capture(files.map((f) => f.path)), files, undefined, claimBudgetMs);
 		},
 		captureObservedInput: (baseline, observed) =>
 			baseline ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(undefined, observed),
@@ -523,9 +526,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return { rollback, target: await store.patchFileImages(topology, target, images), versions: edges };
 		},
 		versionConflicts: (versions) => ownership.versions.conflicts(versions),
-		acquireTreeFence: async (changesFiles) => {
-			if (changesFiles && !ownership.hasClaim()) await ownership.claim();
-			return ownership.acquireTreeFence();
+		acquireTreeFence: async (changesFiles, deadlineMs) => {
+			if (changesFiles && !ownership.hasClaim()) await ownership.claim(deadlineMs);
+			return ownership.acquireTreeFence(changesFiles, deadlineMs);
 		},
 		findUserEntryAfter: (startEntryId) => findUserEntryAfter(manager, startEntryId),
 		resolveSessionTarget: (action, checkpoint) => action === "undo"
@@ -705,10 +708,13 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			});
 		},
 	};
-	const endSession = await ownership.trackSession(privateRoot);
+	const endSession = await ownership.trackSession(privateRoot, recoveryDeadline).catch(async (error) => {
+		await discovery.dispose();
+		throw error;
+	});
 	let startupRecovery: Awaited<ReturnType<typeof recoverWithLock>>;
 	try {
-		startupRecovery = await recoverWithLock();
+		startupRecovery = await recoverWithLock(recoveryDeadline);
 		historyBoundary = await loadRecoveryBoundary(privateRoot, sessionIdentity);
 		const view = historyView(manager, sessionIdentity, historyBoundary);
 		const rebuilt = view.incomplete ? { undoStack: [], redoStack: [], historyPaused: true } : rebuildControllerState(view.source, sessionIdentity);
@@ -736,10 +742,12 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	return {
 		controller: activeController,
 		async reclaim(path: string): Promise<void> {
-			const lease = await ownership.acquireMutationLock(workspaceLock, true, Date.now() + COMMAND_LOCK_WAIT_MS);
+			const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
+			await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
+			const lease = await ownership.acquireMutationLock(workspaceLock, true, deadline);
 			try {
 				if (activeController.history().locked || (await journal.loadPending()).length) throw new Error("请先完成恢复事务");
-				await ownership.reclaim(path);
+				await ownership.reclaim(path, deadline);
 			} finally { await lease.release(); }
 		},
 		toolWrites: {
@@ -753,8 +761,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		recovery: startupRecovery.kind === "locked"
 			? { reason: startupRecovery.reason, files: startupRecovery.files, opId: startupRecovery.opId }
 			: undefined,
-		async dispose(): Promise<void> {
+		async dispose(lockDeadline?: () => number): Promise<void> {
 			let clean = false;
+			let closeDeadline: number | undefined;
 			try {
 				await maintenance.dispose();
 				await activeController.dispose();
@@ -762,8 +771,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				await finalizationQueue;
 				if (isUnconfirmedExit(finalizationFailure)) throw finalizationFailure;
 				clean = !activeController.history().locked && (await journal.loadPending()).length === 0;
+				closeDeadline = lockDeadline?.();
 			} finally {
-				try { await endSession(clean); }
+				try { await endSession(clean, closeDeadline); }
 				finally { await discovery.dispose(); reporter.endOperation(); }
 			}
 		},

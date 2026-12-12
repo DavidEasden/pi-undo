@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { link, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -113,6 +113,75 @@ describe("持久工作区归属边界", () => {
 		await (await parent.acquireToolFence()).release();
 	});
 
+	it("全局工具排队不能占住入口，其他工作区仍能发布独立批次", async () => {
+		const other = join(temp, "other");
+		await mkdir(other);
+		const a = await WorkspaceOwnership.open(registry, workspace);
+		const b = await WorkspaceOwnership.open(registry, other);
+		const first = await a.acquireToolFence(undefined, ["A"]);
+		const waiting = vi.spyOn(WorkspaceLock.prototype, "waitForRelease");
+		const global = b.acquireToolFence({ deadlineMs: Date.now() + 3000, label: "全局" });
+		try {
+			await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+			await (await b.acquireToolFence({ deadlineMs: Date.now() + 500, label: "独立" }, ["B"])).release();
+		} finally {
+			waiting.mockRestore();
+			await first.release();
+			await (await global).release();
+		}
+	});
+
+	it("同根不同文件可并行；整批路径、大小写别名和父子路径冲突仍互斥", async () => {
+		const a = await WorkspaceOwnership.open(registry, workspace);
+		const b = await WorkspaceOwnership.open(registry, workspace);
+		const first = await a.acquireToolFence(undefined, ["目录/Café", "B"]);
+		const limit = (ms = 100) => ({ deadlineMs: Date.now() + ms, label: "局部" });
+		try {
+			await (await b.acquireToolFence(limit(500), ["目录/其他", "BA"])).release();
+			for (const paths of [["目录"], ["目录/Cafe\u0301"], ["b/child"], ["其他", "b"], ["B"]]) {
+				await expect(b.acquireToolFence(limit(), paths)).rejects.toMatchObject({ code: "lock_timeout" });
+			}
+		} finally { await first.release(); }
+		await (await b.acquireToolFence(limit(500), ["B"])).release();
+	});
+
+	it("范围 owner 损坏仅在能证明根独立时放行；未知范围和恢复拒绝穿过", async () => {
+		const other = join(temp, "other");
+		await mkdir(other);
+		const a = await WorkspaceOwnership.open(registry, workspace);
+		const b = await WorkspaceOwnership.open(registry, other);
+		const lease = await a.acquireToolFence(undefined, ["A"]);
+		const dir = join(registry, "tool-scopes-v1");
+		const scope = join(dir, (await readdir(dir)).find((s) => s.endsWith(".lock"))!);
+		const name = (await readdir(scope)).find((s) => s.startsWith("owner."))!;
+		await writeFile(join(scope, name), "{");
+		try {
+			await (await b.acquireToolFence({ deadlineMs: Date.now() + 500, label: "独立" }, ["B"])).release();
+			await expect(a.acquireToolFence(undefined, ["A"])).rejects.toMatchObject({ code: "lock_compromised" });
+			await expect(b.acquireToolFence()).rejects.toMatchObject({ code: "lock_compromised" });
+		} finally { await expect(lease.release()).rejects.toMatchObject({ code: "lock_compromised" }); }
+	});
+
+	it("父事务等待全局锁时不占父归属锁，子目录可在持有全局锁时完成首次登记", async () => {
+		const sub = join(workspace, "sub");
+		await mkdir(sub);
+		const a = await WorkspaceOwnership.open(registry, workspace);
+		const b = await WorkspaceOwnership.open(registry, sub);
+		const lock = new WorkspaceLock({ lockRoot: join(temp, "transactions") });
+		const held = await b.acquireMutationLock(lock, true);
+		const wait = vi.spyOn(a, "acquireToolFence");
+		const pending = a.acquireMutationLock(lock, true, Date.now() + 2000).then((lease) => lease.release());
+		try {
+			await vi.waitFor(() => expect(wait).toHaveBeenCalled());
+			await b.claim(Date.now() + 500);
+			expect(await a.ownedPaths(["sub/A"])).toEqual([]);
+		} finally {
+			wait.mockRestore();
+			await held.release();
+			await pending;
+		}
+	});
+
 	it("实际进程共用工具批次锁和版本头：另一进程不能穿过本次写入或冒领其版本", async () => {
 		const owner = await WorkspaceOwnership.open(registry, workspace);
 		const first = await owner.acquireToolFence();
@@ -165,12 +234,14 @@ describe("持久工作区归属边界", () => {
 			const acquire = vi.spyOn(WorkspaceLock.prototype, "acquire");
 			const file = owner.acquireMutationLock(lock, true, deadline);
 			try {
-				await vi.waitFor(() => expect(acquire.mock.calls.at(-1)?.[0]).toBe("tool-writes-v1"));
-				expect(acquire.mock.calls.map(([, wait]) => (wait && "deadlineMs" in wait ? wait.deadlineMs : undefined))).toEqual([deadline, deadline, deadline]);
-			} finally {
-				acquire.mockRestore(); await tool.release(); held = false;
+				await vi.waitFor(() => expect(acquire.mock.calls.some(([key]) => key === "tool-writes-v1")).toBe(true));
+				const key = workspace.normalize("NFC").toUpperCase().normalize("NFC");
+				expect(acquire.mock.calls.some(([id]) => id === key)).toBe(false);
+				await tool.release(); held = false;
 				await (await file).release();
-			}
+				expect(acquire.mock.calls.at(-1)?.[0]).toBe(key);
+				expect(acquire.mock.calls.every(([, wait]) => wait?.deadlineMs === deadline)).toBe(true);
+			} finally { acquire.mockRestore(); }
 			await expect(owner.acquireMutationLock(lock, true, Date.now() - 1)).rejects.toMatchObject({ code: "lock_timeout" });
 			await (await owner.acquireMutationLock(lock, true)).release();
 		} finally { if (held) await tool.release(); }

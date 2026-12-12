@@ -114,7 +114,7 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 /** 在工作区锁和工具栅栏内复核用户选中的文件。只发布版本索引，不写工作区。 */
 export async function admitManualFiles(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
 	before: SnapshotManifest, after: SnapshotManifest, live: SnapshotManifest, files: readonly ManualFile[],
-	mergeBases?: ReadonlyMap<string, string>): Promise<PathVersion[]> {
+	mergeBases?: ReadonlyMap<string, string>, claimBudgetMs?: number): Promise<PathVersion[]> {
 	const paths = files.map((f) => f.path), scope = new Set(paths);
 	await ownership.assertOwned(paths);
 	if (live.topologyFingerprint !== after.topologyFingerprint) throw new WriteConflict(paths);
@@ -145,7 +145,7 @@ export async function admitManualFiles(store: SnapshotStore, ownership: Workspac
 	if (invalid.length) throw new WriteConflict(invalid);
 	await assertNoSymlinkParents(ownership.workspace, paths);
 	for (const f of files) if (await fileStamp(ownership.workspace, f.path, f.status !== "删除") !== f.stamp) throw new WriteConflict([f.path]);
-	await ownership.claim();
+	await ownership.claim(claimBudgetMs === undefined ? undefined : Date.now() + claimBudgetMs);
 	await ownership.versions.advance(transitions.filter((v) => v.before !== v.after));
 	return versions;
 }

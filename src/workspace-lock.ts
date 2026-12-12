@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as waitRetry } from "node:timers/promises";
 
-import { checkOperation, operationHasUnconfirmedExit } from "./operation-context.ts";
+import { checkOperation, currentOperationContext, operationHasUnconfirmedExit } from "./operation-context.ts";
 
 const LEGACY_OWNER_FILE = "owner.json";
 const OWNER_PREFIX = "owner.";
@@ -12,6 +12,9 @@ const OWNER_SUFFIX = ".json";
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_RETRY_MS = 50;
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000;
+export const DEFAULT_TOOL_WAIT_MS = 60_000;
+/** 只限制开始操作前的排队，不截断正在执行或补偿的事务。 */
+export const COMMAND_LOCK_WAIT_MS = 350;
 /** 释放时遇到交接窗口的确认窗口：owner 文件由 open+write 创建，内容会短暂不可解析。 */
 const RELEASE_HANDOFF_RETRY_MS = 2;
 const RELEASE_HANDOFF_RETRIES = 5;
@@ -23,6 +26,8 @@ interface LockOwner {
 	readonly workspaceIdentity: string;
 	readonly nonce: string;
 	readonly leaseExpiresAt: number;
+	readonly tool?: string;
+	readonly custom?: boolean;
 }
 
 interface ValidOwnerState {
@@ -42,16 +47,21 @@ export interface WorkspaceLockOptions {
 	readonly retryMs?: number;
 	readonly acquireTimeoutMs?: number;
 	readonly clock?: () => number;
+	readonly pathFor?: typeof workspaceLockPath;
 }
 
-/** 只有能被宿主取消的工具调用才跟随在用租约；事务锁仍使用固定时限。 */
 export interface LiveOwnerWait {
 	readonly signal: AbortSignal;
-	readonly onWait?: (pid: number) => void;
+	readonly onWait?: (pid: number, detail?: string) => void;
+	readonly deadlineMs?: number;
+	readonly startedAt?: number;
+	readonly tool?: string;
+	readonly custom?: boolean;
+	readonly label?: string;
 }
 
-/** 交互命令的多层锁共用一个绝对截止时间；持锁进程续租不延长它。 */
-export type WorkspaceLockWait = LiveOwnerWait | { readonly deadlineMs: number; readonly label: string };
+export interface LockDeadline { readonly deadlineMs: number; readonly label: string; readonly startedAt?: number }
+export type WorkspaceLockWait = LiveOwnerWait | LockDeadline;
 
 export type WorkspaceLockErrorCode = "lock_timeout" | "lock_compromised";
 
@@ -66,16 +76,18 @@ export class WorkspaceLockError extends Error {
 }
 
 export interface WorkspaceLock {
-	withLock<T>(workspaceIdentity: string, fn: () => Promise<T>): Promise<T>;
+	withLock<T>(workspaceIdentity: string, fn: () => Promise<T>, limit?: LockDeadline): Promise<T>;
 	acquire(workspaceIdentity: string, options?: WorkspaceLockWait): Promise<WorkspaceLockLease>;
 }
 
 export interface WorkspaceLockLease {
+	readonly localPaths?: readonly string[];
 	release(): Promise<void>;
 }
 
 export class WorkspaceLock {
 	private readonly lockRoot: string;
+	private readonly pathFor: typeof workspaceLockPath;
 	private readonly leaseMs: number;
 	private readonly retryMs: number;
 	private readonly acquireTimeoutMs: number;
@@ -85,6 +97,7 @@ export class WorkspaceLock {
 
 	constructor(options: WorkspaceLockOptions = {}) {
 		this.lockRoot = options.lockRoot ?? join(tmpdir(), "pi-undo-workspace-locks");
+		this.pathFor = options.pathFor ?? workspaceLockPath;
 		this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
 		this.retryMs = options.retryMs ?? DEFAULT_RETRY_MS;
 		this.acquireTimeoutMs = options.acquireTimeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
@@ -94,12 +107,13 @@ export class WorkspaceLock {
 		assertPositive(this.acquireTimeoutMs, "acquireTimeoutMs");
 	}
 
-	async withLock<T>(workspaceIdentity: string, fn: () => Promise<T>): Promise<T> {
+	async withLock<T>(workspaceIdentity: string, fn: () => Promise<T>, limit?: LockDeadline): Promise<T> {
 		if (workspaceIdentity.length === 0) {
 			throw new WorkspaceLockError("lock_compromised", "workspace identity 不能为空");
 		}
-		return enqueue(workspaceIdentity, async () => {
-			const lease = await this.acquire(workspaceIdentity);
+		const budget = limit ?? { deadlineMs: this.clock() + this.acquireTimeoutMs, label: "工作区锁" };
+		return enqueue(workspaceIdentity, budget, this.clock, async () => {
+			const lease = await this.acquire(workspaceIdentity, budget);
 			try {
 				return await fn();
 			} finally {
@@ -109,7 +123,7 @@ export class WorkspaceLock {
 	}
 
 	/** 仅用于由外层入口锁保护发布的独立锁目录；释放和续租仍可能与读取交错。 */
-	async activeIdentities(): Promise<string[]> {
+	async activeIdentities(unrelated?: (name: string) => Promise<boolean>): Promise<string[]> {
 		const result: string[] = [];
 		const names = await readdir(this.lockRoot).catch((error) => {
 			if (hasErrorCode(error, "ENOENT")) return [];
@@ -124,7 +138,8 @@ export class WorkspaceLock {
 				state = await readOwnerState(dir);
 			}
 			if (state.kind === "missing") continue;
-			if (state.kind !== "valid" || workspaceLockPath(this.lockRoot, state.owner.workspaceIdentity) !== dir) {
+			if (state.kind !== "valid" && await unrelated?.(name)) continue;
+			if (state.kind !== "valid" || this.pathFor(this.lockRoot, state.owner.workspaceIdentity) !== dir) {
 				throw new WorkspaceLockError("lock_compromised", "无法核验在用的工作区写入锁");
 			}
 			result.push(state.owner.workspaceIdentity);
@@ -146,45 +161,60 @@ export class WorkspaceLock {
 			throw new WorkspaceLockError("lock_compromised", "workspace identity 不能为空");
 		}
 		const wait = options && "signal" in options ? options : undefined;
-		const limit = options && "deadlineMs" in options ? options : undefined;
-		const timedOut = () => new WorkspaceLockError("lock_timeout", limit ? `未取得${limit.label}` : "workspace lock 获取超时");
-		wait?.signal.throwIfAborted();
-		await mkdir(this.lockRoot, { recursive: true });
-		const lockDirectory = workspaceLockPath(this.lockRoot, workspaceIdentity);
-		const ordinaryDeadline = Math.min(this.clock() + this.acquireTimeoutMs, limit?.deadlineMs ?? Infinity);
+		const started = options?.startedAt ?? this.clock();
+		const ordinaryDeadline = this.clock() + this.acquireTimeoutMs;
+		let hardDeadline = Math.min(options?.deadlineMs ?? (wait ? started + DEFAULT_TOOL_WAIT_MS : ordinaryDeadline),
+			wait ? Infinity : ordinaryDeadline);
 		let deadline = ordinaryDeadline, tryPublish = true, notified = false;
 		let observed: LockOwner | undefined;
+		const detail = () => observed && `等待 ${Math.max(0, this.clock() - started)}ms，${wait?.tool ?? options?.label ?? "当前操作"} → ${observed.tool ?? "工作区操作"}（PID ${observed.pid}）`;
+		const timedOut = () => new WorkspaceLockError("lock_timeout",
+			(options?.label ? `未取得${options.label}` : "workspace lock 获取超时") + (observed ? "；" + detail() : ""));
+		wait?.signal.throwIfAborted();
+		await mkdir(this.lockRoot, { recursive: true });
+		const lockDirectory = this.pathFor(this.lockRoot, workspaceIdentity);
 
 		while (true) {
 			checkOperation();
 			wait?.signal.throwIfAborted();
-			if (limit && this.clock() >= ordinaryDeadline) throw timedOut();
+			if (this.clock() >= hardDeadline) throw timedOut();
 			const localOwner = this.localReleases.get(lockDirectory);
 			if (publish && tryPublish) {
-				const lease = await this.tryAcquire(lockDirectory, workspaceIdentity);
+				const lease = await this.tryAcquire(lockDirectory, workspaceIdentity, wait);
 				if (lease) {
 					// 取消与原子发布交错时，交还自己刚取得的锁；不能遗留迟到的租约。
-					if (wait?.signal.aborted) { await lease.release(); wait.signal.throwIfAborted(); }
-					if (limit && this.clock() >= ordinaryDeadline) { await lease.release(); throw timedOut(); }
+					try {
+						checkOperation();
+						wait?.signal.throwIfAborted();
+						if (this.clock() >= hardDeadline) throw timedOut();
+					} catch (error) {
+						await lease.release();
+						throw error;
+					}
 					return lease;
 				}
 			}
 			const state = await readOwnerState(lockDirectory), now = this.clock();
 			if (!publish && state.kind === "missing") return;
+			if (!wait && state.kind === "valid") observed = state.owner;
 			const live = wait && liveOwner(state, workspaceIdentity, now);
 			tryPublish = !live; // 健康持锁期间只读轮询，不反复创建候选目录。
 			if (live && (live.nonce !== observed?.nonce || live.leaseExpiresAt > observed.leaseExpiresAt)) {
 				observed = live;
+				// 自定义工具可能同步调用另一个 SDK 会话。疑似父调用时仅给短暂交接时间，不抢锁。
+				if (wait?.tool && live.custom && (live.pid === process.pid || live.pid === process.ppid)) {
+					hardDeadline = Math.min(hardDeadline, now + 2_000);
+				}
 				// 仅交接或续租能延长等待；单条远期时间戳不能使损坏的记录永久有效。
 				deadline = Math.max(now + this.acquireTimeoutMs, Math.min(live.leaseExpiresAt, now + this.leaseMs));
 			}
 			if (!live && await this.reclaimStaleLease(lockDirectory, workspaceIdentity, state)) continue;
-			if (now >= deadline) throw timedOut();
-			if (live && !notified && now >= ordinaryDeadline) {
+			if (now >= Math.min(deadline, hardDeadline)) throw timedOut();
+			if (live && !notified && now >= Math.min(ordinaryDeadline, started + 5_000)) {
 				notified = true;
-				try { wait.onWait?.(live.pid); } catch { /* 提示失败不影响锁协议。 */ }
+				try { if (wait.tool) wait.onWait?.(live.pid, detail()); else wait.onWait?.(live.pid); } catch { /* 提示失败不影响锁协议。 */ }
 			}
-			const ms = Math.min(deadline - now, live && notified ? Math.max(500, this.retryMs) : this.retryMs);
+			const ms = Math.min(deadline - now, hardDeadline - now, live && notified ? Math.max(100, this.retryMs) : this.retryMs);
 			const released = localOwner ?? this.localReleases.get(lockDirectory);
 			const signal = released && wait ? AbortSignal.any([released, wait.signal]) : released ?? wait?.signal;
 			if (signal === undefined) await delay(ms);
@@ -195,10 +225,11 @@ export class WorkspaceLock {
 		}
 	}
 
-	private async tryAcquire(lockDirectory: string, workspaceIdentity: string): Promise<WorkspaceLockLease | undefined> {
+	private async tryAcquire(lockDirectory: string, workspaceIdentity: string, wait?: LiveOwnerWait): Promise<WorkspaceLockLease | undefined> {
 		const owner: LockOwner = {
 			pid: process.pid, processStartedAt: currentProcessStartedAt(this.clock()), workspaceIdentity,
 			nonce: randomBytes(16).toString("hex"), leaseExpiresAt: this.clock() + this.leaseMs,
+			...(wait?.tool ? { tool: wait.tool, custom: wait.custom === true } : {}),
 		};
 		const candidateDirectory = `${lockDirectory}.candidate.${process.pid}.${owner.nonce}`;
 		const ownerFile = ownerFileName(owner.nonce);
@@ -320,21 +351,29 @@ export function workspaceLockPath(lockRoot: string, workspaceIdentity: string): 
 	return join(lockRoot, `${digest}.lock`);
 }
 
-async function enqueue<T>(workspaceIdentity: string, fn: () => Promise<T>): Promise<T> {
-	const previous = inProcessQueues.get(workspaceIdentity) ?? Promise.resolve();
-	let resolveCurrent: (() => void) | undefined;
-	const current = new Promise<void>((resolve) => {
-		resolveCurrent = resolve;
-	});
-	inProcessQueues.set(workspaceIdentity, current);
-	await previous;
+async function enqueue<T>(identity: string, limit: LockDeadline, clock: () => number, fn: () => Promise<T>): Promise<T> {
+	const previous = inProcessQueues.get(identity);
+	let finish!: () => void;
+	const done = new Promise<void>((resolve) => { finish = resolve; });
+	// 即使本项取消，其后继也必须等前驱完成，不能让超时的排队者执行迟到的 fn。
+	const current = previous ? previous.then(() => done) : done;
+	inProcessQueues.set(identity, current);
 	try {
+		if (previous) {
+			const signal = currentOperationContext()?.signal;
+			const timer = new AbortController();
+			try {
+				checkOperation();
+				await Promise.race([previous, waitRetry(Math.max(0, limit.deadlineMs - clock()), undefined, {
+					signal: signal ? AbortSignal.any([signal, timer.signal]) : timer.signal,
+				}).then(() => { throw new WorkspaceLockError("lock_timeout", `未取得${limit.label}（进程内排队）`); })]);
+			} catch (error) { checkOperation(); throw error; }
+			finally { timer.abort(); }
+		}
 		return await fn();
 	} finally {
-		resolveCurrent?.();
-		if (inProcessQueues.get(workspaceIdentity) === current) {
-			inProcessQueues.delete(workspaceIdentity);
-		}
+		finish();
+		void current.then(() => { if (inProcessQueues.get(identity) === current) inProcessQueues.delete(identity); });
 	}
 }
 
@@ -454,6 +493,8 @@ function isLockOwner(value: unknown): value is LockOwner {
 		record.workspaceIdentity.length > 0 &&
 		typeof record.nonce === "string" &&
 		record.nonce.length > 0 &&
+		(record.tool === undefined || (typeof record.tool === "string" && /^[\p{L}\p{N}_.:-]{1,96}$/u.test(record.tool))) &&
+		(record.custom === undefined || typeof record.custom === "boolean") &&
 		typeof record.leaseExpiresAt === "number" &&
 		Number.isFinite(record.leaseExpiresAt)
 	);

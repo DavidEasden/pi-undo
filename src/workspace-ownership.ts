@@ -1,21 +1,41 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { fsyncDirectory, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
 import { FileVersions } from "./file-versions.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { operationHasUnconfirmedExit } from "./operation-context.ts";
-import { assertNoSymlinkEscape, assertNoSymlinkParents, relativeSafePath } from "./path-safety.ts";
+import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath } from "./path-safety.ts";
 import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
-import { WorkspaceLock, type WorkspaceLockLease, type WorkspaceLockWait } from "./workspace-lock.ts";
+import { DEFAULT_TOOL_WAIT_MS, WorkspaceLock, WorkspaceLockError, workspaceLockPath, type WorkspaceLockLease, type WorkspaceLockWait } from "./workspace-lock.ts";
 
+const GLOBAL_SCOPE = "global-tool-v2";
 const fold = (path: string) => path.normalize("NFC").toUpperCase().normalize("NFC");
 const covers = (parent: string, path: string) => parent === "." || parent === path || path.startsWith(`${parent}/`);
 interface Child { readonly path: string; readonly identity: string | null }
 interface OwnershipIndex { readonly id: string; readonly children: Child[] }
 interface ActiveSession { readonly id: string; readonly pid: number; readonly store: string }
+
+// 局部批次的锁名同时绑定根摘要和完整范围摘要。旧根锁仍按整根互斥；新格式不会被旧版当作独立目录。
+function scopeLockPath(dir: string, id: string): string {
+	if (id === GLOBAL_SCOPE) return join(dir, "global-v2.lock");
+	const split = id.indexOf("\0");
+	return split < 0 ? workspaceLockPath(dir, id) : join(dir, checksum(id.slice(0, split)) + "-" + checksum(id) + ".lock");
+}
+
+function conflicts(root: string, paths: readonly string[], id: string): boolean {
+	if (id === GLOBAL_SCOPE) return true;
+	const split = id.indexOf("\0"), other = split < 0 ? id : id.slice(0, split);
+	if (!isAbsolute(other) || resolve(other) !== other || fold(other) !== other) throw new WorkspaceLockError("lock_compromised", "范围根无效");
+	if (other !== root || split < 0) return isWithin(root, other) || isWithin(other, root);
+	const targets: unknown = JSON.parse(id.slice(split + 1));
+	if (!Array.isArray(targets) || !targets.length || targets.some((p) => typeof p !== "string" || p === "." || fold(p) !== p)) {
+		throw new WorkspaceLockError("lock_compromised", "工具写入范围无效");
+	}
+	return pathSetsOverlap(paths, targets);
+}
 
 function hasExited(pid: number): boolean {
 	if (pid === 0) return true;
@@ -43,11 +63,11 @@ export class WorkspaceOwnership {
 
 	private constructor(private readonly directory: string, readonly workspace: string, private readonly identity: string) {
 		this.locks = new WorkspaceLock({ lockRoot: join(directory, "locks") });
-		this.scopes = new WorkspaceLock({ lockRoot: join(directory, "tool-scopes-v1") });
+		this.scopes = new WorkspaceLock({ lockRoot: join(directory, "tool-scopes-v1"), pathFor: scopeLockPath });
 		this.versions = new FileVersions(join(directory, "file-versions-v1"), workspace);
 	}
 
-	static async open(directory: string, cwd: string, privateRoot?: string): Promise<WorkspaceOwnership> {
+	static async open(directory: string, cwd: string, privateRoot?: string, deadlineMs?: number): Promise<WorkspaceOwnership> {
 		const workspace = await realpath(cwd), identity = await directoryIdentity(workspace);
 		if (identity === undefined) throw new Error("工作区不是目录");
 		const base = await prospectiveCanonicalPath(directory);
@@ -61,7 +81,7 @@ export class WorkspaceOwnership {
 			if (error.code === "ENOENT") return undefined;
 			throw error;
 		});
-		const own = expected === undefined ? await owner.registerBelow(workspace) : await owner.read(workspace);
+		const own = expected === undefined ? await owner.registerBelow(workspace, undefined, deadlineMs) : await owner.read(workspace);
 		if (own === undefined || (expected !== undefined && expected !== own.id)) throw new Error("工作区归属记录与撤销历史不匹配");
 		owner.indexId = own.id;
 		await fsyncDirectory(dirname(base));
@@ -81,69 +101,84 @@ export class WorkspaceOwnership {
 
 	hasClaim(): boolean { return this.claimed; }
 
-	async claim(): Promise<void> {
+	async claim(deadlineMs?: number): Promise<void> {
 		await this.checkIdentity();
 		if (this.claimed) return;
 		for (let ancestor = dirname(this.workspace); !isWithin(fold(ancestor), fold(this.directory)); ancestor = dirname(ancestor)) {
 			const path = relativeSafePath(ancestor, relative(ancestor, this.workspace).split(sep).join("/"));
-			await this.registerBelow(ancestor, { path, identity: this.identity });
+			await this.registerBelow(ancestor, { path, identity: this.identity }, deadlineMs);
 			if (dirname(ancestor) === ancestor) break;
 		}
 		await this.checkIdentity();
 		this.claimed = true;
 	}
 
-	/** 入口串行化范围登记，不互相覆盖的本地批次只持各自的范围锁。未知工具和恢复必须等所有在途批次。 */
+	/** 入口锁只保护扫描与发布。活动的全局工具也有独立租约，排队时不持有入口。 */
 	async acquireToolFence(wait?: WorkspaceLockWait, paths?: readonly string[]): Promise<WorkspaceLockLease> {
 		const root = fold(this.workspace);
+		const budget = wait && "signal" in wait
+			? { ...wait, deadlineMs: wait.deadlineMs ?? Date.now() + DEFAULT_TOOL_WAIT_MS }
+			: wait ?? { deadlineMs: Date.now() + 30_000, label: "工具写入锁" };
 		for (;;) {
-			const gate = await this.locks.acquire("tool-writes-v1", wait);
-			let blocking: string | undefined, scoped: WorkspaceLockLease | undefined;
+			const gate = await this.locks.acquire("tool-writes-v1", budget);
+			let blocking: string | undefined, lease: WorkspaceLockLease | undefined;
 			try {
-				const active = await this.scopes.activeIdentities();
-				if (paths?.length) blocking = active.find((other) => isWithin(root, other) || isWithin(other, root));
+				const local = paths?.length ? await this.localTargets(paths) : undefined;
+				const targets = local && [...new Set(local.map(fold))].sort();
+				const active = await this.scopes.activeIdentities(local ? (name) => this.unrelatedScope(root, name) : undefined);
+				blocking = active.find((other) => !targets || conflicts(root, targets, other));
 				if (!blocking) {
-					if (!paths?.length || !await this.localTargets(paths)) {
-						for (const other of active) {
-							if (isWithin(root, other) || isWithin(other, root)) {
-								await this.scopes.waitForRelease(other, wait);
-								await gate.release();
-								await this.scopes.waitForRelease(other, wait);
-								return this.acquireToolFence(wait, paths);
-							}
-							await this.scopes.waitForRelease(other, wait);
-						}
-						return gate;
-					}
-					scoped = await this.scopes.acquire(root, wait);
+					const key = targets ? root + "\0" + JSON.stringify(targets) : GLOBAL_SCOPE;
+					const held = await this.scopes.acquire(key, budget);
+					lease = local ? { release: held.release, localPaths: local } : held;
 				}
-			} catch (error) {
-				await gate.release();
-				throw error;
+			} finally {
+				try { await gate.release(); }
+				catch (error) { await lease?.release(); throw error; }
 			}
-			try { await gate.release(); }
-			catch (error) { await scoped?.release(); throw error; }
-			if (scoped) return scoped;
-			// 仅本项目排队时不能堵住其他项目。醒来后重新核对范围和实际文件，不能直接开始写。
-			await this.scopes.waitForRelease(blocking!, wait);
+			if (lease) {
+				if (Date.now() >= budget.deadlineMs || ("signal" in budget && budget.signal.aborted)) {
+					await lease.release();
+					if ("signal" in budget) budget.signal.throwIfAborted();
+					throw new WorkspaceLockError("lock_timeout", "未取得工具写入锁");
+				}
+				return lease;
+			}
+			// 交接期间目录、链接、并发范围都可能变化，醒来后在入口内重验。
+			await this.scopes.waitForRelease(blocking!, budget);
 		}
 	}
 
-	private async localTargets(paths: readonly string[]): Promise<boolean> {
+	/** 只信任可由完整登记记录反查的根。无法识别的锁、全局锁和重叠根都必须拒绝。 */
+	private async unrelatedScope(root: string, name: string): Promise<boolean> {
+		const digest = /^([a-f0-9]{64})(?:-[a-f0-9]{64})?\.lock$/.exec(name)?.[1];
+		if (!digest) return false;
+		try {
+			const { root: other } = JSON.parse(await readFile(join(this.directory, digest + ".json"), "utf8"));
+			if (typeof other !== "string" || !isAbsolute(other) || fold(other) !== other || resolve(other) !== other ||
+				checksum(other) !== digest || isWithin(root, other) || isWithin(other, root)) return false;
+			return await this.read(other) !== undefined;
+		} catch { return false; }
+	}
+
+	private async localTargets(paths: readonly string[]): Promise<string[] | undefined> {
 		try {
 			await this.checkIdentity();
-			// 排除 Pi 会展开或改写的路径（~、@、特殊空格等）；普通中文文件名和空格无需全局锁。
-			if (paths.some((p) => !/^[\p{L}\p{N}\p{M}_./ -]+$/u.test(p))) return false;
-			await assertNoSymlinkParents(this.workspace, paths);
-			for (const path of paths) {
+			const local = paths.map((p) => isAbsolute(p) && resolve(p) === p &&
+				!/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(p) ? relative(this.workspace, p).split(sep).join("/") : p);
+			// 特殊空格、别名和非常规路径都退回全局保护。
+			if (local.some((p) => p === "." || !/^[\p{L}\p{N}\p{M}_./ -]+$/u.test(p) ||
+				p.split("/").some((part) => part.toLowerCase() === ".git" || (process.platform === "win32" && /[. ]$/.test(part))))) return;
+			await assertNoSymlinkParents(this.workspace, local);
+			for (const path of local) {
 				const file = await lstat(join(this.workspace, path)).catch((error) => {
 					if (error.code !== "ENOENT") throw error;
 					return undefined;
 				});
-				if (file && (!file.isFile() || file.nlink !== 1)) return false;
+				if (file && (!file.isFile() || file.nlink !== 1)) return;
 			}
-			return true;
-		} catch { return false; }
+			return local;
+		} catch { return; }
 	}
 
 	async withToolFence<T>(operation: () => Promise<T>): Promise<T> {
@@ -151,8 +186,11 @@ export class WorkspaceOwnership {
 		try { return await operation(); } finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
 	}
 
-	async acquireTreeFence(): Promise<WorkspaceLockLease> {
-		return couple(await this.locks.acquire(fold(this.workspace)), () => this.acquireToolFence());
+	/** 调用方已持工作区事务锁。只切换对话时不与其他窗口的文件工具互斥。 */
+	async acquireTreeFence(changesFiles = true, deadlineMs?: number, startedAt = Date.now()): Promise<WorkspaceLockLease> {
+		const limit = (label: string) => deadlineMs === undefined ? undefined : { deadlineMs, label, startedAt };
+		const ownership = () => this.locks.acquire(fold(this.workspace), limit("工作区归属锁"));
+		return changesFiles ? couple(await this.acquireToolFence(limit("工具写入锁")), ownership) : ownership();
 	}
 
 	private indexPath(root: string): string { return join(this.directory, `${checksum(fold(root))}.json`); }
@@ -183,7 +221,7 @@ export class WorkspaceOwnership {
 	}
 
 	/** 目录身份而不是路径绑定在用窗口。崩溃或未完成恢复的窗口，须由同一存储完成恢复后再正常关闭。 */
-	private async withSessions<T>(identity: string, fn: (active: ActiveSession[] | undefined) => Promise<T>) {
+	private async withSessions<T>(identity: string, fn: (active: ActiveSession[] | undefined) => Promise<T>, deadlineMs?: number) {
 		const key = "sessions-" + checksum(identity);
 		return this.locks.withLock(key, async () => {
 			const file = join(this.directory, key + ".json");
@@ -196,29 +234,29 @@ export class WorkspaceOwnership {
 				record.checksum !== checksum(canonicalJson({ identity, active: record.active })))) throw new Error("子工作区会话登记无法核验");
 			const active: ActiveSession[] | undefined = record?.active;
 			return fn(active);
-		});
+		}, deadlineMs === undefined ? undefined : { deadlineMs, label: "会话登记锁" });
 	}
 
-	async trackSession(privateRoot: string) {
+	async trackSession(privateRoot: string, deadlineMs?: number) {
 		const identity = this.identity, store = checksum(privateRoot), id = randomUUID();
 		const save = (active: ActiveSession[]) => writeJsonAtomic(join(this.directory, "sessions-" + checksum(identity) + ".json"),
 			{ active, checksum: checksum(canonicalJson({ identity, active })) });
 		await this.withSessions(identity, async (active) => {
 			await this.checkIdentity();
 			await save([...(active ?? []), { id, pid: process.pid, store }]);
-		});
+		}, deadlineMs);
 		let closed = false;
-		return (clean: boolean) => this.withSessions(identity, async (active) => {
+		return (clean: boolean, closeDeadlineMs?: number) => this.withSessions(identity, async (active) => {
 			if (closed) return;
 			if (!active?.some((s) => s.id === id)) { closed = true; return; }
 			await save(clean ? active.filter((s) => s.id !== id && (s.store !== store || !hasExited(s.pid)))
 				: active.map((s) => s.id === id ? { ...s, pid: 0 } : s));
 			closed = true;
-		});
+		}, closeDeadlineMs);
 	}
 
 	/** 调用方已持有父目录事务锁、登记锁与工具栅栏。交还仅解除当前父根的一条登记，不动文件、版本或更深的子根。 */
-	async reclaim(path: string): Promise<void> {
+	async reclaim(path: string, deadlineMs?: number): Promise<void> {
 		if (path === ".") throw new Error("请选择独立的子工作区");
 		await assertNoSymlinkEscape(this.workspace, path);
 		const absolute = join(this.workspace, path);
@@ -233,10 +271,10 @@ export class WorkspaceOwnership {
 			if (await directoryIdentity(absolute) !== identity) throw new Error("子工作区身份已变化");
 			const value = { schemaVersion: 2, root: fold(this.workspace), id: index.id, children };
 			await writeJsonAtomic(this.indexPath(this.workspace), { ...value, checksum: checksum(canonicalJson(value)) });
-		});
+		}, deadlineMs);
 	}
 
-	private async registerBelow(root: string, child?: Child): Promise<OwnershipIndex> {
+	private async registerBelow(root: string, child?: Child, deadlineMs?: number): Promise<OwnershipIndex> {
 		const covered = (record: OwnershipIndex) => child === undefined || record.children.some((c) => c.identity === child.identity && c.path === child.path);
 		const observed = await this.read(root, true);
 		if (observed !== undefined && covered(observed)) return observed;
@@ -249,7 +287,7 @@ export class WorkspaceOwnership {
 			const record = { schemaVersion: 2, root: fold(root), id: existing?.id ?? randomUUID(), children };
 			await writeJsonAtomic(this.indexPath(root), { ...record, checksum: checksum(canonicalJson(record)) });
 			return record;
-		});
+		}, deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区归属锁" });
 	}
 
 	private async index(): Promise<OwnershipIndex> {
@@ -318,11 +356,16 @@ export class WorkspaceOwnership {
 		if ((await this.ownedPaths(paths)).length !== paths.length) throw new Error("nested_workspace_conflict");
 	}
 
-	async acquireMutationLock(workspaceLock: WorkspaceLock, toolFence = false, deadlineMs?: number): Promise<WorkspaceLockLease> {
-		const limit = (label: string) => deadlineMs === undefined ? undefined : { deadlineMs, label };
-		const lease = await couple(await workspaceLock.acquire(this.workspace, limit("工作区事务锁")),
-			() => this.locks.acquire(fold(this.workspace), limit("工作区归属锁")));
-		return toolFence ? couple(lease, () => this.acquireToolFence(limit("工具写入锁"))) : lease;
+	async acquireMutationLock(workspaceLock: WorkspaceLock, toolFence: boolean | (() => Promise<boolean>) = false,
+		deadlineMs?: number): Promise<WorkspaceLockLease> {
+		const startedAt = Date.now();
+		// 首次补记可能在工具栅栏内登记祖先。所有事务均先取工具栅栏再取归属锁，禁止反向等待。
+		const transaction = await workspaceLock.acquire(this.workspace,
+			deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区事务锁", startedAt });
+		return couple(transaction, async () => {
+			const required = typeof toolFence === "function" ? await toolFence() : toolFence;
+			return this.acquireTreeFence(required, deadlineMs, startedAt);
+		});
 	}
 }
 

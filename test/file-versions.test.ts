@@ -53,6 +53,16 @@ describe("跨目录版本分片的批量持久化", () => {
 		expect(await readdir(index)).toHaveLength(15);
 	});
 
+	it("同目录并行发布不同文件不会互相覆盖版本头", async () => {
+		const tasks = Array.from({ length: 12 }, (_, i) => {
+			const path = "目标" + i;
+			return new FileVersions(index, workspace).record([{ path, before: img("原文"), after: img(path) }])
+				.then((versions) => versions.get(path)!);
+		});
+		const versions = await Promise.all(tasks);
+		expect(await store.conflicts(versions.map(undo))).toEqual([]);
+	});
+
 	it("不保留补记凭据的路径仍使原版本失效", async () => {
 		const versions = await record(["临时", "主目录"]);
 		const heads = await store.invalidate(versions.map((v) => v.path), new Set(["主目录/A"]));

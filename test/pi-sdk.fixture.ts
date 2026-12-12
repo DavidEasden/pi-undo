@@ -6,6 +6,8 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall, InMemoryCredentialSto
 import {
 	type AgentSession,
 	createAgentSession,
+	createCodemodeExtension,
+	createToolSearchExtension,
 	DefaultResourceLoader,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -85,7 +87,7 @@ export interface SdkHarnessOptions {
 	readonly agentDir: string;
 	readonly sessionManager: SessionManager;
 	readonly additionalExtensions?: Array<(pi: ExtensionAPI) => void>;
-	readonly tools?: ("write" | "edit" | "read" | "bash")[];
+	readonly tools?: string[];
 	/** 测试绑定模式；TUI 模式用于验证交互事件不能被后台快照阻塞。 */
 	readonly mode?: "rpc" | "tui";
 	readonly uiInput?: ExtensionUIContext["input"];
@@ -130,6 +132,11 @@ async function bindHarness(options: SdkHarnessOptions): Promise<SdkHarness> {
 		});
 		return captured;
 	});
+	// 仅在用例明确启用时模拟 CLI 的内置来源；普通内联扩展不应获得同名内置工具的权限。
+	const builtins = [
+		{ name: "codemode", factory: createCodemodeExtension({ models: false }), builtin: true as const },
+		{ name: "tool-search", factory: createToolSearchExtension(), builtin: true as const },
+	].filter(({ name }) => options.tools?.includes(name.replace("-", "_")));
 	const loader = new DefaultResourceLoader({
 		cwd: options.workspace,
 		agentDir: options.agentDir,
@@ -140,7 +147,8 @@ async function bindHarness(options: SdkHarnessOptions): Promise<SdkHarness> {
 		noThemes: true,
 		agentsFilesOverride: () => ({ agentsFiles: [] }),
 		systemPromptOverride: () => "离线回归测试：只按固定指令调用工具。",
-		extensionFactories: [extension, ...(options.additionalExtensions ?? [])],
+		additionalExtensionPaths: builtins.map(({ name }) => "builtin:" + name),
+		extensionFactories: [extension, ...(options.additionalExtensions ?? []), ...builtins],
 	});
 	await loader.reload();
 	const extensionErrors = loader.getExtensions().errors;

@@ -22,7 +22,7 @@ import type { RunWrites } from "./session-file-writes.ts";
 import { WriteConflict } from "./write-checkpoint.ts";
 import { applyDecision, reviewDecision } from "./review.ts";
 import { WriteProofError } from "./write-proof-error.ts";
-import { WorkspaceLockError } from "./workspace-lock.ts";
+import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
 import type { RestorePlan, RestoreResult } from "./restore-engine.ts";
 import type { CaptureDiagnostic } from "./snapshot-store.ts";
 
@@ -47,7 +47,7 @@ export interface ControllerDependencies {
 	readonly abortAgent: () => Promise<void>;
 	readonly waitForIdle: (deadlineMs: number) => Promise<boolean>;
 	readonly getLogicalLeafId: () => string | null;
-	readonly acquireWorkspaceLock: (forMutation?: boolean) => Promise<{ release(): Promise<void> }>;
+	readonly acquireWorkspaceLock: (forMutation?: boolean, deadlineMs?: number) => Promise<{ release(): Promise<void> }>;
 	/** 只用于 /undo、/redo 的事务入口；不改变捕获、树导航或恢复的等待策略。 */
 	readonly acquireCommandLock?: (changesFiles: boolean) => Promise<{ release(): Promise<void> }>;
 	/** 排除独立子工作区、其中的路径以及能替换子根的祖先目录。 */
@@ -60,7 +60,7 @@ export interface ControllerDependencies {
 	readonly reviewOpaque?: (before: SnapshotManifest, run: RunWrites) => Promise<{
 		readonly after: SnapshotManifest; readonly versions?: readonly PathVersion[]; readonly draft?: ManualDraft;
 	}>;
-	readonly admitManual?: (before: SnapshotManifest, after: SnapshotManifest, files: readonly ManualFile[]) => Promise<PathVersion[]>;
+	readonly admitManual?: (before: SnapshotManifest, after: SnapshotManifest, files: readonly ManualFile[], claimBudgetMs?: number) => Promise<PathVersion[]>;
 	readonly settleToolWrites?: (before: SnapshotManifest, after: SnapshotManifest, writes: RunWrites) => Promise<{
 		before: SnapshotManifest; after: SnapshotManifest; changedPaths: readonly string[]; skippedNestedPaths: number;
 	}>;
@@ -70,7 +70,7 @@ export interface ControllerDependencies {
 	readonly fragmentRestore?: (versions: readonly PathVersion[], source: ManifestId, target: ManifestId, conflicts: readonly string[], action: "undo" | "redo") =>
 		Promise<{ rollback: SnapshotManifest; target: SnapshotManifest; versions: PathVersion[] } | undefined>;
 	readonly versionConflicts?: (versions: readonly PathVersion[]) => Promise<readonly string[]>;
-	readonly acquireTreeFence?: (changesFiles?: boolean) => Promise<{ release(): Promise<void> }>;
+	readonly acquireTreeFence?: (changesFiles: boolean, deadlineMs?: number) => Promise<{ release(): Promise<void> }>;
 	readonly findUserEntryAfter: (startEntryId: string) => string | null;
 	readonly resolveSessionTarget: (action: "undo" | "redo", checkpoint: CheckpointRecord) => string | null;
 	readonly navigateSession: (action: "undo" | "redo", checkpoint: CheckpointRecord) => Promise<{
@@ -242,6 +242,7 @@ export interface SessionBeforeTreeEvent {
 }
 
 export interface SessionBeforeTreeResult {
+	readonly busy?: string;
 	readonly sessionOnlyAvailable?: boolean;
 	readonly cancel: true;
 }
@@ -1102,11 +1103,13 @@ export class UndoControllerImpl implements UndoController {
 		const selected = new Set(paths), files = cp.review.filter((f) => selected.has(f.path));
 		if (files.length !== paths.length) return { code: "noop", changedFiles: 0 };
 		this.operationInFlight = true;
+		const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
 		try {
 			return await this.runBackground(() => this.withCaptureLock(async (): Promise<OperationResult> => {
+				const claimBudget = Math.max(0, deadline - Date.now());
 				if (!current()) return { code: "busy", changedFiles: 0 };
 				const versions = files.length ? await admit(await this.dependencies.loadManifest(cp.beforeManifestId),
-					await this.dependencies.loadManifest(cp.afterManifestId), files) : [];
+					await this.dependencies.loadManifest(cp.afterManifestId), files, claimBudget) : [];
 				checkOperation();
 				if (!current()) return { code: "busy", changedFiles: 0 };
 				const decision = reviewDecision(cp, versions);
@@ -1120,9 +1123,10 @@ export class UndoControllerImpl implements UndoController {
 				}
 				this.undoStack[this.undoStack.length - 1] = resolved;
 				return { code: "ok", changedFiles: 0 };
-			}, files.length > 0));
+			}, files.length > 0, deadline));
 		} catch (error) {
 			if (this.recordUnsafeExit(error) || this.locked) return this.recoveryResult();
+			if (error instanceof WorkspaceLockError && error.code === "lock_timeout") return { code: "busy", changedFiles: 0, message: error.message };
 			if (error instanceof WriteConflict) return { code: "write_conflict", changedFiles: 0 };
 			if (error instanceof Error && error.message === "nested_workspace_conflict") return { code: "nested_workspace_conflict", changedFiles: 0 };
 			return { code: operationFailure(error) ?? "capture_failed", changedFiles: 0 };
@@ -1183,7 +1187,9 @@ export class UndoControllerImpl implements UndoController {
 			await this.awaitAllPendingAfter();
 			checkOperation();
 			const scoped = this.dependencies.requiresToolProof?.() === true;
-			lease = await this.dependencies.acquireWorkspaceLock(!event.sessionOnly && !scoped);
+			const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
+			lease = await this.dependencies.acquireWorkspaceLock(!event.sessionOnly && !scoped, deadline);
+			const fenceBudget = Math.max(0, deadline - Date.now());
 			if (event.sessionOnly) {
 				if ((await this.dependencies.journal.loadPending()).length) throw new Error("仍有未完成事务");
 				checkOperation();
@@ -1212,6 +1218,14 @@ export class UndoControllerImpl implements UndoController {
 			const scope = scoped ? await this.dependencies.treeWriteScope!(rollback, target, this.undoStack, targetState.undoStack) : undefined;
 			const plan = await this.dependencies.planRestore(rollback, target, scope?.paths);
 			const descriptor = this.createDescriptor("tree", rollback, target, plan, targetState.logicalLeafId, scope?.writeVersions);
+			if (scoped) {
+				// 移动会话前先排除已知争用，不跨 Pi 摘要或其他扩展的确认过程持有全局锁。
+				// 真正应用时仍须重新取锁并核验归属和版本，不能复用预检结果。
+				const probe = await this.dependencies.acquireTreeFence!(descriptor.scopePaths.length > 0, Date.now() + fenceBudget);
+				try { await probe.release(); }
+				catch (error) { this.lock("workspace_lock_release_failed"); throw error; }
+				checkOperation();
+			}
 			preparingJournal = true;
 			await this.dependencies.journal.prepare(descriptor, plan);
 			this.pendingTree = { descriptor, rollback, target, plan, undoStack: targetState.undoStack, lease };
@@ -1226,6 +1240,7 @@ export class UndoControllerImpl implements UndoController {
 				await lease.release().catch(() => { this.lock("workspace_lock_release_failed"); });
 			}
 			this.operationInFlight = false;
+			if (!preparingJournal && !this.locked && error instanceof WorkspaceLockError && error.code === "lock_timeout") return { cancel: true, busy: error.message };
 			if (!preparingJournal && !event.sessionOnly && !this.locked && !this.unsafeExit && !this.treeCancellationRequested &&
 				!operationFailure(error)) return { cancel: true, sessionOnlyAvailable: true };
 			return { cancel: true };
@@ -1771,8 +1786,8 @@ export class UndoControllerImpl implements UndoController {
 		return this.withCaptureLock(() => this.dependencies.capture(scopePaths));
 	}
 
-	private async withCaptureLock<T>(capture: () => Promise<T>, forMutation?: boolean): Promise<T> {
-		const lease = await this.dependencies.acquireWorkspaceLock(forMutation);
+	private async withCaptureLock<T>(capture: () => Promise<T>, forMutation?: boolean, deadlineMs?: number): Promise<T> {
+		const lease = await this.dependencies.acquireWorkspaceLock(forMutation, deadlineMs);
 		try {
 			checkOperation();
 			return await capture();

@@ -9,7 +9,8 @@ import { fileStamp } from "./manual-checkpoint.ts";
 import type { RootDiscovery, SiblingCheckout } from "./root-discovery.ts";
 import { SiblingWrites, type SiblingMerge, type SiblingWindow } from "./sibling-worktree.ts";
 import { WriteProofError } from "./write-proof-error.ts";
-import { WorkspaceLockError, type WorkspaceLockLease } from "./workspace-lock.ts";
+import { configuredTimeout } from "./operation-context.ts";
+import { DEFAULT_TOOL_WAIT_MS, WorkspaceLockError, type WorkspaceLockLease } from "./workspace-lock.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 
 export interface FileImage { readonly bytes: Buffer; readonly mode: number }
@@ -57,7 +58,6 @@ interface Call {
 	readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer;
 	sibling?: SiblingWrites; stamp?: string; beforeStamp?: string; window?: SiblingWindow;
 }
-const READ_ONLY = new Set(["read", "ls", "grep", "find"]);
 const BYTE_LIMIT = 128 * 1024 * 1024;
 
 export function sameImage(a: FileImage | null, b: FileImage | null): boolean {
@@ -69,6 +69,7 @@ export class SessionFileWrites {
 	private run?: RunWrites;
 	private readonly calls = new Map<string, Call>();
 	private fence?: Promise<WorkspaceLockLease>;
+	private failedBatch?: { id: string; reason: string };
 	private batch: { path: string; before: FileImage | null; after: FileImage; run: RunWrites }[] = [];
 	private readonly draining = new Set<Promise<void>>();
 	private opaqueRuns = new Set<RunWrites>();
@@ -115,6 +116,7 @@ export class SessionFileWrites {
 	enable(): void { this.enabled = true; }
 	begin(): void {
 		if (!this.enabled) return;
+		this.failedBatch = undefined;
 		this.run = { files: new Map(), versions: new Map(), opaque: false };
 		this.sibling = undefined;
 		this.runSiblingRoots = this.siblingDiscovery?.siblingPathsAtStart(this.ownership.workspace).catch(() => undefined);
@@ -143,8 +145,10 @@ export class SessionFileWrites {
 	}
 
 	async before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal,
-		onWait?: (pid: number) => void, localPaths?: readonly string[]): Promise<{ block: true; reason: string } | undefined> {
-		if (!this.enabled || (builtin && READ_ONLY.has(event.toolName))) return;
+		onWait?: (pid: number, detail?: string) => void, localPaths?: readonly string[], batchId?: string): Promise<{ block: true; reason: string } | undefined> {
+		if (!this.enabled) return;
+		// Pi 逐项预检。一次争用失败后，同一条助手消息的其余写入不能各自再排一轮队。
+		if (batchId && this.failedBatch?.id === batchId) return { block: true, reason: this.failedBatch.reason };
 		// 不能先取工具栅栏再等输入快照的工作区锁：恢复事务使用相反的取锁顺序。
 		await this.beforeFileTool?.(signal);
 		if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };
@@ -157,15 +161,30 @@ export class SessionFileWrites {
 		this.calls.set(event.toolCallId, call);
 		try {
 			// Pi 并行批次先发出全部 tool_call 才执行工具；同一批共用一把锁，不能逐调用等自己的锁。
-			await (this.fence ??= this.ownership.acquireToolFence(signal ? { signal, onWait } : undefined, localPaths));
+			const startedAt = Date.now(), deadlineMs = startedAt + configuredTimeout("PI_UNDO_TOOL_WAIT_MS", DEFAULT_TOOL_WAIT_MS);
+			const tool = /^[\p{L}\p{N}_.:-]{1,96}$/u.test(event.toolName) ? event.toolName : "tool";
+			const held = await (this.fence ??= this.ownership.acquireToolFence({
+				signal: signal ?? new AbortController().signal, onWait, deadlineMs, startedAt, tool, custom: !builtin, label: "工具写入锁",
+			}, localPaths));
+			if (held.localPaths) {
+				const path = "path" in event.input ? event.input.path : undefined;
+				const target = typeof path === "string" && isAbsolute(path) ? relative(this.ownership.workspace, path).split(sep).join("/") : path;
+				if (!localPaths || typeof target !== "string" || !held.localPaths.includes(target)) {
+					await this.releaseCall(event.toolCallId);
+					return { block: true, reason: "pi-undo：批次的实际目标与预检范围不符，未执行工具。" };
+				}
+			}
 		} catch (error) {
 			this.calls.delete(event.toolCallId);
 			if (this.calls.size === 0) this.fence = undefined;
 			if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };
-			if (error instanceof WorkspaceLockError && error.code === "lock_timeout") return { block: true, reason: signal
-				? "pi-undo：无法确认写入锁仍由有效租约持有，本次工具未执行。请检查持锁窗口，不要手动删锁。"
-				: "pi-undo：等待写入锁超时，本次工具未执行。请等持锁窗口完成后重试。" };
-			return { block: true, reason: "pi-undo：无法安全取得写入锁，本次工具未执行。请检查锁记录及 Pi 配置目录权限。" };
+			const reason = error instanceof WorkspaceLockError
+				? error.code === "lock_timeout"
+					? `pi-undo：等待写入锁超时（${error.message}），本批未执行的写入已取消。请检查持锁窗口或嵌套调用，不要手动删锁。`
+					: `pi-undo：lock_compromised（${error.message}），无法安全执行本批写入。`
+				: "pi-undo：无法安全取得写入锁，本次工具未执行。请检查锁记录、等待时限及 Pi 配置目录权限。";
+			if (batchId) this.failedBatch = { id: batchId, reason };
+			return { block: true, reason };
 		}
 		if (signal?.aborted) {
 			await this.releaseCall(event.toolCallId);
@@ -306,7 +325,9 @@ export class SessionFileWrites {
 					const before = await baseline;
 					if (before === undefined) throw new Error("不明工具缺少输入基线");
 					const after = await this.snapshot();
-					const delta = await this.changed(before, after);
+					// 局部工具取证失败也不能使并行窗口的目标失效或进入本窗口的补记列表。
+					const scope = (await lease)?.localPaths;
+					const delta = (await this.changed(before, after)).filter((p) => !scope || scope.includes(p));
 					observation = { before: before.manifestId, after: after.manifestId };
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);

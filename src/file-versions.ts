@@ -12,18 +12,21 @@ import { mapConcurrentOrdered } from "./snapshot-store.ts";
 import { FragmentLineage, type OriginReader } from "./fragment-lineage.ts";
 import { FRAGMENT_BYTES, TextFragments, transplant } from "./text-fragments.ts";
 import type { FileImage } from "./session-file-writes.ts";
+import { WorkspaceLock } from "./workspace-lock.ts";
 
 const fingerprint = (image: FileImage | null) => image === null ? "absent" : checksum(image.bytes);
 const token = (digest: string) => digest + ":" + randomUUID();
 
 const SHARD_CONCURRENCY = 16;
 
-/** 分片仍使用 v1 的真实目录身份、JSON 和校验和；调用方持工具栅栏直到批量发布完毕。 */
+/** 分片仍使用 v1 的真实目录身份、JSON 和校验和；调用方持范围锁直到批量发布完毕。 */
 export class FileVersions {
 	readonly lineage: FragmentLineage;
 	private readonly lines: TextFragments;
 	private readonly points: TextFragments;
+	private readonly publication: WorkspaceLock;
 	constructor(private readonly directory: string, private readonly workspace: string) {
+		this.publication = new WorkspaceLock({ lockRoot: join(dirname(directory), "version-locks-v1") });
 		this.lineage = new FragmentLineage(directory);
 		this.lines = new TextFragments(directory);
 		this.points = new TextFragments(directory, "points");
@@ -36,6 +39,16 @@ export class FileVersions {
 		update: (item: T, head: string | undefined) => string | undefined,
 		options: { allowMissingDirectory?: boolean; confirmDurability?: boolean; readOnly?: boolean } = {}) {
 		if (!changes.length) return;
+		// 同根的不同文件可同时执行，但同一目录的版本头共享 JSON；只串行化分片读改写。
+		// 父子根仍互斥，恢复 advance 已独占全局工具栅栏。
+		const visit = () => this.visitLocked(changes, update, options);
+		if (options.readOnly || options.confirmDurability) return visit();
+		return this.publication.withLock("versions:" + this.workspace.normalize("NFC").toUpperCase().normalize("NFC"), visit);
+	}
+
+	private async visitLocked<T extends { path: string }>(changes: readonly T[],
+		update: (item: T, head: string | undefined) => string | undefined,
+		options: { allowMissingDirectory?: boolean; confirmDurability?: boolean; readOnly?: boolean }) {
 		await assertNoSymlinkParents(this.workspace, changes.map((c) => c.path));
 		const dirs = new Map<string, T[]>();
 		for (const c of changes) {

@@ -16,6 +16,8 @@ import { browseDiff } from "../src/diff-ui.ts";
 import { prepareCheckpointDiff, type DiffSource, sanitizeDisplayText } from "../src/diff-view.ts";
 import { createPiUndoRuntime, type PiUndoRecoveryOptions } from "../src/pi-runtime.ts";
 import { StatusReporter } from "../src/status-reporter.ts";
+import { toolPolicy } from "../src/tool-policy.ts";
+import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "../src/workspace-lock.ts";
 
 export interface PiUndoRuntime {
 	readonly controller: UndoController;
@@ -23,7 +25,7 @@ export interface PiUndoRuntime {
 	readonly diffSource?: DiffSource;
 	readonly toolWrites?: {
 		enable(): void;
-		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal, onWait?: (pid: number) => void, localPaths?: readonly string[]): Promise<{ block: true; reason: string } | undefined>;
+		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal, onWait?: (pid: number, detail?: string) => void, localPaths?: readonly string[], batchId?: string): Promise<{ block: true; reason: string } | undefined>;
 		result(event: ToolResultEvent): Promise<void>;
 		end(id: string): Promise<void>;
 	};
@@ -34,7 +36,7 @@ export interface PiUndoRuntime {
 	setCommandContext?(context: ExtensionCommandContext | undefined): void;
 	isInternalNavigation?(): boolean;
 	normalizeTreeEvent?(event: PiSessionTreeEvent): SessionTreeEvent;
-	dispose?(): Promise<void>;
+	dispose?(lockDeadline?: () => number): Promise<void>;
 }
 
 export type PiUndoRuntimeFactory = (
@@ -77,18 +79,31 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		let clearTreeWatch: (() => void) | undefined;
 		let conversationTarget: string | undefined;
 		let initializing = false;
+		let retryRecovery = false;
+		let pendingDispose: PiUndoRuntime | undefined;
+		const reportLockFailure = (context: ExtensionContext, error: WorkspaceLockError) => {
+			retryRecovery = true;
+			context.ui.notify(`pi-undo：${error.code === "lock_timeout" ? "busy" : error.code}，${error.message}。请稍后运行 /undo-recover。`, "warning");
+		};
 
 		const initialize = async (context: ExtensionContext, options: PiUndoRecoveryOptions = {}): Promise<boolean> => {
 			if (initializing) return false;
 			initializing = true;
+			const previous = pendingDispose ?? runtime;
 			try {
 				clearTreeWatch?.();
-				if (runtime?.dispose !== undefined) await runtime.dispose();
-				else await runtime?.controller.dispose?.();
+				if (previous?.dispose !== undefined) await previous.dispose(options.lockDeadline);
+				else await previous?.controller.dispose?.();
+				pendingDispose = undefined;
 			} catch (error) {
 				initializing = false;
-				runtime?.reporter.setRecoveryRequired(errorMessage(error));
-				context.ui.notify(`旧任务尚未安全结束：${errorMessage(error)}`, "error");
+				previous?.reporter.setRecoveryRequired(errorMessage(error));
+				if (error instanceof WorkspaceLockError) {
+					// 旧控制器已停止，不能继续接收输入；保留注销句柄供下次重试或关闭。
+					pendingDispose = previous;
+					runtime = undefined;
+					reportLockFailure(context, error);
+				} else context.ui.notify(`旧任务尚未安全结束：${errorMessage(error)}`, "error");
 				return false;
 			}
 			const currentGeneration = ++generation;
@@ -105,6 +120,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				const next = await runtimeFactory(context, pi, { ...options, deferRootDiscovery: true });
 				if (currentGeneration !== generation) return false;
 				runtime = next;
+				retryRecovery = false;
 				next.toolWrites?.enable();
 				await next.controller.recover();
 				const history = next.controller.history();
@@ -129,6 +145,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			} catch (error) {
 				if (currentGeneration !== generation) return false;
 				runtime = undefined;
+				if (error instanceof WorkspaceLockError) reportLockFailure(context, error);
 				new StatusReporter(context).setRecoveryRequired(errorMessage(error));
 				return false;
 			} finally {
@@ -224,6 +241,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			if (runtime !== active || generation !== commandGeneration) return;
 			if (result.code === "ok" && undo) return true;
 			if (result.code === "ok") context.ui.notify(indexes.length ? `已为本轮补记 ${indexes.length} 个文件的撤销点，未修改文件。` : "已跳过待确认文件。", "info");
+			else if (result.code === "busy") context.ui.notify(`未补记（busy）：${result.message ?? "操作尚未结束"}，请稍后重试。`, "warning");
 			else if (result.code === "recovery_required") context.ui.notify("补点状态需要核验，未修改文件；请运行 /undo-recover。", "error");
 			else context.ui.notify(`未补记（${result.code}）：轮次、文件版本或工作区边界已变化，或现场无法核验；未修改文件。`, "warning");
 		};
@@ -395,7 +413,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 					await active.reclaim(path);
 					if (runtime === active) context.ui.notify(`已收回 ${quoteCheckpointPath(path)}，未修改文件或历史。`, "info");
 				} catch (error) {
-					context.ui.notify(`未收回子工作区：${sanitizeDisplayText(errorMessage(error), 120)}`, "warning");
+					context.ui.notify(`未收回子工作区：${error instanceof WorkspaceLockError && error.code === "lock_timeout" ? "busy " : ""}${sanitizeDisplayText(errorMessage(error), 120)}`, "warning");
 				}
 			},
 		});
@@ -429,7 +447,10 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 					return;
 				}
 				// 显式恢复不仅重建 runtime，还在独占锁内处理其他会话的遗留事务。
-				if (!await initialize(context, { recoverForeignSessions: true })) return;
+				let deadline: number | undefined;
+				if (!await initialize(context, {
+					recoverForeignSessions: true, lockDeadline: () => deadline ??= Date.now() + COMMAND_LOCK_WAIT_MS,
+				})) return;
 				const active = runtime;
 				if (active === undefined) return;
 				const history = active.controller.history();
@@ -550,20 +571,17 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		});
 		pi.on("tool_call", async (event, context) => {
 			const observer = runtime?.toolWrites;
-			if (observer === undefined) return;
-			const tools = pi.getAllTools?.() ?? [];
-			const builtin = tools.find((tool) => tool.name === event.toolName)?.sourceInfo?.source === "builtin";
-			// Pi 逐项预检后才并行执行，必须核对整批，不能仅凭首项把混合批次降为局部锁。
+			if (observer === undefined && !retryRecovery) return;
 			const leaf = context.sessionManager.getLeafEntry?.();
 			const batch = leaf?.type === "message" && leaf.message.role === "assistant"
 				? leaf.message.content.filter((c) => c.type === "toolCall") : [];
-			const path = "path" in event.input ? event.input.path : undefined;
-			const local = builtin && batch.some((c) => c.id === event.toolCallId && c.name === event.toolName && c.arguments.path === path) &&
-				batch.every((c) => (c.name === "write" || c.name === "edit") && typeof c.arguments.path === "string" &&
-					tools.find((t) => t.name === c.name)?.sourceInfo?.source === "builtin");
-			return observer.before(event, builtin, context.signal, (pid) => {
-				context.ui.notify(`pi-undo：正在等待持锁的 Pi 进程（PID ${pid}）；写入结束会自动继续${context.mode === "tui" ? "，按 Esc 可取消本轮" : ""}。`, "info");
-			}, local ? batch.map((c) => c.arguments.path as string) : undefined);
+			const policy = toolPolicy(pi.getAllTools?.() ?? [], event, batch);
+			if ("skip" in policy) return;
+			if (!observer) return { block: true, reason: "pi-undo：尚未安全完成恢复，请稍后运行 /undo-recover。" };
+			if ("block" in policy) return policy;
+			return observer.before(event, policy.builtin, context.signal, (pid, detail) => {
+				context.ui.notify(`pi-undo：${detail ?? `正在等待持锁的 Pi 进程（PID ${pid}）`}；期限内写入结束会自动继续${context.mode === "tui" ? "，按 Esc 可取消本轮" : ""}。`, "info");
+			}, policy.paths, !event.parentToolCallId && batch.length ? leaf?.id : undefined);
 		});
 		pi.on("tool_result", (event) => runtime?.toolWrites?.result(event));
 		pi.on("tool_execution_end", (event) => runtime?.toolWrites?.end(event.toolCallId));
@@ -622,7 +640,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				} else context.ui.notify(`无法同步恢复文件。仅切换对话并保留现场：/undo-tree ${sanitizeDisplayText(targetLeafId, 100)}`, "warning");
 			}
 			if (result !== undefined || event.signal?.aborted || runtime !== active) {
-				if (result && !result.sessionOnlyAvailable && !event.signal?.aborted) {
+				if (result?.busy && !event.signal?.aborted) context.ui.notify(`busy：${result.busy}，未切换对话。`, "warning");
+				else if (result && !result.sessionOnlyAvailable && !event.signal?.aborted) {
 					context.ui.notify(active.controller.history().locked ? "恢复事务尚未完成，请先运行 /undo-recover。" : "当前操作未完成或无法核验事务，未切换对话。", "warning");
 				}
 				await active.controller.cancelTree?.();
@@ -666,11 +685,13 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			activeCommands = new Set<symbol>();
 			activeAction = undefined;
 			runtimeContext = undefined;
-			if (runtime?.dispose !== undefined) await runtime.dispose();
-			else await runtime?.controller.dispose?.();
-			await runtime?.controller.cancelTree?.();
-			runtime?.reporter.clear();
-			runtime = undefined;
+			retryRecovery = false;
+			const previous = pendingDispose ?? runtime;
+			if (previous?.dispose !== undefined) await previous.dispose();
+			else await previous?.controller.dispose?.();
+			await previous?.controller.cancelTree?.();
+			previous?.reporter.clear();
+			runtime = pendingDispose = undefined;
 		});
 	};
 }

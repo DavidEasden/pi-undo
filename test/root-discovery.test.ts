@@ -609,6 +609,37 @@ describe("WorkspaceLock", () => {
 		expect(await readFile(join(path, "owner.json"), "utf8")).toBe(content);
 	});
 
+	it("持续续租也不能延长工具硬截止时间；超时不影响持锁者", async () => {
+		const lockRoot = join(await temporaryRoot(), "locks");
+		const owner = new WorkspaceLock({ lockRoot, leaseMs: 180 });
+		const waiter = new WorkspaceLock({ lockRoot, acquireTimeoutMs: 80, retryMs: 5 });
+		const lease = await owner.acquire("工具");
+		try {
+			const start = Date.now();
+			await expect(waiter.acquire("工具", { signal: AbortSignal.timeout(2000), deadlineMs: start + 260 }))
+				.rejects.toMatchObject({ code: "lock_timeout" });
+			expect(Date.now() - start).toBeGreaterThanOrEqual(250);
+			await expect(waiter.acquire("工具")).rejects.toMatchObject({ code: "lock_timeout" });
+		} finally { await lease.release(); }
+	});
+
+	it("进程内排队计入时限，退出队列的请求不会越过前驱或迟到执行", async () => {
+		const lock = new WorkspaceLock({ lockRoot: join(await temporaryRoot(), "locks") });
+		let enter!: () => void, release!: () => void;
+		const started = new Promise<void>((ok) => { enter = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+		const first = lock.withLock("队列", async () => { enter(); await gate; });
+		await started;
+		const fn = vi.fn(async () => {});
+		try {
+			for (let i = 0; i < 2; i++) {
+				await expect(lock.withLock("队列", fn, { deadlineMs: Date.now() + 60, label: "归属锁" }))
+					.rejects.toMatchObject({ code: "lock_timeout" });
+			}
+		} finally { release(); await first; }
+		await lock.withLock("队列", async () => {});
+		expect(fn).not.toHaveBeenCalled();
+	});
+
 	it("本实例交接会唤醒长间隔的等待者，但 release 前不能绕过磁盘租约", async () => {
 		const lock = new WorkspaceLock({ lockRoot: join(await temporaryRoot(), "locks"), retryMs: 5_000 });
 		const first = await lock.acquire("交接");
