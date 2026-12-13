@@ -275,22 +275,27 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			const commandStarted = performance.now();
 			let result: OperationResult;
 			try {
-				const explicit = action === "undo" && args.trim() !== "";
+				const partial = action === "undo" && args.trim() === "partial";
+				const explicit = action === "undo" && !partial && args.trim() !== "";
 				result = explicit ? { code: "review_required", changedFiles: 0 }
-					: action === "undo" ? await active.controller.undo() : await active.controller.redo();
+					: action === "undo" ? await active.controller.undo(partial) : await active.controller.redo();
 				if (ownsCommandContext && action === "undo" && result.code === "review_required" &&
 					commandGeneration === generation && runtime === active) {
 					active.reporter.endOperation();
 					activeAction = "undo-checkpoint";
-					if (!await selectReview(args, context, active, commandGeneration, true) ||
+					if (!await selectReview(partial ? "" : args, context, active, commandGeneration, true) ||
 						commandGeneration !== generation || runtime !== active) {
 						commandSet.delete(commandToken);
+						if (commandGeneration === generation && runtime === active) restoreDeferredPrompts(runtimeContext);
 						resumeDeferredPrompts(active, commandGeneration, "review_required");
 						return;
 					}
 					activeAction = "undo";
-					result = await active.controller.undo();
+					result = await active.controller.undo(partial);
 				}
+			} catch (error) {
+				if (ownsCommandContext && commandGeneration === generation && runtime === active) restoreDeferredPrompts(runtimeContext);
+				throw error;
 			} finally {
 				if (ownsCommandContext) active.setCommandContext?.(undefined);
 				commandSet.delete(commandToken);
@@ -315,8 +320,10 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				context.ui.notify("pi-undo: run /undo-recover to retry recovery", "info");
 			}
 			const hasDeferredPrompt = deferredPrompts.length > 0 || replaying !== undefined;
+			// 仅完整提交可重放。提前清空等待队列，避免稍后的 agent_settled 再次派发。
+			if (result.code !== "ok" || result.retainedFiles) restoreDeferredPrompts(runtimeContext);
 			if (
-				action === "undo" && result.code === "ok" && result.refillPrompt !== undefined &&
+				action === "undo" && result.code === "ok" && !result.retainedFiles && result.refillPrompt !== undefined &&
 				!hasDeferredPrompt
 			) active.reporter.refillPrompt(result.refillPrompt);
 			resumeDeferredPrompts(active, commandGeneration, result.message ?? result.code);
@@ -341,8 +348,10 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			}
 			// 1 = 最近一次 run（栈顶）。
 			const checkpoint = checkpoints[checkpoints.length - position]!;
+			const uncertain = (checkpoint.review?.length ?? 0) + (checkpoint.unverifiedCount ?? 0);
 			const label = runLabel(checkpoint.rawPrompt, position) + (checkpoint.review?.length
-				? `（含 ${checkpoint.review.length} 个${checkpoint.reviewOptional ? "可补记" : "待确认"}文件）` : "");
+				? `（含 ${checkpoint.review.length} 个${checkpoint.reviewOptional ? "可补记" : "待确认"}文件）` : "") +
+				(checkpoint.unverifiedCount ? `（另有 ${checkpoint.unverifiedCount} 项来源无法核验）` : "");
 			try {
 				let afterManifestId = checkpoint.afterManifestId;
 				if (isCheckpointAfterPending(checkpoint)) {
@@ -361,7 +370,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				});
 				if (runtime !== active) return;
 				if (diff.files.length === 0) {
-					context.ui.notify(checkpoint.review ? "本轮没有可核验的文件差异。" : "This run changed no files", "info");
+					if (uncertain) context.ui.notify(`本轮没有可核验的文件差异，另有 ${uncertain} 项来源未确认。`, "warning");
+					else context.ui.notify(checkpoint.review ? "本轮没有可核验的文件差异。" : "This run changed no files", "info");
 				} else if (context.mode === "tui") {
 					await browseDiff(context, label, diff, () => runtime === active);
 				} else {

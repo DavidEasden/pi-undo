@@ -85,8 +85,9 @@ export class StatusReporter {
 			? formatTiming(elapsedMs, result.timings)
 			: settlementMs >= 1_000 ? formatTiming(settlementMs, result.timings, "settled") : "";
 		const diagnostic = opId !== undefined && (result.code !== "ok" || elapsedMs >= 1_000) ? ` op:${sanitize(opId)}` : "";
-		const message = sanitize(`${result.code} files:${result.changedFiles}${details}${workload}${timing}`) + diagnostic;
-		const type = result.code === "ok" || result.code === "noop"
+		const code = result.retainedFiles && result.code === "ok" ? "partial" : result.code;
+		const message = sanitize(`${code} files:${result.changedFiles}${details}${workload}${timing}`) + diagnostic;
+		const type = code === "ok" || code === "noop"
 			? "info"
 			: result.code === "recovery_required" ? "error" : "warning";
 		this.context.ui.notify(message, type);

@@ -5,7 +5,7 @@ import { rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkParents } from "./path-safety.ts";
 import { FRAGMENT_BYTES } from "./text-fragments.ts";
 
-// 只接受可以逐字验证输出的完整语句，不执行脚本、不展开变量，也不据此缩小工具锁范围。
+// 只接受可以逐字验证输出的完整语句，不执行脚本，也不据此缩小工具锁范围。
 const word = String.raw`('[^';&\n]*'|"[^"$\x60\\;&\n]*"|[\p{L}\p{N}\p{M}_+.,/:%=-]+)`;
 const redirect = new RegExp(`^(printf|echo)[ \\t]+${word}(?:[ \\t]+${word})?[ \\t]*(>>?)[ \\t]*${word}$`, "u");
 const remove = new RegExp(`^rm[ \\t]+(?:--[ \\t]+)?${word}$`, "u");
@@ -47,6 +47,7 @@ export function bashOutputs(command: unknown) {
 	for (let i = 0; i < statements.length; i++) {
 		const statement = statements[i]!;
 		if (/^(?:true|sleep[ \t]+[0-9.]+)$/.test(statement)) continue;
+		if (i === statements.length - 1 && /^(?:false|exit(?:[ \t]+[0-9]+)?)$/.test(statement)) break;
 		if (statement.startsWith("while ") && waitLoop.test(statements.slice(i, i + 3).join(";"))) { i += 2; continue; }
 		const marker = touch.exec(statement);
 		const entry = marker ? { path: literal(marker[1]!) } : output(statement);
@@ -56,8 +57,40 @@ export function bashOutputs(command: unknown) {
 	return outputs;
 }
 
+// 只为本地回执展开有界字面量，不参与跨窗口重定向交接。只替换双引号内的路径变量。
+function literalOutputs(command: unknown) {
+	if (typeof command !== "string" || command.length > 128 * 1024 || /[^\S \t\n]/u.test(command)) return;
+	let script = command.trim(), prefix = "";
+	const directory = /^mkdir -p ([\w.\/-]+) && cd \1 && /.exec(script);
+	if (directory) {
+		prefix = directory[1] + "/";
+		if (prefix.split("/").includes("..") || prefix.startsWith("/") || prefix.startsWith("-")) return;
+		script = script.slice(directory[0].length);
+	}
+	const assignment = /^([a-zA-Z_]\w*)=([\w.\/-]+);\s*(.+)$/u.exec(script);
+	const loop = /^for (\w+) in ([\w.-]+(?: +[\w.-]+)*);\s*do (.+);\s*done$/u.exec(script);
+	const count = /^(\w+)=0;\s*while \[ "\$\1" -le (0|[1-9]\d{0,2}) \];\s*do (.+);\s*\1=\$\(\(\1\+1\)\);\s*done$/u.exec(script);
+	const match = count ?? loop ?? assignment;
+	if (!match) return;
+	const [, name, raw, statement] = match;
+	const values = count ? Array.from({ length: Number(raw) + 1 }, (_, i) => String(i)) : raw!.split(/ +/);
+	if (values.length > 512 || values.length * statement!.length > 128 * 1024 || !/^[a-zA-Z_]/.test(name!)) return;
+	const outputs = [];
+	for (const value of values) {
+		const line = statement!.replace(/"[\w./-]*\$(\w+)(?:[.\/-][\w./-]*)?"/g,
+			(word, key) => key === name ? word.replace("$" + name, value) : word);
+		const entries = !line.includes("$") && bashOutputs(line);
+		if (!entries) return;
+		for (const entry of entries) {
+			if (outputs.length >= 512 || isAbsolute(entry.path) || entry.path.split("/").includes("..")) return;
+			outputs.push({ ...entry, path: prefix + entry.path });
+		}
+	}
+	return outputs;
+}
+
 export async function prepareBashOutputs(cwd: string, command: unknown): Promise<BashOutput[] | undefined> {
-	const parsed = bashOutputs(command);
+	const parsed = bashOutputs(command) ?? literalOutputs(command);
 	if (!parsed) return;
 	const outputs: BashOutput[] = [];
 	try {
@@ -66,7 +99,12 @@ export async function prepareBashOutputs(cwd: string, command: unknown): Promise
 			if (entry.bytes === undefined && local.startsWith("../")) continue;
 			const path = safeFilePath(cwd, local);
 			await assertNoSymlinkParents(cwd, [path]);
-			const before = await fileStamp(cwd, path, undefined);
+			let before = await fileStamp(cwd, path, undefined);
+			if (!before && typeof command === "string" && command.startsWith("mkdir -p ") && entry.bytes) {
+				// 目标目录还不存在时只能补证新增，不接受不可读、链接或其他特殊节点。
+				const absent = await readWorkspaceLeaf(cwd, path, false, 0).then(() => false, (e) => e.code === "ENOENT");
+				if (absent) before = "missing-parent/absent";
+			}
 			if (!before || (entry.bytes === null && before.endsWith("/absent"))) return;
 			// touch 只能证明新增空文件；已有文件只改变时间，不提供内容回执。
 			if (entry.bytes === undefined && !before.endsWith("/absent")) continue;
@@ -86,6 +124,12 @@ export async function verifyBashOutput(cwd: string, expected: BashOutput): Promi
 		await assertNoSymlinkParents(cwd, [path]);
 		if (bytes === null) return await fileStamp(cwd, path, false);
 		const leaf = await readWorkspaceLeaf(cwd, path, false, bytes.length);
-		if (leaf.bytes.equals(bytes)) return await fileStamp(cwd, path, true, leaf.stat);
+		if (!leaf.bytes.equals(bytes)) return;
+		const stamp = await fileStamp(cwd, path, true, leaf.stat);
+		if (!stamp || stamp === expected.before) return;
+		const [parent, file] = expected.before.split("/"), [nextParent, next] = stamp.split("/");
+		if (parent !== nextParent && parent !== "missing-parent") return;
+		if (file !== "absent" && file.split(":", 4).join(":") !== next.split(":", 4).join(":")) return;
+		return stamp;
 	} catch (error) { rethrowOperationFailure(error); }
 }

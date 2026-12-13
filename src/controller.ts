@@ -21,6 +21,7 @@ import type { ManualDraft, ManualFile, ManualPreview } from "./manual-checkpoint
 import type { RunWrites } from "./session-file-writes.ts";
 import { WriteConflict } from "./write-checkpoint.ts";
 import { applyDecision, reviewDecision } from "./review.ts";
+import { asFileRedo, preservesFileRedo, projectedFrontier, projectHistory } from "./history-projection.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
 import type { MutationFence } from "./workspace-ownership.ts";
@@ -68,7 +69,7 @@ export interface ControllerDependencies {
 	readonly treeWriteScope?: (current: SnapshotManifest, target: SnapshotManifest, origin: readonly CheckpointRecord[],
 		destination: readonly CheckpointRecord[]) => Promise<{ paths: readonly string[]; writeVersions: readonly PathVersion[] }>;
 	/** 仅在文件版本不同且检查点有工具凭据时准备片段事务；不能证明独立则不移动会话。 */
-	readonly fragmentRestore?: (versions: readonly PathVersion[], source: ManifestId, target: ManifestId, conflicts: readonly string[], action: "undo" | "redo") =>
+	readonly fragmentRestore?: (versions: readonly PathVersion[], source: ManifestId, target: ManifestId, conflicts: readonly string[], action: "undo" | "redo", partial?: boolean) =>
 		Promise<{ rollback: SnapshotManifest; target: SnapshotManifest; versions: PathVersion[] } | undefined>;
 	/** 锁外读取源内容并准备片段，返回的闭包只在提交锁内复核身份和版本后才能生效。 */
 	readonly previewRestore?: (source: SnapshotManifest, target: SnapshotManifest, plan: RestorePlan, versions: PathVersion[],
@@ -228,6 +229,7 @@ export interface OperationResult {
 	readonly code: ResultCode;
 	readonly changedFiles: number;
 	readonly message?: string;
+	readonly retainedFiles?: number;
 	readonly refillPrompt?: string;
 	readonly timings?: readonly OperationTiming[];
 	readonly settlement?: SettlementDiagnostic;
@@ -278,7 +280,7 @@ export interface UndoController {
 	commitInput?(signal?: AbortSignal): Promise<void>;
 	beforeAgentStart(): Promise<void>;
 	agentSettled(): Promise<void>;
-	undo(): Promise<OperationResult>;
+	undo(partial?: boolean): Promise<OperationResult>;
 	redo(): Promise<OperationResult>;
 	beforeTree(event: SessionBeforeTreeEvent): Promise<SessionBeforeTreeResult | undefined>;
 	afterTree(event: SessionTreeEvent): Promise<void>;
@@ -682,7 +684,7 @@ export class UndoControllerImpl implements UndoController {
 					reason: this.recoveryReason(),
 				}).catch(() => {});
 			}
-			this.redoStack.length = 0;
+			if (!this.dependencies.requiresToolProof?.()) this.redoStack.length = 0;
 			return;
 		}
 		await this.startAgentRun();
@@ -759,8 +761,8 @@ export class UndoControllerImpl implements UndoController {
 			this.staged = undefined;
 			return;
 		}
-		// 只有实际开始一个新 run 才会令 redo 分支失效；未启动的输入不会改变历史。
-		this.redoStack.length = 0;
+		// 没有工具凭据的旧宿主仍在实际启动时分叉；新宿主等本轮结算再决定是否保留文件重做。
+		if (!this.dependencies.requiresToolProof?.()) this.redoStack.length = 0;
 	}
 
 	private async materializePendingBeforeCapture(): Promise<void> {
@@ -1053,8 +1055,13 @@ export class UndoControllerImpl implements UndoController {
 			}
 			changedFiles = changedPaths.length;
 			const endLeafId = this.dependencies.getLogicalLeafId() ?? staged.startEntryId;
+			const unverified = new Set(toolWrites?.unverified);
+			if (toolWrites?.witnesses && after.manifestId !== checkpointBefore.manifestId) {
+				const known = new Set([...changedPaths, ...(draft?.files.map((f) => f.path) ?? [])]);
+				for (const path of toolWrites.witnesses.keys()) if (!known.has(path)) unverified.add(path);
+			}
 			const checkpoint = this.createCheckpoint({ ...staged, before: checkpointBefore }, after, changedPaths, userEntryId,
-				endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)), draft);
+				endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)), draft, unverified.size);
 			failureStage = "settled.checkpoint";
 			const checkpointEntryId = await measure("settled.checkpoint", () =>
 				this.dependencies.appendControl("pi-undo:checkpoint", checkpoint));
@@ -1065,6 +1072,13 @@ export class UndoControllerImpl implements UndoController {
 				return;
 			}
 			outcome = "ok";
+			if (this.redoStack.length) {
+				const retained = preservesFileRedo(checkpoint) ? this.redoStack.flatMap((entry) => {
+					const file = asFileRedo(entry.checkpoint);
+					return file ? [{ ...entry, checkpoint: file }] : [];
+				}) : [];
+				this.redoStack.splice(0, this.redoStack.length, ...retained);
+			}
 			this.undoStack.push(checkpoint);
 			if (pendingTopologyFingerprint !== undefined) {
 				this.startPendingAfterMaterialization(checkpoint, pendingTopologyFingerprint, staged.before, staged.changeCursor);
@@ -1149,17 +1163,18 @@ export class UndoControllerImpl implements UndoController {
 		} finally { this.operationInFlight = false; }
 	}
 
-	async undo(): Promise<OperationResult> {
+	async undo(partial = false): Promise<OperationResult> {
 		if (this.locked) return this.recoveryResult();
 		if (this.historyPaused) return this.historyPausedResult();
-		return this.runOperation("undo");
+		return this.runOperation("undo", partial);
 	}
 
 	async redo(): Promise<OperationResult> {
 		if (this.locked) return this.recoveryResult();
 		if (this.historyPaused) return this.historyPausedResult();
-		// 新 run 开始时 redo frontier 已失效；空栈命令不得为了确认 noop 而中断正在运行的 Agent。
+		// 文件重做是否仍有效要等新轮次结算；不得为此中断正在运行的 Agent。
 		if (this.redoStack.length === 0) return noop();
+		if (this.runCompletion?.started && !this.dependencies.isAgentIdle()) return { code: "busy", changedFiles: 0 };
 		return this.runOperation("redo");
 	}
 
@@ -1404,7 +1419,7 @@ export class UndoControllerImpl implements UndoController {
 		await recovery;
 	}
 
-	private runOperation(action: "undo" | "redo"): Promise<OperationResult> {
+	private runOperation(action: "undo" | "redo", partial = false): Promise<OperationResult> {
 		if (this.disposed || this.operationInFlight || this.activeOperation !== undefined) return Promise.resolve({ code: "busy", changedFiles: 0 });
 		this.operationId = `op-${randomUUID()}`;
 		this.dependencies.onOperationStart?.(this.operationId);
@@ -1413,7 +1428,7 @@ export class UndoControllerImpl implements UndoController {
 		});
 		this.activeScope = scope;
 		const opId = this.operationId;
-		const task = runWithOperationContext(scope.context, () => this.performOperation(action)).then(async (result) => {
+		const task = runWithOperationContext(scope.context, () => this.performOperation(action, partial)).then(async (result) => {
 			await this.dependencies.onOperationEnd?.(opId, result).catch(() => {});
 			return result;
 		});
@@ -1427,7 +1442,7 @@ export class UndoControllerImpl implements UndoController {
 		return this.activeOperation;
 	}
 
-	private async performOperation(action: "undo" | "redo"): Promise<OperationResult> {
+	private async performOperation(action: "undo" | "redo", partial: boolean): Promise<OperationResult> {
 		if (this.locked) return this.recoveryResult();
 		if (this.operationInFlight) return { code: "busy", changedFiles: 0 };
 		const profile = new OperationProfiler(this.dependencies.onProgress);
@@ -1526,19 +1541,20 @@ export class UndoControllerImpl implements UndoController {
 					message: "该检查点涉及已独立管理的子目录；未修改文件或移动会话" });
 			}
 			let fragment: Awaited<ReturnType<NonNullable<ControllerDependencies["fragmentRestore"]>>>;
+			const resolveFragments = (conflicts: readonly string[]) => {
+				if (!writeVersions?.length || checkpoint.writeScope !== "tool-files-v1" || isCheckpointAfterPending(checkpoint)) return;
+				return this.dependencies.fragmentRestore?.(writeVersions, referenceManifestId, restoreTargetManifestId, conflicts, action, partial);
+			};
+			const conflict = (error: WriteConflict) => done({ code: "write_conflict", changedFiles: 0,
+				message: error.message + (!partial && action === "undo" && checkpoint.changedPaths.length > 1 && checkpoint.writeScope === "tool-files-v1"
+					? "。可用 /undo partial 只撤回能安全恢复的文件" : "") });
 			if (preview && await preview.current()) {
 				fragment = preview;
-				writeVersions = preview.versions;
 			} else if (writeVersions && this.dependencies.versionConflicts) {
 				const conflicts = await this.dependencies.versionConflicts(writeVersions);
 				if (conflicts.length) {
-					const originalTarget = action === "undo" ? checkpoint.beforeManifestId : checkpoint.afterManifestId;
-					if (checkpoint.writeScope === "tool-files-v1" && !isCheckpointAfterPending(checkpoint)) {
-						const source = action === "undo" ? checkpoint.afterManifestId : checkpoint.beforeManifestId;
-						fragment = await this.dependencies.fragmentRestore?.(writeVersions, source, originalTarget, conflicts, action);
-					}
-					if (!fragment) return done({ code: "write_conflict", changedFiles: 0, message: new WriteConflict(conflicts).message });
-					writeVersions = fragment.versions;
+					fragment = await resolveFragments(conflicts);
+					if (!fragment) return conflict(new WriteConflict(conflicts));
 				}
 			}
 			let rollback: SnapshotManifest;
@@ -1553,9 +1569,15 @@ export class UndoControllerImpl implements UndoController {
 						));
 			} catch (error) {
 				if (operationFailure(error) !== undefined || isUnconfirmedExit(error)) throw error;
-				if (error instanceof WriteConflict) return done({ code: "write_conflict", changedFiles: 0, message: error.message });
-				return done({ code: "capture_failed", changedFiles: 0 });
+				if (!(error instanceof WriteConflict)) return done({ code: "capture_failed", changedFiles: 0 });
+				// 版本头未动但磁盘有差异：按完整现场重新计算，不把外部写入冒充为工具版本。
+				fragment = await resolveFragments([]);
+				if (!fragment) return conflict(error);
+				rollback = fragment.rollback;
 			}
+			if (fragment) writeVersions = fragment.versions;
+			const effective = partial && writeVersions && writeVersions.length < checkpoint.changedPaths.length
+				? projectHistory(checkpoint, { checkpointId: checkpoint.checkpointId, paths: writeVersions.map((v) => v.path) }) : checkpoint;
 			let target: SnapshotManifest;
 			let plan: RestorePlan;
 			let targetLogicalLeaf: string | null;
@@ -1568,9 +1590,9 @@ export class UndoControllerImpl implements UndoController {
 					target = fragment?.target ?? await profile.measure("load", () =>
 						this.dependencies.loadManifest(restoreTargetManifestId));
 					plan = await profile.measure("plan", () =>
-						this.dependencies.planRestore(rollback, target, checkpoint.changedPaths));
+						this.dependencies.planRestore(rollback, target, effective.changedPaths));
 				}
-				targetLogicalLeaf = this.dependencies.resolveSessionTarget(action, checkpoint);
+			targetLogicalLeaf = checkpoint.filesOnly ? this.dependencies.getLogicalLeafId() : this.dependencies.resolveSessionTarget(action, checkpoint);
 			} catch (error) {
 				if (operationFailure(error) !== undefined || isUnconfirmedExit(error)) throw error;
 				return done({ code: "restore_failed_safe", changedFiles: 0 });
@@ -1578,8 +1600,8 @@ export class UndoControllerImpl implements UndoController {
 			const descriptor = this.createDescriptor(action, rollback, target, plan, targetLogicalLeaf, writeVersions);
 			this.transaction = { descriptor, rollback, target, cursorDurable: false };
 			await profile.measure("journal", () => this.dependencies.journal.prepare(descriptor, plan));
-			const navigation = await profile.measure("navigate", () =>
-				this.dependencies.navigateSession(action, checkpoint));
+			const navigation = checkpoint.filesOnly ? { cancelled: false, logicalLeafId: this.dependencies.getLogicalLeafId() }
+				: await profile.measure("navigate", () => this.dependencies.navigateSession(action, checkpoint));
 			if (navigation.cancelled) {
 				await profile.measure("journal", async () => {
 					await this.dependencies.journal.setPhase(descriptor.opId, "ABORTING");
@@ -1606,7 +1628,7 @@ export class UndoControllerImpl implements UndoController {
 			}
 			// 恢复器依据 durable cursor 决定回滚或补完；cursor 发布前保留 APPLYING，
 			// 发布成功后将 FILES_VERIFIED 与 CURSOR_COMMITTED 合并为一次原子写入。
-			const cursor = this.createCursor(descriptor, action, checkpoint);
+			const cursor = this.createCursor(descriptor, action, effective);
 			const cursorResult = await profile.measure("cursor", () => this.dependencies.appendCursor(cursor));
 			if (cursorResult.kind === "recovery_required") {
 				this.lock(cursorResult.reason);
@@ -1630,7 +1652,7 @@ export class UndoControllerImpl implements UndoController {
 				await this.dependencies.journal.markCommitted(descriptor.opId);
 			});
 			this.lastSafetyManifestId = rollback.manifestId;
-			let historyCheckpoint = checkpoint;
+			let historyCheckpoint = effective;
 			if (action === "undo" && afterPending) {
 				// 本次 capture 的 rollback 就是 pending run 的 after 状态；用它补全 redo 记录。
 				historyCheckpoint = withAfterManifest(checkpoint, rollback.manifestId);
@@ -1680,11 +1702,15 @@ export class UndoControllerImpl implements UndoController {
 		result: OperationResult,
 	): OperationResult {
 		if (result.code !== "ok") return result;
+		if (checkpoint.filesOnly && !result.message) result = { ...result, message: "仅更新文件，保留当前对话" };
+		const retainedFiles = (checkpoint.review?.length ?? 0) + (checkpoint.unverifiedCount ?? 0) + (checkpoint.skippedConflicts ?? 0);
+		if (retainedFiles) result = { ...result, retainedFiles, message:
+			(result.changedFiles ? "已处理可核验的改动" : "仅切换对话") + `，另有 ${retainedFiles} 项${checkpoint.skippedConflicts ? "冲突或未确认" : "来源未确认"}，已保留` };
 		if (action === "undo") {
 			if (this.lastSafetyManifestId === null) return result;
 			this.undoStack.pop();
 			this.redoStack.push({ checkpoint, targetManifestId: this.lastSafetyManifestId });
-			return { ...result, refillPrompt: checkpoint.rawPrompt };
+			return checkpoint.filesOnly ? result : { ...result, refillPrompt: checkpoint.rawPrompt };
 		}
 		this.redoStack.pop();
 		this.undoStack.push(checkpoint);
@@ -2068,7 +2094,8 @@ export class UndoControllerImpl implements UndoController {
 	): Promise<OperationResult> {
 		try {
 			await this.dependencies.journal.setPhase(descriptor.opId, "ABORTING");
-			if (!await this.dependencies.restoreSessionLeaf(descriptor.fromLogicalLeaf)) {
+			if ((descriptor.fromLogicalLeaf !== descriptor.toLogicalLeaf || this.dependencies.getLogicalLeafId() !== descriptor.fromLogicalLeaf) &&
+				!await this.dependencies.restoreSessionLeaf(descriptor.fromLogicalLeaf)) {
 				throw new Error("session rollback failed");
 			}
 			const rollbackPlan = await this.dependencies.planRestore(target, rollback, descriptor.scopePaths);
@@ -2098,6 +2125,7 @@ export class UndoControllerImpl implements UndoController {
 		endLeafId: string,
 		writeVersions?: readonly PathVersion[],
 		draft?: ManualDraft,
+		unverifiedCount = 0,
 	): CheckpointRecord {
 		const payload = {
 			schemaVersion: 1 as const,
@@ -2111,6 +2139,7 @@ export class UndoControllerImpl implements UndoController {
 			...(writeVersions ? { writeScope: "tool-files-v1" as const, writeVersions } : {}),
 			...(draft ? { review: draft.files } : {}),
 			...(draft?.optional ? { reviewOptional: true as const } : {}),
+			...(unverifiedCount ? { unverifiedCount } : {}),
 			beforeManifestId: staged.before.manifestId,
 			afterManifestId: after.manifestId,
 			changedPaths: [...changedPaths].sort(),
@@ -2180,6 +2209,8 @@ export class UndoControllerImpl implements UndoController {
 			rollbackManifestId: descriptor.rollbackManifestId,
 			undoHead,
 			redoStack,
+			...projectedFrontier(action === "undo" ? this.undoStack.slice(0, -1) : [...this.undoStack, checkpoint],
+				action === "undo" ? [...this.redoStack.map((e) => e.checkpoint), checkpoint] : this.redoStack.slice(0, -1).map((e) => e.checkpoint)),
 			descriptorChecksum: descriptor.checksum,
 		};
 		return { ...payload, checksum: checksum(canonicalJson(payload)) };

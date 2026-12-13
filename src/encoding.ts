@@ -486,6 +486,21 @@ function assertCursorFields(record: Record<string, unknown>): void {
 	if (!isDenseStringArray(record.redoStack)) {
 		fail("invalid_cursor", "redoStack 无效");
 	}
+	if (record.projections !== undefined || record.undoIds !== undefined) {
+		if (!isDenseStringArray(record.undoIds) || (record.undoIds.at(-1) ?? null) !== record.undoHead ||
+			!Array.isArray(record.projections) || !record.projections.length) fail("invalid_cursor", "文件栈无效");
+		const ids = new Set([...record.undoIds, ...record.redoStack]);
+		if (ids.size !== record.undoIds.length + record.redoStack.length) fail("invalid_cursor", "文件栈重复");
+		for (const value of record.projections) {
+			const step = assertRecord(value, "invalid_cursor", "文件栈投影无效");
+			if (typeof step.checkpointId !== "string" || !ids.delete(step.checkpointId) ||
+				(step.filesOnly !== undefined && step.filesOnly !== true) || (!step.filesOnly && !step.paths) ||
+				(step.paths !== undefined && (!isDenseStringArray(step.paths) || !step.paths.length ||
+					step.paths.some((p, i, paths) => !isCanonicalRoot(p) || p === "." || (i > 0 && p <= paths[i - 1]!))))) {
+				fail("invalid_cursor", "文件栈范围无效");
+			}
+		}
+	}
 	assertChecksum(record.descriptorChecksum, "invalid_cursor", "descriptorChecksum 无效");
 	assertChecksum(record.checksum, "checksum_mismatch", "checksum 无效");
 }

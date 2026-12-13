@@ -2,7 +2,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createEditTool, createWriteTool, type EditToolInput, type ToolCallEvent, type ToolResultEvent, type WriteToolInput } from "@earendil-works/pi-coding-agent";
 
-import { planBashWrite, type BashLaunch, type BashProof, type BashSample } from "./bash-handoff.ts";
+import { follows, planBashWrite, type BashLaunch, type BashProof, type BashSample } from "./bash-handoff.ts";
 import { prepareBashOutputs, verifyBashOutput, type BashOutput } from "./bash-outputs.ts";
 import { canonicalJson, checksum, standaloneRootChanges } from "./encoding.ts";
 import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
@@ -27,6 +27,7 @@ export interface RunWrites {
 	/** 栅栏内曾增删的独立子根（排序）。整轮不认领与其重叠的路径，但仍使已有版本头失效。 */
 	manualExcludedRoots?: readonly string[];
 	incompleteWitnesses?: boolean;
+	unverified?: Set<string>;
 	/** 即使轮前、轮后快照都不是本次写入版本，也需单独物化已核验的交接。 */
 	handoffs?: Map<string, ToolWrite>;
 	readonly files: Map<string, ToolWrite>;
@@ -61,10 +62,10 @@ function manualCandidates(run: RunWrites, unknown: ReadonlySet<string>): Set<str
 	return candidates;
 }
 
-interface BashImage { before: FileImage | null; bytes: Buffer; append: boolean }
+interface BashImage { before: FileImage | null; bytes: Buffer; append: boolean; launch?: BashLaunch }
 interface Call {
 	readonly run: RunWrites; lease?: ToolFence; unproven?: boolean; optimistic?: boolean; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer;
-	sibling?: SiblingWrites; stamp?: string; beforeStamp?: string; window?: SiblingWindow; outputs?: BashOutput[]; observedTool?: string;
+	sibling?: SiblingWrites; stamp?: string; beforeStamp?: string; window?: SiblingWindow; outputs?: BashOutput[]; launched?: boolean; bashCollected?: boolean;
 }
 const BYTE_LIMIT = 128 * 1024 * 1024;
 
@@ -84,7 +85,6 @@ export class SessionFileWrites {
 	private opaqueRuns = new Map<RunWrites, boolean>();
 	private opaqueBefore?: Promise<SnapshotManifest | undefined>;
 	private unknownPaths = new Set<string>();
-	private autoObserve = false;
 	private bashReceipts: Map<string, { before: string; after: string } | null> | null = new Map();
 	private bashWrites = new Map<string, BashImage>();
 	private mergeShell?: { id: string; input: string; succeeded?: boolean; source?: SiblingMerge };
@@ -103,7 +103,6 @@ export class SessionFileWrites {
 		private readonly verifyMerge?: (run: RunWrites, before: SnapshotManifest, after: SnapshotManifest,
 			unknown: ReadonlySet<string>, sibling?: SiblingMerge) => Promise<ReadonlyMap<string, MergeReceipt> | undefined>,
 		private readonly siblingDiscovery?: RootDiscovery,
-		private readonly sameCheckout?: (before: SnapshotManifest, after: SnapshotManifest) => boolean,
 		private readonly siblingHistory?: SiblingHistory) {}
 
 	async saveSibling(checkpoint: string) {
@@ -305,13 +304,9 @@ export class SessionFileWrites {
 		} else if (!independent) this.mergeShell = undefined;
 		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) {
 			await this.observeOpaque(run, held.workspaceWide);
-			if (process.env.PI_UNDO_BASH_REVIEW !== "1" && (builtin && held.workspaceWide && event.toolName === "bash" ||
-				!builtin && !["write", "edit", "bash"].includes(event.toolName))) {
-				call.observedTool = event.toolName;
+			if (process.env.PI_UNDO_BASH_REVIEW !== "1" && builtin && held.workspaceWide && event.toolName === "bash") {
 				call.input = checksum(canonicalJson(event.input));
-				if (builtin && event.toolName === "bash") call.outputs = await prepareBashOutputs(this.ownership.workspace, event.input.command);
-				// 批次中确实有动态工具才接纳额外候选。任一回执失败都不能降级成按目录差异全选。
-				if (!call.outputs) this.autoObserve = true;
+				call.outputs = await prepareBashOutputs(this.ownership.workspace, event.input.command);
 			} else this.bashReceipts = null;
 			return;
 		}
@@ -354,32 +349,40 @@ export class SessionFileWrites {
 	/** Pi 完成全部预检后才真正启动 Bash。此时重新读文件，避免把等待预检期间别人的版本当成本轮输入。 */
 	async launchBash(id: string, input: unknown) {
 		const call = this.calls.get(id);
-		if (!call?.outputs || this.calls.size !== 1 || !this.bashReceipts || call.input !== checksum(canonicalJson(input))) return;
+		if (!call?.outputs || !this.bashReceipts || call.input !== checksum(canonicalJson(input))) return;
 		const held = await this.fence;
-		if (!held?.launchBash) return;
+		if (!held) return;
+		// SDK 的启动回调也覆盖混合批次和旁置工作树；跨窗口交接只是可选的额外凭据。
+		if (this.calls.size !== 1) { call.launched = true; return; }
 		for (let attempt = 0; attempt < 2; attempt++) {
 			// 如果两边恰好一起启动，给首次重定向一次采样间隔；期间不持任何发布锁。
 			if (attempt) { this.bashWrites.clear(); await delay(25); }
-			const publication = await this.ownership.acquirePublication();
+			const publication = held.launchBash ? await this.ownership.acquirePublication() : undefined;
 			try {
 				const launches: BashLaunch[] = [];
+				let budget = BYTE_LIMIT - this.retained;
 				for (const [i, output] of call.outputs.entries()) {
 					if (!output.redirect || !output.bytes) continue;
 					const { path } = output;
 					const candidate: Call = { run: call.run, optimistic: true };
-					const before = await this.observe(path, candidate, BYTE_LIMIT - FRAGMENT_BYTES).catch(() => undefined);
+					if (budget < output.bytes.length) continue;
+					const before = await this.observe(path, candidate, BYTE_LIMIT - Math.min(FRAGMENT_BYTES, budget - output.bytes.length)).catch(() => undefined);
 					if (before === undefined || candidate.aliased) continue;
 					const stamp = candidate.stamp ?? await fileStamp(this.ownership.workspace, path, false);
 					if (!stamp) continue;
 					const bytes = output.append ? Buffer.concat([before?.bytes ?? Buffer.alloc(0), output.append]) : output.bytes;
+					budget -= bytes.length + (before?.bytes.length ?? 0);
+					if (budget < 0) break;
 					const head = await this.ownership.versions.head(path);
-					launches.push(planBashWrite(path, stamp, before, bytes, head, output.append));
-					call.outputs[i] = { ...output, bytes };
-					this.bashWrites.set(path, { before, bytes, append: !!output.append });
+					const launch = planBashWrite(path, stamp, before, bytes, head, output.append);
+					launches.push(launch);
+					call.outputs[i] = { ...output, before: stamp, bytes };
+					this.bashWrites.set(path, { before, bytes, append: !!output.append, launch });
 				}
-				if (await held.launchBash(launches, attempt === 0)) return;
-			} finally { await publication.release(); }
+				if (!held.launchBash || await held.launchBash(launches, attempt === 0)) break;
+			} finally { await publication?.release(); }
 		}
+		call.launched = true;
 	}
 
 	async result(event: Pick<ToolResultEvent, "toolCallId" | "toolName" | "input" | "isError">): Promise<void> {
@@ -387,8 +390,7 @@ export class SessionFileWrites {
 		if (call === undefined) return;
 		try {
 			const { path, before, run } = call;
-			if (call.observedTool && (event.isError || event.toolName !== call.observedTool ||
-				call.input !== checksum(canonicalJson(event.input)))) this.bashReceipts = null;
+			if (call.outputs && (event.toolName !== "bash" || call.input !== checksum(canonicalJson(event.input)))) this.bashReceipts = null;
 			const shell = this.mergeShell;
 			if (shell?.id === event.toolCallId) {
 				shell.succeeded = !event.isError && shell.input === checksum(canonicalJson(event.input));
@@ -407,15 +409,7 @@ export class SessionFileWrites {
 				}
 				// 无关的测试失败不能销毁整轮来源；下一个窗口仍逐项复查 HEAD、版本和文件戳。
 			}
-			if (call.outputs && this.bashReceipts) {
-				if (event.isError || event.toolName !== "bash" || call.input !== checksum(canonicalJson(event.input))) this.bashReceipts = null;
-				else for (const output of call.outputs) {
-					const after = await verifyBashOutput(this.ownership.workspace, output);
-					if (!this.bashReceipts) break;
-					// 文件冲突只撤销这一项的证据；保留键，禁止退回按快照差异自动确认该路径。
-					this.bashReceipts.set(output.path, !after || this.bashReceipts.has(output.path) ? null : { before: output.before, after });
-				}
-			}
+			await this.collectBash(call);
 			if (path === undefined || before === undefined) return;
 			const live = await this.observe(path, call, 0);
 			if (call.input !== checksum(canonicalJson(event.input))) throw new WriteProofError("input_changed", [path]);
@@ -438,11 +432,22 @@ export class SessionFileWrites {
 		} finally { await this.releaseCall(event.toolCallId); }
 	}
 
+	// 超时、取消、非零退出均可能已完成部分写入。只有实际启动并逐项核验的输出才能加入版本链。
+	private async collectBash(call: Call) {
+		if (call.bashCollected || !call.launched || !call.outputs || !this.bashReceipts) return;
+		call.bashCollected = true;
+		for (const output of call.outputs) {
+			const after = await verifyBashOutput(this.ownership.workspace, output);
+			if (!this.bashReceipts) break;
+			this.bashReceipts.set(output.path, !after || this.bashReceipts.has(output.path) ? null : { before: output.before, after });
+		}
+	}
+
 	async end(id: string): Promise<void> {
 		const call = this.calls.get(id) ?? this.nested.get(id);
 		if (!call) return;
 		try {
-			if (call.observedTool) this.bashReceipts = null;
+			await this.collectBash(call);
 			// 后续扩展拦截或 Pi 在执行前取消可能只有 end、没有 result。不能把未确认的落盘当成没执行。
 			if (call.path && call.before !== undefined && !sameImage(call.before, await this.observe(call.path, call, 0))) {
 				throw new Error("工具缺少结果回执");
@@ -479,7 +484,7 @@ export class SessionFileWrites {
 		const mergeShell = this.mergeShell; this.mergeShell = undefined;
 		const bashWrites = this.bashWrites; this.bashWrites = new Map();
 		const bashReceipts = this.bashReceipts; this.bashReceipts = new Map();
-		let autoObserve = this.autoObserve && bashReceipts !== null; this.autoObserve = false;
+
 		this.batch = []; this.opaqueRuns = new Map(); this.opaqueBefore = undefined; this.unknownPaths = new Set();
 		const run = this.run;
 		if (run && run.failure === undefined && baseline === undefined && !unknown.size && !opaque.size &&
@@ -509,9 +514,7 @@ export class SessionFileWrites {
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
 					const rootChanges = standaloneRootChanges(before, after);
-					// 不用普通脚本的候选回退绕过工作树合并所需的提交与来源核验。
-					autoObserve &&= !this.sibling && !run?.manualExcludedRoots?.length && rootChanges?.length === 0 &&
-						(this.sameCheckout?.(before, after) ?? true);
+
 					for (const [run, workspaceWide] of opaque) {
 						excludeUnstableRoots(run, rootChanges);
 						if (unknown.size) {
@@ -555,7 +558,7 @@ export class SessionFileWrites {
 							else if (role === "ambiguous") ambiguous.add(path);
 						}
 						for (const [path, proof] of proofs) {
-							// 已交给后继的版本即使前驱后来失败也不能作废；失败的脚本本身不获撤销权。
+							// 是否已经交接取决于实际文件版本，不取决于脚本最后的退出码。
 							if (proof.handed) unknown.delete(path);
 							const write = bashWrites.get(path);
 							if (!write || !run || !bashReceipts || !observation || !opaque.has(run)) continue;
@@ -566,17 +569,22 @@ export class SessionFileWrites {
 							this.retainBashWrite(run, image, proof, verified.get(path)?.stamp);
 						}
 					}, verified);
+					// 没有同路径交接时也在本批结束即发布版本。后续 Edit/Write 读取的就是这条边的终点。
+					if (run && observation && opaque.has(run)) for (const [path, sample] of verified) {
+						const write = bashWrites.get(path), launch = write?.launch;
+						if (!write || !launch || !unknown.has(path) || ambiguous.has(path) || sample.combinedBytes ||
+							sortedPathOverlaps(run.manualExcludedRoots ?? [], path) || run.witnesses?.has(path) ||
+							launch.before === launch.after || !follows(launch, sample.stamp, sample.mode)) continue;
+						if (!this.retainBashWrite(run, write, { launch, mode: sample.mode, handed: false }, sample.stamp)) continue;
+						publish.push(launch);
+						unknown.delete(path);
+					}
 					await this.ownership.versions.publishBash(publish);
 					if (!unknown.size && owner && !previousFailure) owner.failure = undefined;
 					candidates = owner && observation ? manualCandidates(owner, unknown) : undefined;
 					heads = await this.ownership.versions.invalidate([...unknown], candidates);
 				} finally { await publication?.release(); }
-				const stamps = new Map<string, string>();
-				if (autoObserve) for (const path of heads.keys()) {
-					if (bashReceipts?.has(path)) continue;
-					const stamp = await fileStamp(this.ownership.workspace, path, undefined);
-					if (stamp) stamps.set(path, stamp);
-				}
+
 				if (candidates?.size && owner && observation) {
 					const records = owner.witnesses ??= new Map<string, OpaqueWitness>();
 					// 两批之间没有持栅栏。只比较首尾会吃掉另一窗口插入的版本；
@@ -594,8 +602,7 @@ export class SessionFileWrites {
 					for (const [path, head] of heads) {
 						const previous = records.get(path), receipt = !previous ? mergeReceipts?.get(path) : undefined;
 						const output = bashReceipts?.get(path);
-						const confirmedStamp = output ? (!previous || previous.confirmedStamp === output.before ? output.after : undefined)
-							: (!previous || previous.confirmedStamp ? stamps.get(path) : undefined);
+						const confirmedStamp = output && (!previous || previous.confirmedStamp === output.before) ? output.after : undefined;
 						records.set(path, { before: previous?.before ?? observation.before, after: observation.after, confirmedStamp,
 							head: head.invalid, interrupted: ambiguous.has(path) || interrupted.has(path), preceding: previous ? previous.preceding : head.previous,
 							...(receipt ? { merge: { stamp: receipt.stamp, base: head.previous?.startsWith(receipt.base + ":")
@@ -633,6 +640,7 @@ export class SessionFileWrites {
 		run.files.set(path, image);
 		(run.handoffs ??= new Map()).set(path, image);
 		run.versions.set(path, { path, before: old?.before ?? before, after });
+		return true;
 	}
 
 	private async recordBatch(batch: typeof this.batch): Promise<void> {
@@ -675,6 +683,7 @@ export class SessionFileWrites {
 				await this.ownership.versions.head(path) === run.versions.get(path)?.after) {
 				const live = await this.observe(path, { run }, BYTE_LIMIT - write.after.bytes.length).catch(() => undefined);
 				if (live && sameImage(live, write.after)) {
+					(run.unverified ??= new Set()).add(path);
 					run.files.delete(path); run.handoffs.delete(path); continue;
 				}
 			}

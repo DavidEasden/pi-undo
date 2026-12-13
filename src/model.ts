@@ -96,6 +96,11 @@ export interface CheckpointRecord {
 	readonly review?: readonly ReviewFile[];
 	/** 未核验的 Bash 输出只供主动补记，普通撤销、重做不包含这些路径。 */
 	readonly reviewOptional?: true;
+	/** 观察到但无法签发补记凭据的差异数；绝不据此扩大恢复范围。 */
+	readonly unverifiedCount?: number;
+	/** 仅供运行时使用，持久化时由校验过的游标投影生成，不是原检查点字段。 */
+	readonly skippedConflicts?: number;
+	readonly filesOnly?: true;
 	readonly writeScope?: "tool-files-v1" | "manual-files-v1";
 	readonly writeVersions?: readonly PathVersion[];
 	readonly beforeManifestId: ManifestId;
@@ -109,6 +114,12 @@ export interface SessionFileIdentity {
 	readonly headerChecksum: string;
 }
 
+export interface HistoryProjection {
+	readonly checkpointId: string;
+	readonly paths?: readonly string[];
+	readonly filesOnly?: true;
+}
+
 export interface CursorState {
 	readonly schemaVersion: 1;
 	readonly opId: string;
@@ -120,6 +131,8 @@ export interface CursorState {
 	readonly rollbackManifestId: ManifestId;
 	readonly undoHead: string | null;
 	readonly redoStack: readonly string[];
+	readonly undoIds?: readonly string[];
+	readonly projections?: readonly HistoryProjection[];
 	readonly descriptorChecksum: string;
 	readonly checksum: string;
 }

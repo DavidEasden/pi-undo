@@ -178,6 +178,18 @@ export class FileVersions {
 		return versions;
 	}
 
+	/** 外部手改没有自己的版本头。只允许以仍在生效的原始版本为基准，不能越过失效或其他窗口的版本。 */
+	async mergeExternal(edge: PathVersion, source: FileImage, live: FileImage, target: FileImage) {
+		if (source.mode !== live.mode || source.mode !== target.mode || source.bytes.equals(live.bytes) ||
+			!edge.before.startsWith(checksum(source.bytes) + ":") || !edge.after.startsWith(checksum(target.bytes) + ":") ||
+			await this.head(edge.path) !== edge.before) return;
+		const merged = await this.lines.mergeExternal(edge, source.bytes, target.bytes, live.bytes);
+		if (!merged) return;
+		const after = token(checksum(merged.bytes));
+		await this.lines.save(after, merged.ids);
+		return { image: { mode: live.mode, bytes: merged.bytes }, version: { ...edge, after } };
+	}
+
 	/** 调用方持恢复栅栏；这里只暂存不可变的片段身份，版本头仍由原事务提交。 */
 	async rebase(edge: PathVersion, live: FileImage, target: FileImage, action: "undo" | "redo", readOrigin: OriginReader) {
 		let head: string | undefined;

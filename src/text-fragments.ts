@@ -58,6 +58,36 @@ export class TextFragments {
 		await writeContentAddressed(this.file(head), Buffer.from(JSON.stringify({ ids, digest: checksum(canonicalJson([head, ids])) })), 0o600);
 	}
 
+	/** 只承认唯一对齐的未变行，现场新增行使用独立身份，绝不写回历史版本。 */
+	async mergeExternal(edge: { before: string; after: string }, base: Buffer, goal: Buffer, live: Buffer) {
+		const a = this.units(base), b = this.units(goal), current = this.units(live);
+		if (!a || !b || !current) return;
+		const change = alignedChanges(a, b), edits = alignedChanges(a, current);
+		if (!change || !edits) return;
+		const saved = await this.load(edge.before), destination = await this.load(edge.after);
+		const source = saved ?? a.map(() => randomUUID());
+		if (source.length !== a.length || (destination && destination.length !== b.length)) return;
+		// 两端至少有一端已有片段身份时，缺失侧继承另一端的公共行，不能另造同一行的身份。
+		if (!saved && destination) {
+			let i = 0, j = 0;
+			for (const part of change) {
+				if (!part.added && !part.removed) for (let k = 0; k < part.count; k++) source[i + k] = destination[j + k]!;
+				if (!part.added) i += part.count;
+				if (!part.removed) j += part.count;
+			}
+		}
+		const target = destination ?? inherit(source, change);
+		const actual = inherit(source, edits);
+		const merged = transplant(source, target, actual, b, current);
+		if (!merged || !this.units(merged.bytes) || merged.bytes.equals(live)) return;
+		// 确认反向应用能够逐字节回到真实现场；行尾粘连或边界歧义不参与自动合并。
+		const back = transplant(target, source, merged.ids, a, this.units(merged.bytes)!);
+		if (!back?.bytes.equals(live)) return;
+		if (!saved) await this.save(edge.before, source);
+		if (!destination) await this.save(edge.after, target);
+		return merged;
+	}
+
 	async track(before: string, after: string, old: Buffer, next: Buffer) {
 		const a = this.units(old), b = this.units(next);
 		if (!a || !b || before === after) return;
@@ -65,16 +95,21 @@ export class TextFragments {
 		if (!changes) return;
 		const existing = await this.load(before), ids = existing ?? a.map(() => randomUUID());
 		if (ids.length !== a.length) throw new Error("文本片段数量与版本不符");
-		let i = 0;
-		const out: string[] = [];
-		for (const c of changes) {
-			if (!c.removed) for (let j = 0; j < c.count; j++) out.push(c.added ? randomUUID() : ids[i + j]!);
-			if (!c.added) i += c.count;
-		}
+		const out = inherit(ids, changes);
 		if (!existing) await this.save(before, ids);
 		// 同轮次净变化为零时可能回到已有的历史版本。
 		if (!await this.load(after)) await this.save(after, out);
 	}
+}
+
+function inherit(ids: string[], changes: NonNullable<ReturnType<typeof parts>>) {
+	let i = 0;
+	const out: string[] = [];
+	for (const c of changes) {
+		if (!c.removed) for (let j = 0; j < c.count; j++) out.push(c.added ? randomUUID() : ids[i + j]!);
+		if (!c.added) i += c.count;
+	}
+	return out;
 }
 
 export function alignedChanges(a: string[], b: string[]) {

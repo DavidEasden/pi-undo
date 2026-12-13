@@ -81,7 +81,7 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 			h = await t.reopen(h);
 			expect(h.runtime().controller.listCheckpoints().slice(-1)).toMatchObject([{ rawPrompt: "导出报告", writeScope: "manual-files-v1", changedPaths: ["删除.txt", "报告.docx", "报告.pdf"] }]);
 			await h.session.prompt("/diff"); expect(h.notices.at(-1)?.text).toContain("报告.pdf"); expect(h.notices.at(-1)?.text).not.toContain("~$");
-			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok");
+			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("partial");
 			expect(await t.disk("报告.docx")).toBe("初稿"); expect(await t.disk("删除.txt")).toBe("待删");
 			await expect(t.disk("报告.pdf")).rejects.toMatchObject({ code: "ENOENT" }); expect(await t.disk("~$报告.docx")).toBe("锁");
 			h = await t.reopen(h); expect(h.runtime().controller.history()).toEqual({ undoCount: 2, redoCount: 1, locked: false });
@@ -367,7 +367,7 @@ it.each(["没有内置回执", "提交额外文件", "只复制没有快进", "�
 			await h.session.prompt("处理工作树");
 			expect(await t.disk("README.md")).toBe("修改");
 			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths ?? []).not.toContain("README.md");
-			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toMatch(/ok files:0|history_paused/);
+			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toMatch(/partial files:0|history_paused/);
 			expect(await t.disk("README.md")).toBe("修改");
 		} finally { await t.dispose(); }
 	});
@@ -596,7 +596,7 @@ it.each(["没有回执", "其他窗口写回同字节", "其他分支快进", "�
 			await h.session.prompt("检查不应自动认领的合并");
 			expect(await t.disk("README.md")).toBe("实际版本");
 			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths ?? []).not.toContain("README.md");
-			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toMatch(/ok files:0|history_paused/);
+			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toMatch(/partial files:0|history_paused/);
 			expect(await t.disk("README.md")).toBe("实际版本");
 		} finally { await t.dispose(); }
 	});
@@ -656,6 +656,87 @@ it("在已建好的工作树中独立启动会话，两轮文件写入可自动�
 });
 
 describe.each(["files", "git"])("Bash 默认静默结算 / %s", (backend) => {
+	it("预检后被拦截的 Bash 不认领与预期输出完全相同的外部写入", async () => {
+		const t = await setup(backend);
+		try {
+			await writeFile(join(t.workspace, "A"), "旧");
+			const h = await t.open(undefined, t.workspace, { additionalExtensions: [(pi) => pi.on("tool_call", async (e) => {
+				if (e.toolName !== "bash") return;
+				await writeFile(join(t.workspace, "A"), "新");
+				return { block: true, reason: "取消执行" };
+			})] });
+			await shell(h, "printf 新 > A && printf 执行 > 标记");
+			await expect(t.disk("标记")).rejects.toMatchObject({ code: "ENOENT" });
+			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+			await h.session.prompt("/undo");
+			expect(h.notices.at(-1)?.text).toContain("partial files:0");
+			expect(await t.disk("A")).toBe("新");
+		} finally { await t.dispose(); }
+	});
+
+	it("未声明输出的脚本执行期间手改和新建的文件都不属于本轮", async () => {
+		const t = await setup(backend);
+		try {
+			await writeFile(join(t.workspace, "旧"), "旧版");
+			const h = await t.open(undefined, t.workspace, { additionalExtensions: [(pi) => pi.on("tool_call", async (e) => {
+				if (e.toolName !== "bash") return;
+				await writeFile(join(t.workspace, "旧"), "手改");
+				await writeFile(join(t.workspace, "笔记"), "新增");
+			})] });
+			await shell(h, "pwd; sleep 0.02");
+			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+			const next = await t.reopen(h);
+			await next.session.prompt("/diff");
+			expect(next.notices.at(-1)?.text).toMatch(/2 个可补记/);
+			await next.session.prompt("/undo");
+			expect(next.notices.at(-1)?.text).toMatch(/partial files:0.*仅切换对话.*2 项.*保留/);
+			expect(await Promise.all(["旧", "笔记"].map(t.disk))).toEqual(["手改", "新增"]);
+		} finally { await t.dispose(); }
+	});
+
+	it.each(["edit", "write", "夹在两次写入之间", "codemode"])("同轮 Bash 后续写入共用一条版本链：%s", async (kind) => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open(undefined, t.workspace, { tools: ["bash", "write", "edit", "codemode"] });
+			const files = kind === "edit" ? Array.from({ length: 9 }, (_, i) => "产物" + i) : ["A"];
+			const steps = [];
+			if (kind === "夹在两次写入之间") {
+				await writeFile(join(t.workspace, "A"), "原文");
+				steps.push(fauxToolCall("write", { path: "A", content: "初稿" }));
+			}
+			if (kind === "codemode") {
+				steps.push(fauxToolCall("codemode", { code: 'await tools.bash({command:"printf 生成 > A"}); return await tools.write({path:"A",content:"终稿"})' }));
+			} else {
+				steps.push(fauxToolCall("bash", { command: files.map((p) => "printf 生成 > " + p).join(" && ") }));
+				for (const path of files) steps.push(kind === "write" ? fauxToolCall("write", { path, content: "终稿" }) :
+					fauxToolCall("edit", { path, edits: [{ oldText: "生成", newText: "终稿" }] }));
+			}
+			h.faux.setResponses(steps.map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+			await h.session.prompt("先生成再修改");
+			expect(await Promise.all(files.map(t.disk))).toEqual(files.map(() => "终稿"));
+			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths, JSON.stringify(h.notices)).toEqual(files);
+			h = await t.reopen(h); await h.session.prompt("/undo");
+			if (kind === "夹在两次写入之间") expect(await t.disk("A")).toBe("原文");
+			else for (const path of files) await expect(t.disk(path)).rejects.toMatchObject({ code: "ENOENT" });
+			await h.session.prompt("/redo"); expect(await Promise.all(files.map(t.disk))).toEqual(files.map(() => "终稿"));
+		} finally { await t.dispose(); }
+	});
+
+	it("非零退出或超时只撤回已验证的实际写入", async () => {
+		const t = await setup(backend);
+		try {
+			await writeFile(join(t.workspace, "A"), "旧");
+			const h = await t.open();
+			for (const tail of ["exit 1", "sleep 4"]) {
+				h.faux.setResponses([fauxAssistantMessage(fauxToolCall("bash", { command: "printf 新 > A; " + tail, timeout: 1 }),
+					{ stopReason: "toolUse" }), fauxAssistantMessage("结束")]);
+				await h.session.prompt("写入后中断");
+				expect(await t.disk("A")).toBe("新");
+				await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("旧");
+			}
+		} finally { await t.dispose(); }
+	});
+
 	it("九个有内容回执的文件自动记点，重启后直接撤销、重做，保留前一轮版本", async () => {
 		const t = await setup(backend);
 		try {
@@ -747,7 +828,7 @@ it.each(["files", "git"])("TUI / %s 动态脚本生成九个文件，自动确�
 	} finally { await t.dispose(); }
 });
 
-it("自定义生成器不靠命令字面量，默认自动确认九项，重启可整体撤销、重做", async () => {
+it("没有逐文件回执的自定义生成器不自动认领目录，确认后重启可整体撤销、重做", async () => {
 	const t = await setup("files");
 	const files = Array.from({ length: 9 }, (_, i) => "产物-" + i);
 	try {
@@ -760,6 +841,10 @@ it("自定义生成器不靠命令字面量，默认自动确认九项，重启�
 		h.faux.setResponses([fauxAssistantMessage(fauxToolCall("generate", { path: ".", content: "" }), { stopReason: "toolUse" }),
 			fauxAssistantMessage("完成")]);
 		await h.session.prompt("生成九个产物");
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+		const pending = h.runtime().controller.manualPreview!()!;
+		expect(pending.files.map((f) => f.path)).toEqual(files);
+		await h.session.prompt(`/undo-checkpoint ${pending.id} all`);
 		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(files);
 		expect(h.runtime().controller.manualPreview!()).toBeUndefined();
 		const next = await t.reopen(h);
@@ -770,7 +855,7 @@ it("自定义生成器不靠命令字面量，默认自动确认九项，重启�
 	} finally { await t.dispose(); }
 });
 
-it("同批简单重定向和动态生成一起确认；脚本失败不默认认领残留输出", async () => {
+it("同批简单重定向和可核验的变量输出一起确认，脚本失败也保留落盘回执", async () => {
 	const t = await setup("files");
 	try {
 		const h = await t.open();
@@ -779,10 +864,9 @@ it("同批简单重定向和动态生成一起确认；脚本失败不默认认�
 		await h.session.prompt("批量生成");
 		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["A", "B"]);
 		await shell(h, "p=C; printf 丙 > \"$p\"; exit 1");
-		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["C"]);
 		await h.session.prompt("/undo"); await h.session.prompt("/undo");
-		for (const path of ["A", "B"]) await expect(t.disk(path)).rejects.toMatchObject({ code: "ENOENT" });
-		expect(await t.disk("C")).toBe("丙");
+		for (const path of ["A", "B", "C"]) await expect(t.disk(path)).rejects.toMatchObject({ code: "ENOENT" });
 	} finally { await t.dispose(); }
 });
 
@@ -823,7 +907,7 @@ it("手动复核时可在看完候选后取消，再按序号补记，不要求�
 		await vi.waitFor(() => expect(h.runtime().controller.manualPreview!()).toBeDefined());
 		await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("已取消");
 		expect(h.runtime().controller.manualPreview!()?.files).toHaveLength(2);
-		await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok files:1");
+		await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("partial files:1");
 		expect(await t.disk("A")).toBe("1"); await expect(t.disk("B")).rejects.toMatchObject({ code: "ENOENT" });
 	} finally { await t.dispose(); }
 });

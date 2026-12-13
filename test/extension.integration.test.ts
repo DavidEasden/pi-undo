@@ -443,17 +443,17 @@ describe("pi-undo extension", () => {
 		]);
 	});
 
-	it("锁忙返回后重放已提交的输入一次，不回填旧 prompt 或重发撤销命令", async () => {
+	it.each(["busy", "operation_cancelled", "write_conflict", "noop", "restore_failed_safe", "部分成功"] as const)("操作未完整提交时保留输入、不自动重放：%s", async (code) => {
 		const fixture = deferredPromptHarness();
 		await fixture.handlers.get("session_start")!({}, fixture.context);
 		const command = fixture.commands.get("undo")!("", fixture.context);
 		await fixture.started;
 		await fixture.handlers.get("input")!({ text: "照常继续", source: "interactive" }, fixture.context);
-		fixture.finish({ code: "busy", changedFiles: 0 });
+		fixture.finish(code === "部分成功" ? { code: "ok", changedFiles: 1, retainedFiles: 1 } : { code, changedFiles: 0 });
 		await command; await fixture.flushReplay();
 		await fixture.handlers.get("agent_settled")!({}, fixture.context); await fixture.flushReplay();
-		expect(fixture.sent).toEqual(["照常继续"]);
-		expect(fixture.editor).toBe("");
+		expect(fixture.sent).toEqual([]);
+		expect(fixture.editor).toBe("照常继续");
 	});
 
 	it("redo 期间提交的新 prompt 在事务完成后自动执行", async () => {

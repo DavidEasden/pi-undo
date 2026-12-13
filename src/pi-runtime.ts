@@ -28,6 +28,7 @@ import {
 } from "./controller.ts";
 import { finalizeDurablePack, hasDurablePack, loadDurablePack } from "./durable-pack.ts";
 import { assertCursor, canonicalJson, checksum, sameWorkspaceSnapshot } from "./encoding.ts";
+import { asFileRedo, preservesFileRedo, projectHistory } from "./history-projection.ts";
 import { JournalStore, finalizeCursorMarker, inspectCursorMarkers, type PendingJournal } from "./journal.ts";
 import type { CheckpointRecord, ManifestId, PathVersion, SessionFileIdentity, SnapshotManifest } from "./model.ts";
 import {
@@ -107,11 +108,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return manualObservationConflicts(restore, left, right, paths, excluded);
 		}, (signal) => controller!.beforeFileTool(signal), backend === "git"
 			? (run, a, b, unknown, sibling) => verifyWorktreeMerge(discovery, store, ownership, run, a, b, toolTopologies.get(a), toolTopologies.get(b), unknown, sibling)
-			: undefined, backend === "git" ? discovery : undefined, (before, after) => {
-			const left = toolTopologies.get(before), right = toolTopologies.get(after);
-			return !!left && !!right && left.roots.length === right.roots.length && left.roots.every((r, i) =>
-				r.relativeRoot === right.roots[i]?.relativeRoot && r.treeId === right.roots[i]?.treeId);
-		}, backend === "git" ? {
+			: undefined, backend === "git" ? discovery : undefined, backend === "git" ? {
 			path: join(privateRoot, "worktree-receipts", checksum(canonicalJson(sessionIdentity)) + ".json"),
 			active: (id) => typeof id === "string" && controller?.listCheckpoints().at(-1)?.checkpointId === id,
 		} : undefined);
@@ -602,14 +599,16 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		treeWriteScope: (current, target, origin, destination) => treeWriteScope(store, ownership, current, target, origin, destination,
 			(a, b, paths) => restore.manifestConflicts(a, b, paths)),
-		fragmentRestore: async (versions, sourceId, targetId, conflicts, action) => {
+		fragmentRestore: async (versions, sourceId, targetId, conflicts, action, partial) => {
 			const [rollback, source, target] = await allCompleted([capture(), store.loadManifest(sourceId, { immutable: true }),
 				store.loadManifest(targetId, { immutable: true })]);
 			const topology = toolTopologies.get(rollback);
 			if (!topology || [source, target].some(m => m.topologyFingerprint !== rollback.topologyFingerprint)) return;
-			const scope = new Set(conflicts);
-			const unchanged = versions.filter(v => !scope.has(v.path)).map(v => v.path);
-			if (unchanged.length && (await restore.manifestConflicts(source, rollback, unchanged)).length) return;
+			const foreign = new Set(conflicts);
+			const unchanged = versions.filter(v => !foreign.has(v.path)).map(v => v.path);
+			const external = unchanged.length ? await restore.manifestConflicts(source, rollback, unchanged) : [];
+			const scope = new Set([...conflicts, ...external]);
+			if (!scope.size) return;
 			const [live, origin, goal] = await allCompleted([rollback, source, target].map(m => readLeafEntries(store, m, scope)));
 			const image = async (manifest: SnapshotManifest, leaf: ReturnType<typeof live.get>) => {
 				if (!leaf || leaf.entry.kind !== "file" || !leaf.entry.blobId || leaf.entry.size > FRAGMENT_BYTES) return;
@@ -619,15 +618,21 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const images = new Map<string, FileImage>(), edges: PathVersion[] = [];
 			for (const edge of versions) {
 				if (!scope.has(edge.path)) { edges.push(edge); continue; }
-				const [a, b] = await allCompleted([image(rollback, live.get(edge.path)), image(target, goal.get(edge.path))]);
-				const original = origin.get(edge.path)?.entry;
-				if (!a || !b || original?.kind !== "file" || original.mode !== a.mode) return;
-				const rebased = await ownership.versions.rebase(edge, a, b, action, readOrigin);
-				if (!rebased) return;
+				const [a, b, original] = await allCompleted([image(rollback, live.get(edge.path)), image(target, goal.get(edge.path)),
+					image(source, origin.get(edge.path))]);
+				const rebased = a && b && original && original.mode === a.mode
+					? foreign.has(edge.path) ? await ownership.versions.rebase(edge, a, b, action, readOrigin)
+						: await ownership.versions.mergeExternal(edge, original, a, b)
+					: undefined;
+				if (!rebased) {
+					if (partial) continue;
+					return;
+				}
 				images.set(edge.path, rebased.image);
 				edges.push(rebased.version);
 			}
-			return { rollback, target: await store.patchFileImages(topology, target, images), versions: edges };
+			if (!edges.length) return;
+			return { rollback, target: images.size ? await store.patchFileImages(topology, target, images) : target, versions: edges };
 		},
 		previewRestore: async (source, target, plan, versions, action) => {
 			// 大批次沿用批量校验器。常见的小范围可在另一窗口提交期间先完成散列与片段合成。
@@ -941,24 +946,40 @@ function rebuildControllerState(
 		branch,
 		state.getCheckpoints(identity),
 	);
-	const cursor = state.getCursor(identity);
+	// 新一轮的 start 会遮住 getCursor()。仅从当前物理分支的最近游标延续；屏障、缺失检查点和
+	// 未结算输入都不能接回旧分支。保留有序投影，避免重启后把部分撤回扩大到整轮。
+	const current = state.getCursor(identity);
+	const previous = findLastIndex(branch, (e) => e.type === "custom" &&
+		(e.customType === "pi-undo:cursor" || e.customType === "pi-undo:barrier"));
+	const boundary = branch[previous];
+	const tail = current === null && boundary?.customType === "pi-undo:cursor" ? branch.slice(previous + 1) : [];
+	const byStart = new Map(checkpoints.map((cp) => [cp.startEntryId, cp]));
+	const next = tail.filter((e) => e.type === "custom" && e.customType === "pi-undo:start").map((e) => byStart.get(e.id as string));
+	const completed = next.filter((cp): cp is CheckpointRecord => cp !== undefined);
+	const cursor = current ?? (completed.length && completed.length === next.length ? sessionStateFor(manager, boundary!.id as string).getCursor(identity) : null);
+	const projections = new Map(cursor?.projections?.map((p) => [p.checkpointId, p]));
+	const loadStep = (id: string) => {
+		const checkpoint = findCheckpointById(manager, identity, id);
+		if (!checkpoint) throw new Error("cursor checkpoint 不可信");
+		const projection = projections.get(id);
+		return projection ? projectHistory(checkpoint, projection) : checkpoint;
+	};
 	let undoStack = [...checkpoints];
 	if (cursor !== null) {
-		if (cursor.undoHead === null) {
-			undoStack = [];
-		} else {
-			undoStack = checkpointFrontierById(manager, identity, cursor.undoHead);
-		}
+		const inherited = cursor.undoIds?.map(loadStep) ?? (cursor.undoHead === null ? [] : checkpointFrontierById(manager, identity, cursor.undoHead));
+		undoStack = [...inherited, ...completed];
 	}
-	const redoStack = cursor === null ? [] : cursor.redoStack.map((checkpointId, index) => {
-		const checkpoint = findCheckpointById(manager, identity, checkpointId);
-		if (checkpoint === undefined) throw new Error("cursor redo checkpoint 不可信");
+	const inheritRedo = cursor !== null && cursor.redoStack.length > 0 && completed.every(preservesFileRedo);
+	const sources = inheritRedo ? validCursors(manager, identity).reverse() : [];
+	const redoStack = !inheritRedo ? [] : cursor.redoStack.flatMap((checkpointId, index) => {
+		const step = loadStep(checkpointId);
+		const checkpoint = completed.length ? asFileRedo(step) : step;
+		if (!checkpoint) return [];
 		const prefix = cursor.redoStack.slice(0, index + 1);
-		const sourceCursor = validCursors(manager, identity)
-			.filter((candidate) => candidate.action === "undo" && sameStrings(candidate.redoStack, prefix))
-			.at(-1);
+		const sourceCursor = sources.find((candidate) => candidate.action === "undo" &&
+			(checkpoint.filesOnly ? candidate.redoStack.at(-1) === checkpointId : sameStrings(candidate.redoStack, prefix)));
 		if (sourceCursor === undefined) throw new Error("cursor redo safety manifest 缺失");
-		return { checkpoint, targetManifestId: sourceCursor.rollbackManifestId };
+		return [{ checkpoint, targetManifestId: sourceCursor.rollbackManifestId }];
 	});
 	const lastBarrier = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:barrier");
 	const trustedIds = new Set(checkpoints.map((c) => c.checkpointId));
@@ -1258,7 +1279,8 @@ function findCheckpointById(
 	checkpointId: string,
 ): CheckpointRecord | undefined {
 	for (const entry of manager.getEntries() as unknown[]) {
-		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint" || typeof entry.id !== "string") continue;
+		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint" || typeof entry.id !== "string" ||
+			!isRecord(entry.data) || entry.data.checkpointId !== checkpointId) continue;
 		const checkpoint = sessionStateFor(manager, entry.id).getCheckpoints(identity)
 			.find((candidate) => candidate.checkpointId === checkpointId);
 		if (checkpoint !== undefined) return checkpoint;

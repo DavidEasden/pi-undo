@@ -347,6 +347,9 @@ function checkpointFromEntry(entry: SessionEntry, expectedIdentity: SessionFileI
 			if (record.reviewOptional === true && record.review.length) fields.push("reviewOptional");
 			fields.sort();
 		}
+		if (typeof record.unverifiedCount === "number" && Number.isSafeInteger(record.unverifiedCount) && record.unverifiedCount > 0) {
+			fields.push("unverifiedCount"); fields.sort();
+		}
 		fields.push("writeScope", "writeVersions");
 	}
 	if (Object.keys(record).sort().join("\0") !== fields.join("\0") || record.schemaVersion !== 1 ||

@@ -32,9 +32,12 @@ export function applyDecision(cp: CheckpointRecord, value: unknown): CheckpointR
 			version.after.startsWith("absent:") !== (file.status === "删除")) return cp;
 		available.delete(version.path);
 	}
+	const skipped = available.size;
+	const unverifiedCount = (cp.unverifiedCount ?? 0) + skipped;
 	const { review: _review, reviewOptional: _optional, checksum: _checksum, ...original } = cp;
 	const writeVersions = [...(cp.writeVersions ?? []), ...versions].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 	const payload = { ...original, ...(versions.length ? { writeScope: "manual-files-v1" as const } : {}),
-		writeVersions, changedPaths: writeVersions.map((v) => v.path) };
+		writeVersions, changedPaths: writeVersions.map((v) => v.path),
+		...(unverifiedCount ? { unverifiedCount } : {}) };
 	return { ...payload, checksum: checksum(canonicalJson(payload)) };
 }

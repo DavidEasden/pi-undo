@@ -1154,6 +1154,142 @@ it.skipIf(process.platform !== "darwin" || process.env.PI_UNDO_DISABLE_NATIVE ==
 	});
 
 describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
+	it.each(["聊天", "只读", "只读 Bash"])("撤回文件再进行%s，重启重做不切走当前对话，下一次撤回可逆", async (kind) => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open();
+			const file = h.session.sessionFile!;
+			const restart = async () => { await t.close(h); h = await t.open(t.workspace, file); };
+			await write(h, "A", "改动"); await h.session.prompt("/undo");
+			if (kind === "聊天") {
+				h.faux.setResponses([fauxAssistantMessage("这是新对话")]); await h.session.prompt("你刚才改了什么？");
+			} else if (kind === "只读") await call(h, "read", { path: "A" });
+			else await call(h, "bash", { command: "pwd" });
+			const chat = h.runtime().controller.listCheckpoints().at(-1)!;
+			expect(chat.changedPaths).toEqual([]);
+			expect(h.runtime().controller.history().redoCount).toBe(1);
+			await restart();
+			expect(h.runtime().controller.history()).toEqual({ undoCount: 1, redoCount: 1, locked: false });
+			await h.session.prompt("/redo");
+			expect(await t.disk("A"), JSON.stringify(h.notices)).toBe("改动");
+			expect(h.session.sessionManager.getBranch().some((e) => e.id === chat.endLeafId)).toBe(true);
+			expect(h.runtime().controller.listCheckpoints().map((cp) => cp.changedPaths)).toEqual([[], ["A"]]);
+			h.faux.setResponses([fauxAssistantMessage("又一轮")]); await h.session.prompt("解释原因");
+			await restart();
+			expect(h.runtime().controller.listCheckpoints().map((cp) => cp.changedPaths)).toEqual([[], ["A"], []]);
+			await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("改动");
+			await restart(); await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			expect(h.session.sessionManager.getBranch().some((e) => e.id === chat.endLeafId)).toBe(true);
+			await h.session.prompt("/undo"); expect(h.runtime().controller.history().undoCount).toBe(0);
+		} finally { await t.dispose(); }
+	});
+
+	it("连续撤回中夹有纯聊天，新问题只保留两次文件重做；真正修改后分叉", async () => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open();
+			await write(h, "A", "第一次");
+			h.faux.setResponses([fauxAssistantMessage("纯聊天")]); await h.session.prompt("询问");
+			await write(h, "A", "第二次");
+			for (let i = 0; i < 3; i++) await h.session.prompt("/undo");
+			expect(await t.disk("A")).toBe("0");
+			h.faux.setResponses([fauxAssistantMessage("独立回答")]); await h.session.prompt("另一个问题");
+			expect(h.runtime().controller.history().redoCount).toBe(2);
+			await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("第一次");
+			const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+			await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("第二次");
+			await h.session.prompt("/undo"); await write(h, "B", "新分支");
+			expect(h.runtime().controller.history().redoCount).toBe(0);
+			await t.close(h); h = await t.open(t.workspace, file);
+			expect(h.runtime().controller.history().redoCount).toBe(0);
+			await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("第一次");
+		} finally { await t.dispose(); }
+	});
+
+	it.each(["write", "bash"])("手改其他行时三方合并，重启重做保留手改：%s", async (tool) => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open();
+			const path = join(t.workspace, "A");
+			await writeFile(path, "foo=0\nbar=0\n");
+			if (tool === "write") await write(h, "A", "foo=1\nbar=0\n");
+			else await call(h, "bash", { command: "printf 'foo=1\\nbar=0\\n' > A" });
+			expect(await t.disk("A")).toBe("foo=1\nbar=0\n");
+			await writeFile(path, "foo=1\nbar=2\n");
+			await h.session.prompt("/undo");
+			expect(await t.disk("A"), JSON.stringify(h.notices)).toBe("foo=0\nbar=2\n");
+			const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+			await h.session.prompt("/redo"); expect(await t.disk("A"), JSON.stringify(h.notices)).toBe("foo=1\nbar=2\n");
+			await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("foo=0\nbar=2\n");
+		} finally { await t.dispose(); }
+	});
+
+	it.each([false, true])("冲突默认原子拒绝，显式部分撤回只重做已撤路径，游标后中断=%s", async (interrupt) => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open();
+			const steps = ["A", "B", "新建"].map((path) => fauxToolCall("write", { path, content: "本轮" }));
+			h.faux.setResponses([fauxAssistantMessage(steps, { stopReason: "toolUse" }), fauxAssistantMessage("结束")]);
+			await h.session.prompt("批量写入");
+			await writeFile(join(t.workspace, "A"), "用户修改");
+			await refuses(h, "undo", "write_conflict");
+			expect(h.notices.at(-1)?.text).toContain("/undo partial");
+			expect(await t.disk("新建")).toBe("本轮");
+			const file = h.session.sessionFile!;
+			const fault = interrupt ? vi.spyOn(JournalStore.prototype, "markCommitted").mockRejectedValueOnce(new Error("模拟中断")) : undefined;
+			await h.session.prompt("/undo partial"); fault?.mockRestore();
+			if (!interrupt) expect(h.notices.at(-1)?.text).toMatch(/partial files:2.*1 项.*保留/);
+			else expect(h.runtime().controller.history().locked).toBe(true);
+			await t.close(h); h = await t.open(t.workspace, file);
+			expect(await Promise.all(["A", "B"].map(t.disk))).toEqual(["用户修改", "0"]);
+			await expect(t.disk("新建")).rejects.toMatchObject({ code: "ENOENT" });
+			await h.session.prompt("/redo");
+			expect(await Promise.all(["A", "B", "新建"].map(t.disk))).toEqual(["用户修改", "本轮", "本轮"]);
+			await t.close(h); h = await t.open(t.workspace, file);
+			expect(paths(h)).toEqual(["B", "新建"]);
+			await h.session.prompt("/undo"); expect(await t.disk("B")).toBe("0");
+			expect(await t.disk("A")).toBe("用户修改");
+		} finally { await t.dispose(); }
+	});
+
+	it("部分撤回后聊天再重启，只重做已撤文件并保留新对话", async () => {
+		const t = await setup(backend);
+		try {
+			let h = await t.open();
+			const file = h.session.sessionFile!;
+			const steps = ["A", "B"].map((path) => fauxToolCall("write", { path, content: "本轮" }));
+			h.faux.setResponses([fauxAssistantMessage(steps, { stopReason: "toolUse" }), fauxAssistantMessage("结束")]);
+			await h.session.prompt("改两个文件");
+			await writeFile(join(t.workspace, "A"), "用户修改");
+			await h.session.prompt("/undo partial");
+			expect(await Promise.all(["A", "B"].map(t.disk))).toEqual(["用户修改", "0"]);
+			h.faux.setResponses([fauxAssistantMessage("新对话")]); await h.session.prompt("解释修改");
+			const chat = h.runtime().controller.listCheckpoints().at(-1)!;
+			await t.close(h); h = await t.open(t.workspace, file);
+			await h.session.prompt("/redo");
+			expect(paths(h)).toEqual(["B"]);
+			expect(await Promise.all(["A", "B"].map(t.disk))).toEqual(["用户修改", "本轮"]);
+			await t.close(h); h = await t.open(t.workspace, file);
+			await h.session.prompt("/undo");
+			expect(await Promise.all(["A", "B"].map(t.disk))).toEqual(["用户修改", "0"]);
+			expect(h.session.sessionManager.getBranch().some((e) => e.id === chat.endLeafId)).toBe(true);
+		} finally { await t.dispose(); }
+	});
+
+	it("所有路径冲突或重复行对齐不唯一时，显式部分撤回也不移动历史", async () => {
+		const t = await setup(backend);
+		try {
+			const h = await t.open();
+			await writeFile(join(t.workspace, "A"), "a\na\nb\n");
+			await write(h, "A", "a\nb\n");
+			await writeFile(join(t.workspace, "A"), "a\nc\n");
+			await h.session.prompt("/undo partial");
+			expect(h.notices.at(-1)?.text).toContain("write_conflict");
+			expect(await t.disk("A")).toBe("a\nc\n");
+			expect(h.runtime().controller.history().undoCount).toBe(1);
+		} finally { await t.dispose(); }
+	});
+
 	it.each([false, true])("跨目录版本尚未刷完可做结算取证，其他窗口只能写不相交的路径；失败=%s", async (fail) => {
 		const t = await setup(backend);
 		let release!: () => void;
