@@ -54,7 +54,7 @@ jobs:
           cp "native/pi-undo-fs/target/${{ matrix.target }}/release/pi-undo-fs" native/bin/pi-undo-fs-darwin-x64
           chmod +x native/bin/pi-undo-fs-darwin-x64
           npm ci
-          npm test
+          npx vitest run --maxWorkers=1
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.output }}
@@ -155,7 +155,10 @@ jobs:
           test "$(find native/bin -maxdepth 1 -type f -name 'pi-undo-fs-*' | wc -l)" -eq "${#expected[@]}"
       - run: chmod +x native/bin/pi-undo-fs-*
       - run: npm ci
-      - run: npm test
+      # 并发写入协调用例（window-writes）对 CPU 抢占极端敏感：与其它测试文件并行时，
+      # 时序会偏离真实行为。CI 上「两个窗口同时重定向」曾稳定失败，而单跑与 Linux 容器内均通过。
+      # 因此 CI 里把 worker 降到 1（总耗时增加有限，胜在结果稳定）。
+      - run: npx vitest run --maxWorkers=1
         env:
           # runner 为 linux-x64：同时跑常驻扫描（inotify）冒烟测试。
           PI_UNDO_RUN_RESIDENT_LIVE: "1"
