@@ -13,8 +13,8 @@ const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_RETRY_MS = 50;
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000;
 export const DEFAULT_TOOL_WAIT_MS = 60_000;
-/** 只限制开始操作前的排队，不截断正在执行或补偿的事务。 */
-export const COMMAND_LOCK_WAIT_MS = 350;
+/** 会话登记、范围租约和归属核验共用一个亚秒级预算；不截断已开始的事务或补偿。 */
+export const COMMAND_LOCK_WAIT_MS = 800;
 /** 释放时遇到交接窗口的确认窗口：owner 文件由 open+write 创建，内容会短暂不可解析。 */
 const RELEASE_HANDOFF_RETRY_MS = 2;
 const RELEASE_HANDOFF_RETRIES = 5;
@@ -94,8 +94,8 @@ export class WorkspaceLock {
 	private readonly retryMs: number;
 	private readonly acquireTimeoutMs: number;
 	private readonly clock: () => number;
-	/** 本实例仅通知等待者提前重试；能否取得锁仍由磁盘 owner 和原子 rename 决定。 */
-	private readonly localReleases = new Map<string, AbortSignal>();
+	/** 同进程不同窗口也能在交接时立即重试；能否取得锁仍由磁盘 owner 和原子 rename 决定。 */
+	private static readonly localReleases = new Map<string, AbortSignal>();
 
 	constructor(options: WorkspaceLockOptions = {}) {
 		this.lockRoot = options.lockRoot ?? join(tmpdir(), "pi-undo-workspace-locks");
@@ -110,13 +110,14 @@ export class WorkspaceLock {
 		assertPositive(this.acquireTimeoutMs, "acquireTimeoutMs");
 	}
 
-	async withLock<T>(workspaceIdentity: string, fn: () => Promise<T>, limit?: LockDeadline): Promise<T> {
+	async withLock<T>(workspaceIdentity: string, fn: () => Promise<T>, limit?: LockDeadline, exclusive = false): Promise<T> {
 		if (workspaceIdentity.length === 0) {
 			throw new WorkspaceLockError("lock_compromised", "workspace identity 不能为空");
 		}
 		const budget = limit ?? { deadlineMs: this.clock() + this.acquireTimeoutMs, label: "工作区锁" };
 		return enqueue(workspaceIdentity, budget, this.clock, async () => {
-			const lease = await this.acquire(workspaceIdentity, budget);
+			const lease = exclusive ? await this.acquireGroup(workspaceIdentity, undefined, budget)
+				: await this.acquire(workspaceIdentity, budget);
 			try {
 				return await fn();
 			} finally {
@@ -156,6 +157,48 @@ export class WorkspaceLock {
 		return (await this.waitForTurn(workspaceIdentity, options, true))!;
 	}
 
+	/** 原锁只保护成员查重和发布。不同成员共享访问；不指定成员时独占，等待期间不占入口。 */
+	async acquireGroup(identity: string, select?: (active: ReadonlySet<string>) => Promise<readonly string[]> | readonly string[],
+		options?: LockDeadline): Promise<WorkspaceLockLease> {
+		const budget = options ?? { deadlineMs: this.clock() + this.acquireTimeoutMs, label: "工作区锁" };
+		const members = new WorkspaceLock({ lockRoot: workspaceLockPath(this.lockRoot, identity) + ".members",
+			leaseMs: this.leaseMs, retryMs: this.retryMs, clock: this.clock, acquireTimeoutMs: this.acquireTimeoutMs });
+		for (;;) {
+			const gate = await this.acquire(identity, budget);
+			let blocking: string | undefined;
+			const held: WorkspaceLockLease[] = [];
+			const release = async () => {
+				const results = await Promise.allSettled(held.map((lease) => lease.release()));
+				const failed = results.find((result) => result.status === "rejected");
+				if (failed) throw failed.reason;
+			};
+			let exclusive = false;
+			try {
+				try {
+					const active = new Set(await members.activeIdentities());
+					if (!select) {
+						blocking = active.values().next().value;
+						if (!blocking) { exclusive = true; return gate; }
+					} else {
+						const keys = [...new Set(await select(active))];
+						if (!keys.length) throw new Error("共享锁缺少成员");
+						blocking = keys.find((key) => active.has(key));
+						if (!blocking) {
+							for (const key of keys) held.push(await members.acquire(key, budget));
+							return { release };
+						}
+					}
+				} finally {
+					if (!exclusive && !operationHasUnconfirmedExit()) await gate.release();
+				}
+			} catch (error) {
+				if (!operationHasUnconfirmedExit()) await release();
+				throw error;
+			}
+			await members.waitForRelease(blocking, budget);
+		}
+	}
+
 	/** 只等待当前租约结束，不发布新租约；调用方须回到入口锁内重新核验所有冲突范围。 */
 	async waitForRelease(workspaceIdentity: string, options?: WorkspaceLockWait): Promise<void> {
 		await this.waitForTurn(workspaceIdentity, options, false);
@@ -183,7 +226,7 @@ export class WorkspaceLock {
 			checkOperation();
 			wait?.signal.throwIfAborted();
 			if (this.clock() >= hardDeadline) throw timedOut();
-			const localOwner = this.localReleases.get(lockDirectory);
+			const localOwner = WorkspaceLock.localReleases.get(lockDirectory);
 			if (publish && tryPublish) {
 				const lease = await this.tryAcquire(lockDirectory, workspaceIdentity, wait);
 				if (lease) {
@@ -220,7 +263,7 @@ export class WorkspaceLock {
 				try { if (wait.tool) wait.onWait?.(live.pid, detail()); else wait.onWait?.(live.pid); } catch { /* 提示失败不影响锁协议。 */ }
 			}
 			const ms = Math.min(deadline - now, hardDeadline - now, live && notified ? Math.max(100, this.retryMs) : this.retryMs);
-			const released = localOwner ?? this.localReleases.get(lockDirectory);
+			const released = localOwner ?? WorkspaceLock.localReleases.get(lockDirectory);
 			const signal = released && wait ? AbortSignal.any([released, wait.signal]) : released ?? wait?.signal;
 			if (signal === undefined) await delay(ms);
 			else await waitRetry(ms, undefined, { signal }).catch((error: unknown) => {
@@ -258,7 +301,7 @@ export class WorkspaceLock {
 		owner: LockOwner,
 	): { release(): Promise<void> } {
 		const released = new AbortController();
-		this.localReleases.set(lockDirectory, released.signal);
+		WorkspaceLock.localReleases.set(lockDirectory, released.signal);
 		let renewal = Promise.resolve();
 		let compromised: WorkspaceLockError | undefined;
 		const heartbeat = setInterval(() => {
@@ -283,7 +326,7 @@ export class WorkspaceLock {
 					if (compromised !== undefined) throw compromised;
 					await releaseOwner(lockDirectory, ownerFile, owner.nonce);
 				} finally {
-					if (this.localReleases.get(lockDirectory) === released.signal) this.localReleases.delete(lockDirectory);
+					if (WorkspaceLock.localReleases.get(lockDirectory) === released.signal) WorkspaceLock.localReleases.delete(lockDirectory);
 					released.abort();
 				}
 			},

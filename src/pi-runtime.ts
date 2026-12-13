@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { OriginReader } from "./fragment-lineage.ts";
@@ -38,6 +39,7 @@ import { JournalRecovery, type JournalRecoveryDependencies } from "./recovery.ts
 import { recoverForeignJournal } from "./foreign-recovery.ts";
 import { loadRecoveryBoundary, persistRecoveryBoundary, preserveStaleTransaction } from "./preserved-recovery.ts";
 import { QuarantineManager } from "./quarantine.ts";
+import { pathSetsOverlap } from "./path-safety.ts";
 import { RestoreEngine } from "./restore-engine.ts";
 import { emptyScopeTopology, RootDiscovery, type RootTopology } from "./root-discovery.ts";
 import { DurableCursorWriter, SessionState, type SessionEntrySource } from "./session-state.ts";
@@ -105,7 +107,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return manualObservationConflicts(restore, left, right, paths, excluded);
 		}, (signal) => controller!.beforeFileTool(signal), backend === "git"
 			? (run, a, b, unknown, sibling) => verifyWorktreeMerge(discovery, store, ownership, run, a, b, toolTopologies.get(a), toolTopologies.get(b), unknown, sibling)
-			: undefined, backend === "git" ? discovery : undefined);
+			: undefined, backend === "git" ? discovery : undefined, (before, after) => {
+			const left = toolTopologies.get(before), right = toolTopologies.get(after);
+			return !!left && !!right && left.roots.length === right.roots.length && left.roots.every((r, i) =>
+				r.relativeRoot === right.roots[i]?.relativeRoot && r.treeId === right.roots[i]?.treeId);
+		});
 	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
@@ -139,7 +145,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		}
 		const manifest = await store.capture(topology, scopePaths, {
 			onWorkspaceObserved, topologyAlreadyValidated: true,
-			// captureWithWorkspaceLock 已持有工作区独占锁，且此处刚完成 discover；
+			// 此处刚完成 discover；工具链结算另按实际写入凭据核对范围，
 			// post-capture topology 校验在锁内是冗余的，跳过以节省一次全量目录扫描。
 			skipPostTopologyCheck: true,
 		});
@@ -315,14 +321,62 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		} : {}),
 	});
 
+	// 成员按会话文件而非当前叶子分组。另一个窗口正在提交的 WAL 不是崩溃遗留；
+	// 在同一个入口里检查在途成员并登记本次要恢复的会话，避免两个恢复器重复接管。
+	const sessionKey = (owner: SessionFileIdentity) => "session:" + checksum(resolve(owner.path).normalize("NFC").toUpperCase().normalize("NFC"));
+	const ownSession = sessionKey(sessionIdentity);
+	// 两个原窗口可能一起重启。只有能证明完整日志的文件范围互不相交时，才让它们各自先补完本会话。
+	const independentBatch = async (pending: readonly PendingJournal[]) => {
+		const mine = pending.filter((item) => sameIdentity(item.descriptor.sessionIdentity, sessionIdentity));
+		if (!mine.length || mine.length === pending.length) return;
+		const local: string[] = [], other: string[] = [];
+		for (const item of pending) {
+			const { workspaceIdentity, scopePaths, sessionIdentity: owner } = item.descriptor;
+			if (workspaceIdentity !== ownership.workspace || scopePaths.includes(".") || !await journal.hasBoundMutationScope(item)) return;
+			const paths = sameIdentity(owner, sessionIdentity) ? local : other;
+			for (const path of scopePaths) paths.push(path.normalize("NFC").toUpperCase().normalize("NFC"));
+		}
+		return !pathSetsOverlap(local, other) ? mine : undefined;
+	};
+	const recoverBatch = async (deadlineMs?: number, allowSplit = false) => {
+		let pending: readonly PendingJournal[] | undefined;
+		let split = false;
+		const lease = await workspaceLock.acquireGroup(ownership.workspace, async (active) => {
+			pending = undefined;
+			if (active.has(ownSession)) return [ownSession];
+			try {
+				const available = (await recoveryDependencies.loadPending()).filter(({ descriptor }) =>
+					descriptor.workspaceIdentity !== ownership.workspace || !active.has(sessionKey(descriptor.sessionIdentity)));
+				const mine = allowSplit && available.length > 1 ? await independentBatch(available) : undefined;
+				split = mine !== undefined;
+				pending = mine ?? available;
+			} catch (error) { rethrowOperationFailure(error); }
+			return [ownSession, ...(pending ?? []).map(({ descriptor }) => sessionKey(descriptor.sessionIdentity))];
+		}, deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区事务锁" });
+		try {
+			if (!pending) return { split: false, result: { kind: "locked" as const, reason: "journal_invalid", operations: 0 } };
+			const paths = new Set<string>();
+			let bounded = true;
+			for (const item of pending) {
+				if (!split && (item.descriptor.workspaceIdentity !== ownership.workspace || !await journal.hasBoundMutationScope(item))) {
+					bounded = false;
+					break;
+				}
+				for (const path of item.descriptor.scopePaths) paths.add(path);
+			}
+			const fence = await ownership.acquireFileFence(bounded ? [...paths] : undefined, deadlineMs);
+			try { return { split, result: await recovery.recover(pending) }; }
+			finally { if (!operationHasUnconfirmedExit()) await fence.release(); }
+		} finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
+	};
+
 	const recoverWithLock = async (deadlineMs?: number) => {
-		let pending = false;
-		const lease = await ownership.acquireMutationLock(workspaceLock, async () => {
-			pending = (await journal.loadPending().catch(() => undefined))?.length !== 0;
-			return pending;
-		}, deadlineMs);
-		try { return await recovery.recover(pending ? undefined : []); }
-		finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
+		const { split, result: own } = await recoverBatch(deadlineMs, true);
+		if (!split || own.kind === "locked") return own;
+		// 释放自己的范围再重读；对方已接管则跳过，否则仍按原有跨会话策略处理，不能遗忘孤立日志。
+		const { result: rest } = await recoverBatch(deadlineMs);
+		if (rest.kind === "clean") return own;
+		return { ...rest, operations: own.operations + rest.operations };
 	};
 
 	let finalizationQueue: Promise<void> = Promise.resolve();
@@ -330,7 +384,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	let controller: UndoControllerImpl | undefined;
 	const maintenance = new IdleMaintenance(() => context.isIdle(), async () => {
 		await waitForFinalization();
-		const lease = await workspaceLock.acquire(initialTopology.workspaceIdentity);
+		const lease = await workspaceLock.acquireGroup(initialTopology.workspaceIdentity);
 		try { await store.maintain(maintenanceTopology); }
 		finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
 	}, () => { controller?.markRecoveryRequired("maintenance_process_exit_unconfirmed"); });
@@ -425,20 +479,22 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		waitForIdle: async (deadlineMs) => waitForIdle(commandContext, deadlineMs),
 		getLogicalLeafId: () => sessionStateFor(manager).getLogicalLeafId(),
 		ownedPaths,
-		acquireCommandLock: async (changesFiles) => {
+		acquireCommandLock: async (paths) => {
 			const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
 			// 旧子会话可能在交还后重新打开，恢复文件前须重新登记边界。
-			if (changesFiles && proofEnabled && !ownership.hasClaim()) await ownership.claim(deadline);
+			if (paths.length && proofEnabled && !ownership.hasClaim()) await ownership.claim(deadline);
 			await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
-			// 空计划仍须和同根的事务、崩溃恢复互斥，但它不读写工作文件或版本头。
-			return ownership.acquireMutationLock(workspaceLock, changesFiles && proofEnabled, deadline);
+			return proofEnabled ? ownership.acquireCommandLock(workspaceLock, ownSession, paths, deadline)
+				: ownership.acquireMutationLock(workspaceLock, false, deadline);
 		},
 		acquireWorkspaceLock: async (forMutation, deadlineMs) => {
 			const ready = maintenance.pause().then(waitForFinalization);
 			if (deadlineMs === undefined) await ready;
 			else await waitForCommandBackground(ready, deadlineMs);
 			return forMutation ? ownership.acquireMutationLock(workspaceLock, proofEnabled && forMutation, deadlineMs)
-				: workspaceLock.acquire(initialTopology.workspaceIdentity, deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区事务锁" });
+				: workspaceLock.acquireGroup(initialTopology.workspaceIdentity,
+					proofEnabled && forMutation === undefined ? () => ["capture:" + randomUUID()] : undefined,
+					deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区事务锁" });
 		},
 		beginToolWrites: () => writes.begin(),
 		takeToolWrites: async () => {
@@ -468,14 +524,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const versions = await reconcileToolChanges(store, ownership, restore, before, after, toolTopologies.get(after)!, run, delta, manual, capture);
 			if (versions) return { after, versions };
 			const draft = await manual();
-			// 共享 Bash 的不明差异不阻塞撤销；未知扩展和主动要求复核的会话仍走确认流程。
+			// 自动确认后仍无法归属的 Bash 候选可由用户补记；主动开启复核时保留选择流程。
 			const optional = run.workspaceReview && process.env.PI_UNDO_BASH_REVIEW !== "1";
 			if (!draft) return { after, versions: [], draft: optional ? undefined : { after, files: [] } };
 			const proven = draft.files.flatMap((f) => f.proven ? [f.proven] : []);
-			const outputs = optional ? draft.files.filter((f) => !f.proven && run.witnesses?.get(f.path)?.bashStamp === f.stamp) : [];
+			const outputs = draft.files.filter((f) => !f.proven && run.witnesses?.get(f.path)?.confirmedStamp === f.stamp);
 			if (outputs.length) {
 				try {
-					// 必须同时通过工具内容回执、窗口内身份、完整快照、归属和当前版本复核。
+					// 默认选中窗口内存在连续凭据的全部候选，复用手动全选的现场核验和版本发布。
 					const live = await capture(outputs.map((f) => f.path));
 					const accepted = await admitManualFiles(store, ownership, restore, before, after, live, outputs);
 					proven.push(...accepted);

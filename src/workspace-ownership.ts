@@ -142,13 +142,13 @@ export class WorkspaceOwnership {
 		return this.acquireScope(wait, { workspacePaths: [] }, true);
 	}
 
-	private async acquireScope(wait?: WorkspaceLockWait, scope?: ToolScope, publication = false): Promise<ToolFence> {
+	private async acquireScope(wait?: WorkspaceLockWait, scope?: ToolScope, publication = false, handoff?: () => number): Promise<ToolFence> {
 		const root = fold(this.workspace);
 		const whole = scope !== undefined && "workspacePaths" in scope;
 		const paths = whole ? scope.workspacePaths : scope;
 		const sibling = whole && scope.sibling ? fold(scope.sibling) : undefined;
 		const shared = whole && scope.workspacePaths.length === 0 && !publication;
-		const budget = wait && "signal" in wait
+		let budget = wait && "signal" in wait
 			? { ...wait, deadlineMs: wait.deadlineMs ?? Date.now() + DEFAULT_TOOL_WAIT_MS }
 			: wait ?? { deadlineMs: Date.now() + 30_000, label: "工具写入锁" };
 		for (;;) {
@@ -169,6 +169,11 @@ export class WorkspaceOwnership {
 					if (peer && (shared || publication)) { peers.add(peer); return false; }
 					return !(shared && other.endsWith(PUBLICATION));
 				});
+				if (blocking && targets && handoff && blocking.startsWith(root + "\0[")) {
+					// 两份已经校验的精确范围相撞：给正在写入或同步 WAL 的前驱一次交接，不随续租累加。
+					budget = { ...budget, deadlineMs: handoff() };
+					handoff = undefined;
+				}
 				if (!blocking) {
 					if (whole && local) {
 						// 旁置工作树与主根一次登记，共用同一份观察凭据。登记前先撤销所有重叠窗口的凭据。
@@ -256,10 +261,23 @@ export class WorkspaceOwnership {
 		try { return await operation(); } finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
 	}
 
+	/** 会话已经登记。先整批取文件范围，再共享读取归属索引；登记子根或交还时仍须独占索引。 */
+	async acquireFileFence(paths: readonly string[] | undefined, deadlineMs?: number, handoffDeadlineMs?: number): Promise<WorkspaceLockLease> {
+		const startedAt = Date.now();
+		const limit = (label: string) => deadlineMs === undefined ? undefined : { deadlineMs, label, startedAt };
+		const ownership = () => this.locks.acquireGroup(fold(this.workspace), () => [randomUUID()], limit("工作区归属锁"));
+		if (paths?.length === 0) return ownership();
+		const handoff = handoffDeadlineMs === undefined ? undefined : () => {
+			deadlineMs = handoffDeadlineMs;
+			return handoffDeadlineMs;
+		};
+		return couple(await this.acquireScope(limit("工具写入锁"), paths, false, handoff), ownership);
+	}
+
 	/** 调用方已持工作区事务锁。只切换对话时不与其他窗口的文件工具互斥。 */
 	async acquireTreeFence(changesFiles: MutationFence = true, deadlineMs?: number, startedAt = Date.now()): Promise<WorkspaceLockLease> {
 		const limit = (label: string) => deadlineMs === undefined ? undefined : { deadlineMs, label, startedAt };
-		const ownership = () => this.locks.acquire(fold(this.workspace), limit("工作区归属锁"));
+		const ownership = () => this.locks.acquireGroup(fold(this.workspace), undefined, limit("工作区归属锁"));
 		if (!changesFiles) return ownership();
 		const fence = changesFiles === "workspace" ? this.acquirePublication(limit("版本发布锁")) : this.acquireToolFence(limit("工具写入锁"));
 		return couple(await fence, ownership);
@@ -359,7 +377,7 @@ export class WorkspaceOwnership {
 			const record = { schemaVersion: 2, root: fold(root), id: existing?.id ?? randomUUID(), children };
 			await writeJsonAtomic(this.indexPath(root), { ...record, checksum: checksum(canonicalJson(record)) });
 			return record;
-		}, deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区归属锁" });
+		}, deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区归属锁" }, true);
 	}
 
 	private async index(): Promise<OwnershipIndex> {
@@ -428,11 +446,16 @@ export class WorkspaceOwnership {
 		if ((await this.ownedPaths(paths)).length !== paths.length) throw new Error("nested_workspace_conflict");
 	}
 
+	async acquireCommandLock(workspaceLock: WorkspaceLock, session: string, paths: readonly string[], deadlineMs: number) {
+		const lease = await workspaceLock.acquireGroup(this.workspace, () => [session], { deadlineMs, label: "工作区事务锁" });
+		return couple(lease, () => this.acquireFileFence(paths, deadlineMs, Date.now() + 3_000));
+	}
+
 	async acquireMutationLock(workspaceLock: WorkspaceLock, toolFence: MutationFence | (() => Promise<boolean>) = false,
 		deadlineMs?: number): Promise<WorkspaceLockLease> {
 		const startedAt = Date.now();
 		// 首次补记可能在工具栅栏内登记祖先。所有事务均先取工具栅栏再取归属锁，禁止反向等待。
-		const transaction = await workspaceLock.acquire(this.workspace,
+		const transaction = await workspaceLock.acquireGroup(this.workspace, undefined,
 			deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区事务锁", startedAt });
 		return couple(transaction, async () => {
 			const required = typeof toolFence === "function" ? await toolFence() : toolFence;

@@ -17,7 +17,7 @@ import type { ToolFence, ToolScope, WorkspaceOwnership } from "./workspace-owner
 export interface FileImage { readonly bytes: Buffer; readonly mode: number }
 export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage }
 export interface MergeReceipt { readonly base: string; readonly stamp: string }
-export interface OpaqueWitness { readonly before: ManifestId; readonly after: ManifestId; readonly head: string; readonly interrupted: boolean; readonly preceding?: string; readonly merge?: MergeReceipt; readonly bashStamp?: string }
+export interface OpaqueWitness { readonly before: ManifestId; readonly after: ManifestId; readonly head: string; readonly interrupted: boolean; readonly preceding?: string; readonly merge?: MergeReceipt; readonly confirmedStamp?: string }
 export interface RunWrites {
 	/** 只记工具栅栏内观察到的不明差异；null 表示无法安全保留补记候选。 */
 	witnesses?: Map<string, OpaqueWitness> | null;
@@ -58,7 +58,7 @@ function manualCandidates(run: RunWrites, unknown: ReadonlySet<string>): Set<str
 
 interface Call {
 	readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer;
-	sibling?: SiblingWrites; stamp?: string; beforeStamp?: string; window?: SiblingWindow; outputs?: BashOutput[];
+	sibling?: SiblingWrites; stamp?: string; beforeStamp?: string; window?: SiblingWindow; outputs?: BashOutput[]; observedTool?: string;
 }
 const BYTE_LIMIT = 128 * 1024 * 1024;
 
@@ -77,6 +77,7 @@ export class SessionFileWrites {
 	private opaqueRuns = new Map<RunWrites, boolean>();
 	private opaqueBefore?: Promise<SnapshotManifest | undefined>;
 	private unknownPaths = new Set<string>();
+	private autoObserve = false;
 	private bashReceipts: Map<string, { before: string; after: string }> | null = new Map();
 	private mergeShell?: { id: string; input: string; succeeded?: boolean; source?: SiblingMerge };
 	private sibling?: SiblingWrites;
@@ -92,7 +93,8 @@ export class SessionFileWrites {
 		private readonly beforeFileTool?: (signal?: AbortSignal) => Promise<void>,
 		private readonly verifyMerge?: (run: RunWrites, before: SnapshotManifest, after: SnapshotManifest,
 			unknown: ReadonlySet<string>, sibling?: SiblingMerge) => Promise<ReadonlyMap<string, MergeReceipt> | undefined>,
-		private readonly siblingDiscovery?: RootDiscovery) {}
+		private readonly siblingDiscovery?: RootDiscovery,
+		private readonly sameCheckout?: (before: SnapshotManifest, after: SnapshotManifest) => boolean) {}
 
 	private async siblingTarget(absolute: string, run: RunWrites) {
 		const discovery = this.siblingDiscovery, cwd = this.ownership.workspace;
@@ -212,11 +214,14 @@ export class SessionFileWrites {
 		} else this.mergeShell = undefined;
 		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) {
 			await this.observeOpaque(run, held.workspaceWide);
-			if (builtin && held.workspaceWide && event.toolName === "bash" && this.bashReceipts && process.env.PI_UNDO_BASH_REVIEW !== "1") {
+			if (process.env.PI_UNDO_BASH_REVIEW !== "1" && (builtin && held.workspaceWide && event.toolName === "bash" ||
+				!builtin && !["write", "edit", "bash"].includes(event.toolName))) {
+				call.observedTool = event.toolName;
 				call.input = checksum(canonicalJson(event.input));
-				call.outputs = await prepareBashOutputs(this.ownership.workspace, event.input.command);
-			}
-			if (!call.outputs) this.bashReceipts = null;
+				if (builtin && event.toolName === "bash") call.outputs = await prepareBashOutputs(this.ownership.workspace, event.input.command);
+				// 批次中确实有动态工具才接纳额外候选。任一回执失败都不能降级成按目录差异全选。
+				if (!call.outputs) this.autoObserve = true;
+			} else this.bashReceipts = null;
 			return;
 		}
 		try {
@@ -259,15 +264,18 @@ export class SessionFileWrites {
 			this.retained += bytes;
 		} catch {
 			if (call.sibling) call.sibling.invalid = true;
+			this.bashReceipts = null;
 			await this.observeOpaque(run);
 		}
 	}
 
-	async result(event: ToolResultEvent): Promise<void> {
+	async result(event: Pick<ToolResultEvent, "toolCallId" | "toolName" | "input" | "isError">): Promise<void> {
 		const call = this.calls.get(event.toolCallId);
 		if (call === undefined) return;
 		try {
 			const { path, before, run } = call;
+			if (call.observedTool && (event.isError || event.toolName !== call.observedTool ||
+				call.input !== checksum(canonicalJson(event.input)))) this.bashReceipts = null;
 			const shell = this.mergeShell;
 			if (shell?.id === event.toolCallId) {
 				shell.succeeded = !event.isError && shell.input === checksum(canonicalJson(event.input));
@@ -306,7 +314,7 @@ export class SessionFileWrites {
 		const call = this.calls.get(id);
 		if (!call) return;
 		try {
-			if (call.outputs) this.bashReceipts = null;
+			if (call.observedTool) this.bashReceipts = null;
 			// 后续扩展拦截或 Pi 在执行前取消可能只有 end、没有 result。不能把未确认的落盘当成没执行。
 			if (call.path && call.before !== undefined && !sameImage(call.before, await this.observe(call.path, call, 0))) {
 				throw new Error("工具缺少结果回执");
@@ -332,6 +340,7 @@ export class SessionFileWrites {
 		const batch = this.batch, opaque = this.opaqueRuns, baseline = this.opaqueBefore, unknown = this.unknownPaths;
 		const mergeShell = this.mergeShell; this.mergeShell = undefined;
 		const bashReceipts = this.bashReceipts; this.bashReceipts = new Map();
+		let autoObserve = this.autoObserve && bashReceipts !== null; this.autoObserve = false;
 		this.batch = []; this.opaqueRuns = new Map(); this.opaqueBefore = undefined; this.unknownPaths = new Set();
 		const run = this.run;
 		if (run && run.failure === undefined && baseline === undefined && !unknown.size && !opaque.size &&
@@ -360,6 +369,9 @@ export class SessionFileWrites {
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
 					const rootChanges = standaloneRootChanges(before, after);
+					// 不用普通脚本的候选回退绕过工作树合并所需的提交与来源核验。
+					autoObserve &&= !this.sibling && !run?.manualExcludedRoots?.length && rootChanges?.length === 0 &&
+						(this.sameCheckout?.(before, after) ?? true);
 					for (const [run, workspaceWide] of opaque) {
 						excludeUnstableRoots(run, rootChanges);
 						if (unknown.size) {
@@ -383,6 +395,12 @@ export class SessionFileWrites {
 				let heads;
 				try { heads = await this.ownership.versions.invalidate([...unknown], candidates); }
 				finally { await publication?.release(); }
+				const stamps = new Map<string, string>();
+				if (autoObserve) for (const path of heads.keys()) {
+					if (bashReceipts?.has(path)) continue;
+					const stamp = await fileStamp(this.ownership.workspace, path, undefined);
+					if (stamp) stamps.set(path, stamp);
+				}
 				const concurrent = shared && !await shared();
 				if (candidates?.size && owner && observation) {
 					const records = owner.witnesses ??= new Map<string, OpaqueWitness>();
@@ -401,8 +419,9 @@ export class SessionFileWrites {
 					for (const [path, head] of heads) {
 						const previous = records.get(path), receipt = !previous ? mergeReceipts?.get(path) : undefined;
 						const output = bashReceipts?.get(path);
-						const bashStamp = output && (!previous || previous.bashStamp === output.before) ? output.after : undefined;
-						records.set(path, { before: previous?.before ?? observation.before, after: observation.after, bashStamp,
+						const confirmedStamp = output ? (!previous || previous.confirmedStamp === output.before ? output.after : undefined)
+							: (!previous || previous.confirmedStamp ? stamps.get(path) : undefined);
+						records.set(path, { before: previous?.before ?? observation.before, after: observation.after, confirmedStamp,
 							head: head.invalid, interrupted: concurrent || interrupted.has(path), preceding: previous ? previous.preceding : head.previous,
 							...(receipt ? { merge: { stamp: receipt.stamp, base: head.previous?.startsWith(receipt.base + ":")
 								? head.previous : receipt.base } } : {}) });

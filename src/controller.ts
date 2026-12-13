@@ -3,7 +3,7 @@ import { performance } from "node:perf_hooks";
 
 import { canonicalJson, checksum } from "./encoding.ts";
 import {
-	checkOperation, createOperationScope, currentOperationContext, runWithOperationContext, operationFailure, isUnconfirmedExit,
+	allCompleted, checkOperation, createOperationScope, currentOperationContext, runWithOperationContext, operationFailure, isUnconfirmedExit,
 	configuredTimeout, operationHasUnconfirmedExit, rethrowOperationFailure, withRecoveryBudget,
 	type OperationScope, type ProcessDiagnostic,
 } from "./operation-context.ts";
@@ -50,7 +50,7 @@ export interface ControllerDependencies {
 	readonly getLogicalLeafId: () => string | null;
 	readonly acquireWorkspaceLock: (forMutation?: MutationFence, deadlineMs?: number) => Promise<{ release(): Promise<void> }>;
 	/** 只用于 /undo、/redo 的事务入口；不改变捕获、树导航或恢复的等待策略。 */
-	readonly acquireCommandLock?: (changesFiles: boolean) => Promise<{ release(): Promise<void> }>;
+	readonly acquireCommandLock?: (paths: readonly string[]) => Promise<{ release(): Promise<void> }>;
 	/** 排除独立子工作区、其中的路径以及能替换子根的祖先目录。 */
 	readonly ownedPaths?: (paths: readonly string[]) => Promise<readonly string[]>;
 	readonly beginToolWrites?: () => void;
@@ -1463,8 +1463,29 @@ export class UndoControllerImpl implements UndoController {
 				materializedAfterId = await profile.measure("materialize", () =>
 					this.awaitPendingAfter(checkpoint.checkpointId));
 			}
+			// 同文件也可并行读取不可变清单并规划。拿到提交范围后才检查现场、版本和归属；
+			// 其他窗口已提交时丢弃旧计划，按最新版本合成片段或报告冲突。
+			const restoreTargetManifestId = action === "redo" && checkpoint.writeScope === "tool-files-v1" && !isCheckpointAfterPending(checkpoint)
+				? checkpoint.afterManifestId : targetManifestId ?? (action === "undo" ? checkpoint.beforeManifestId : checkpoint.afterManifestId);
+			const referenceManifestId = action === "undo"
+				? materializedAfterId ?? checkpoint.afterManifestId
+				: checkpoint.beforeManifestId;
+			const forcePendingCapture = afterPending && materializedAfterId === undefined;
+			let prepared: { target: SnapshotManifest; plan: RestorePlan } | undefined;
+			if (!forcePendingCapture && checkpoint.changedPaths.length && this.dependencies.requiresToolProof?.() && this.dependencies.acquireCommandLock) {
+				try {
+					const [source, target] = await profile.measure("load", () => allCompleted([
+						this.dependencies.loadManifest(referenceManifestId), this.dependencies.loadManifest(restoreTargetManifestId),
+					] as const));
+					const plan = await profile.measure("plan", () => this.dependencies.planRestore(source, target, checkpoint.changedPaths));
+					prepared = { target, plan };
+				} catch (error) {
+					if (operationFailure(error) !== undefined || isUnconfirmedExit(error)) throw error;
+					return done({ code: "restore_failed_safe", changedFiles: 0 });
+				}
+			}
 			try {
-				lease = await profile.measure("lock", () => this.dependencies.acquireCommandLock?.(checkpoint.changedPaths.length > 0)
+				lease = await profile.measure("lock", () => this.dependencies.acquireCommandLock?.(checkpoint.changedPaths)
 					?? this.dependencies.acquireWorkspaceLock(true));
 			} catch (error) {
 				if (operationFailure(error) !== undefined || isUnconfirmedExit(error)) throw error;
@@ -1497,13 +1518,6 @@ export class UndoControllerImpl implements UndoController {
 					writeVersions = fragment.versions;
 				}
 			}
-			// 片段撤销的现场备份可能包含其他窗口当时的片段，不能把它当成本轮的重做目标。
-			const restoreTargetManifestId = action === "redo" && checkpoint.writeScope === "tool-files-v1" && !isCheckpointAfterPending(checkpoint)
-				? checkpoint.afterManifestId : targetManifestId ?? (action === "undo" ? checkpoint.beforeManifestId : checkpoint.afterManifestId);
-			const referenceManifestId = action === "undo"
-				? materializedAfterId ?? checkpoint.afterManifestId
-				: checkpoint.beforeManifestId;
-			const forcePendingCapture = afterPending && materializedAfterId === undefined;
 			let rollback: SnapshotManifest;
 			try {
 				rollback = fragment?.rollback ?? await profile.measure("capture", () =>
@@ -1523,10 +1537,14 @@ export class UndoControllerImpl implements UndoController {
 			let plan: RestorePlan;
 			let targetLogicalLeaf: string | null;
 			try {
-				target = fragment?.target ?? await profile.measure("load", () =>
-					this.dependencies.loadManifest(restoreTargetManifestId));
-				plan = await profile.measure("plan", () =>
-					this.dependencies.planRestore(rollback, target, checkpoint.changedPaths));
+				if (prepared && !fragment && rollback.manifestId === referenceManifestId) {
+					({ target, plan } = prepared);
+				} else {
+					target = fragment?.target ?? await profile.measure("load", () =>
+						this.dependencies.loadManifest(restoreTargetManifestId));
+					plan = await profile.measure("plan", () =>
+						this.dependencies.planRestore(rollback, target, checkpoint.changedPaths));
+				}
 				targetLogicalLeaf = this.dependencies.resolveSessionTarget(action, checkpoint);
 			} catch (error) {
 				if (operationFailure(error) !== undefined || isUnconfirmedExit(error)) throw error;

@@ -576,7 +576,7 @@ describe.each(["files", "git"])("Bash 默认静默结算 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
-	it("没有回执的脚本输出可主动补记，但普通撤销和重做都不会触碰", async () => {
+	it("内置写入与动态脚本的实际产物一起自动确认，重启后均可撤销和重做", async () => {
 		const t = await setup(backend);
 		try {
 			let h = await t.open();
@@ -586,16 +586,15 @@ describe.each(["files", "git"])("Bash 默认静默结算 / %s", (backend) => {
 			await h.session.prompt("整理");
 			expect(h.notices.some((n) => /待确认|undo-checkpoint/.test(n.text))).toBe(false);
 			h = await t.reopen(h);
-			expect(h.runtime().controller.listCheckpoints().at(-1)).toMatchObject({ changedPaths: ["A"], reviewOptional: true });
-			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok files:1");
-			await expect(t.disk("A")).rejects.toMatchObject({ code: "ENOENT" });
-			expect(await t.disk("B")).toBe("脚本");
+			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["A", "B"]);
+			expect(h.runtime().controller.manualPreview!()).toBeUndefined();
+			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok files:2");
+			for (const path of ["A", "B"]) await expect(t.disk(path)).rejects.toMatchObject({ code: "ENOENT" });
 			h = await t.reopen(h);
 			await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("内置");
 			expect(await t.disk("B")).toBe("脚本");
 			await shell(h, "p=C; printf 3 > \"$p\"");
-			const p = await preview(h);
-			await h.session.prompt(`/undo-checkpoint ${p.id} all`);
+			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["C"]);
 			h = await t.reopen(h);
 			await h.session.prompt("/undo"); await expect(t.disk("C")).rejects.toMatchObject({ code: "ENOENT" });
 		} finally { await t.dispose(); }
@@ -624,29 +623,71 @@ describe.each(["files", "git"])("Bash 默认静默结算 / %s", (backend) => {
 	});
 });
 
-it("TUI 动态脚本生成九个候选，结算不提示，撤销不提问、不删除输出", async () => {
-	const t = await setup("files");
+it.each(["files", "git"])("TUI / %s 动态脚本生成九个文件，自动确认、撤销和重启重做", async (backend) => {
+	const t = await setup(backend);
 	try {
 		const input = vi.fn();
 		const h = await t.open(undefined, t.workspace, { mode: "tui", uiInput: input });
 		await shell(h, 'for i in 1 2 3 4 5 6 7 8 9; do printf x > "$i"; done');
-		await vi.waitFor(() => expect(h.runtime().controller.manualPreview!()?.files).toHaveLength(9));
+		await vi.waitFor(() => expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toHaveLength(9), { timeout: 5000 });
+		expect(h.runtime().controller.manualPreview!()).toBeUndefined();
 		expect(h.notices.some((n) => /待确认|undo-checkpoint/.test(n.text))).toBe(false);
 		await h.session.prompt("/undo");
-		expect(h.notices.at(-1)?.text).toContain("ok files:0"); expect(input).not.toHaveBeenCalled();
+		expect(h.notices.at(-1)?.text).toContain("ok files:9"); expect(input).not.toHaveBeenCalled();
+		for (let i = 1; i <= 9; i++) await expect(t.disk(String(i))).rejects.toMatchObject({ code: "ENOENT" });
+		const again = await t.reopen(h);
+		await again.session.prompt("/redo");
 		for (let i = 1; i <= 9; i++) expect(await t.disk(String(i))).toBe("x");
 	} finally { await t.dispose(); }
 });
 
-it("普通目录超出旧补记上限，仍提供完整的候选列表", async () => {
+it("自定义生成器不靠命令字面量，默认自动确认九项，重启可整体撤销、重做", async () => {
+	const t = await setup("files");
+	const files = Array.from({ length: 9 }, (_, i) => "产物-" + i);
+	try {
+		const h = await t.open(undefined, t.workspace, { tools: ["generate"], additionalExtensions: [(pi) => {
+			pi.registerTool({ ...createWriteToolDefinition(t.workspace), name: "generate", execute: async () => {
+				await Promise.all(files.map((p) => writeFile(join(t.workspace, p), p)));
+				return { content: [{ type: "text", text: "完成" }], details: undefined };
+			} });
+		}] });
+		h.faux.setResponses([fauxAssistantMessage(fauxToolCall("generate", { path: ".", content: "" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("完成")]);
+		await h.session.prompt("生成九个产物");
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(files);
+		expect(h.runtime().controller.manualPreview!()).toBeUndefined();
+		const next = await t.reopen(h);
+		await next.session.prompt("/undo");
+		for (const path of files) await expect(t.disk(path)).rejects.toMatchObject({ code: "ENOENT" });
+		await next.session.prompt("/redo");
+		expect(await Promise.all(files.map(t.disk))).toEqual(files);
+	} finally { await t.dispose(); }
+});
+
+it("同批简单重定向和动态生成一起确认；脚本失败不默认认领残留输出", async () => {
+	const t = await setup("files");
+	try {
+		const h = await t.open();
+		h.faux.setResponses([fauxAssistantMessage(["printf 甲 > A", "p=B; printf 乙 > \"$p\""].map((command) =>
+			fauxToolCall("bash", { command })), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+		await h.session.prompt("批量生成");
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["A", "B"]);
+		await shell(h, "p=C; printf 丙 > \"$p\"; exit 1");
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+		await h.session.prompt("/undo"); await h.session.prompt("/undo");
+		for (const path of ["A", "B"]) await expect(t.disk(path)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await t.disk("C")).toBe("丙");
+	} finally { await t.dispose(); }
+});
+
+it("普通目录超出旧补记上限，仍自动确认全部可核验文件", async () => {
 	const t = await setup("git");
 	try {
 		const h = await t.open();
 		await shell(h, `mkdir -p .worktrees/example && cd .worktrees/example && i=0; while [ "$i" -le ${MAX_MANUAL_PATHS} ]; do printf x > "$i.txt"; i=$((i+1)); done`);
 		expect(await t.disk(`.worktrees/example/${MAX_MANUAL_PATHS}.txt`)).toBe("x");
-		const pending = await preview(h);
-		expect(pending.files).toHaveLength(MAX_MANUAL_PATHS + 1);
-		await h.session.prompt(`/undo-checkpoint ${pending.id} all`);
+		expect(h.runtime().controller.manualPreview!()).toBeUndefined();
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toHaveLength(MAX_MANUAL_PATHS + 1);
 		const reopened = await t.reopen(h);
 		expect(reopened.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toHaveLength(MAX_MANUAL_PATHS + 1);
 		await reopened.session.prompt("/undo");

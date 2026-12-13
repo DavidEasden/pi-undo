@@ -16,6 +16,7 @@ import { browseDiff } from "../src/diff-ui.ts";
 import { prepareCheckpointDiff, type DiffSource, sanitizeDisplayText } from "../src/diff-view.ts";
 import { createPiUndoRuntime, type PiUndoRecoveryOptions } from "../src/pi-runtime.ts";
 import { StatusReporter } from "../src/status-reporter.ts";
+import { LocalToolDispatch } from "../src/local-tool-dispatch.ts";
 import { toolPolicy } from "../src/tool-policy.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "../src/workspace-lock.ts";
 import type { ToolScope } from "../src/workspace-ownership.ts";
@@ -27,7 +28,7 @@ export interface PiUndoRuntime {
 	readonly toolWrites?: {
 		enable(): void;
 		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal, onWait?: (pid: number, detail?: string) => void, scope?: ToolScope, batchId?: string): Promise<{ block: true; reason: string } | undefined>;
-		result(event: ToolResultEvent): Promise<void>;
+		result(event: Pick<ToolResultEvent, "toolCallId" | "toolName" | "input" | "isError">): Promise<void>;
 		end(id: string): Promise<void>;
 	};
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
@@ -67,6 +68,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			// 重复 capture 争用 workspace lock。没有可核验工具回执的子进程差异不会冒领。
 			return;
 		}
+		const local = new LocalToolDispatch();
 		let runtime: PiUndoRuntime | undefined;
 		let runtimeContext: ExtensionContext | undefined;
 		let generation = 0;
@@ -123,6 +125,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				runtime = next;
 				retryRecovery = false;
 				next.toolWrites?.enable();
+				if (next.toolWrites) local.install(pi, context.cwd);
 				await next.controller.recover();
 				const history = next.controller.history();
 				if (history.locked) {
@@ -448,7 +451,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 					context.ui.notify("pi-undo：请等待当前恢复或撤回操作结束", "warning");
 					return;
 				}
-				// 显式恢复不仅重建 runtime，还在独占锁内处理其他会话的遗留事务。
+				// 显式恢复还会接管不在执行中的其他会话遗留事务。
 				let deadline: number | undefined;
 				if (!await initialize(context, {
 					recoverForeignSessions: true, lockDeadline: () => deadline ??= Date.now() + COMMAND_LOCK_WAIT_MS,
@@ -577,17 +580,25 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			const leaf = context.sessionManager.getLeafEntry?.();
 			const batch = leaf?.type === "message" && leaf.message.role === "assistant"
 				? leaf.message.content.filter((c) => c.type === "toolCall") : [];
-			const policy = toolPolicy(pi.getAllTools?.() ?? [], event, batch);
+			const policy = toolPolicy(local.tools(pi), event, batch);
 			if ("skip" in policy) return;
 			if (!observer) return { block: true, reason: "pi-undo：尚未安全完成恢复，请稍后运行 /undo-recover。" };
 			if ("block" in policy) return policy;
-			return observer.before(event, policy.builtin, context.signal, (pid, detail) => {
+			const enter = () => observer.before(event, policy.builtin, context.signal, (pid, detail) => {
 				context.ui.notify(`pi-undo：${detail ?? `正在等待持锁的 Pi 进程（PID ${pid}）`}；期限内写入结束会自动继续${context.mode === "tui" ? "，按 Esc 可取消本轮" : ""}。`, "info");
 			}, policy.scope, !event.parentToolCallId && batch.length ? leaf?.id : undefined);
+			if (policy.builtin && (Array.isArray(policy.scope) || event.parentToolCallId) && local.owns(event.toolName) && "path" in event.input && typeof event.input.path === "string") {
+				return local.defer(event, context.cwd, event.input.path, enter, (isError) => observer.result({ ...event, isError }));
+			}
+			return enter();
 		});
 		pi.on("tool_result", (event) => runtime?.toolWrites?.result(event));
-		pi.on("tool_execution_end", (event) => runtime?.toolWrites?.end(event.toolCallId));
+		pi.on("tool_execution_end", (event) => {
+			local.cancel(event.toolCallId);
+			return runtime?.toolWrites?.end(event.toolCallId);
+		});
 		pi.on("agent_settled", (event, context) => {
+			local.clear();
 			const active = runtime;
 			const settledGeneration = generation;
 			if (active === undefined) return;
@@ -679,6 +690,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			}
 		});
 		pi.on("session_shutdown", async () => {
+			local.clear();
 			clearTreeWatch?.();
 			generation += 1;
 			deferredPrompts = [];

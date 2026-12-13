@@ -15,6 +15,7 @@ import * as nativeSync from "../src/native-sync.ts";
 import { nativeExecutable } from "../src/native-restore.ts";
 import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
+import { RestoreEngine } from "../src/restore-engine.ts";
 import { WorkspaceLock } from "../src/workspace-lock.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
 import { createGitRepo } from "./fixtures.ts";
@@ -54,6 +55,12 @@ async function expectBlocked(t: { agentDir: string; workspace: string }, path: s
 	const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
 	await expect(owner.acquireToolFence({ deadlineMs: Date.now() + 100, label: "验证互斥" }, [path]))
 		.rejects.toMatchObject({ code: "lock_timeout" });
+}
+
+async function expectOnlyTargetBlocked(t: { agentDir: string; workspace: string }, path: string) {
+	const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
+	await (await owner.acquireToolFence({ deadlineMs: Date.now() + 500, label: "验证独立目标" }, ["独立目标"])).release();
+	await expectBlocked(t, path);
 }
 
 async function refuses(h: SdkHarness, action: "undo" | "redo", code: string) {
@@ -239,7 +246,7 @@ it("补记和显式恢复争用时返回 busy，不放行缺少保护的写入�
 		expect(await t.disk("B")).toBe("0");
 		await h.session.prompt("/undo-recover");
 		await write(h, "B", "写入成功");
-		expect(await t.disk("B")).toBe("写入成功");
+		expect(await t.disk("B"), JSON.stringify(h.notices.slice(-3))).toBe("写入成功");
 	} finally { await t.dispose(); }
 }, 10_000);
 
@@ -389,7 +396,6 @@ it("同根不同文件的真实工具能够并行执行，版本头独立撤回�
 		})), b = await t.open();
 		first = write(a, join(t.workspace, "A"), "甲");
 		await Promise.race([entered, first.then(() => { throw new Error("工具未执行"); })]);
-		await expectBlocked(t, "A");
 		second = write(b, "B", "乙");
 		expect(await Promise.race([second.then(() => true), delay(3000).then(() => false)])).toBe(true);
 		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["0", "乙"]);
@@ -399,6 +405,174 @@ it("同根不同文件的真实工具能够并行执行，版本头独立撤回�
 		await b.session.prompt("/undo");
 		expect(await t.disk("B")).toBe("0");
 	} finally { release(); await Promise.allSettled([first, second]); await t.dispose(); }
+});
+
+it.each(["write", "edit"])("同文件 %s 在另一窗口预检期间可完成，先落盘的版本可独立撤销、重做", async (name) => {
+	const t = await setup("files");
+	let start!: () => void, release!: () => void;
+	const entered = new Promise<void>((ok) => { start = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let first: Promise<void> | undefined, second: Promise<void> | undefined;
+	try {
+		await writeFile(join(t.workspace, "A"), "左 右");
+		const a = await t.open(t.workspace, undefined, (pi) => pi.on("tool_call", async (event) => {
+			if (event.toolName === name) { start(); await gate; }
+		})), b = await t.open();
+		first = call(a, name, { path: join(t.workspace, "A"), ...(name === "write" ? { content: "甲 乙" } :
+			{ edits: [{ oldText: "左", newText: "甲" }] }) });
+		await Promise.race([entered, first.then(() => { throw new Error("未进入预检"); })]);
+		second = call(b, "edit", { path: "A", edits: [{ oldText: "右", newText: "乙" }] });
+		expect(await Promise.race([second.then(() => true), delay(3000).then(() => false)])).toBe(true);
+		expect(await t.disk("A")).toBe("左 乙");
+		release(); await first;
+		expect(await t.disk("A")).toBe("甲 乙");
+		await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("左 乙");
+		await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("左 右");
+		await b.session.prompt("/redo"); await a.session.prompt("/redo");
+		expect(await t.disk("A")).toBe("甲 乙");
+	} finally { release(); await Promise.allSettled([first, second]); await t.dispose(); }
+});
+
+it("两个窗口同时编辑同一文件的不同片段，实际顺序下均可独立撤销", async () => {
+	const t = await setup("files");
+	try {
+		const a = await t.open(), b = await t.open();
+		await writeFile(join(t.workspace, "A"), "左\n右\n");
+		await Promise.all([
+			call(a, "edit", { path: "A", edits: [{ oldText: "左", newText: "甲" }] }),
+			call(b, "edit", { path: "A", edits: [{ oldText: "右", newText: "乙" }] }),
+		]);
+		expect(await t.disk("A")).toBe("甲\n乙\n");
+		expect([paths(a), paths(b)]).toEqual([["A"], ["A"]]);
+		await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("左\n乙\n");
+		await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("左\n右\n");
+	} finally { await t.dispose(); }
+});
+
+it.each(["undo", "redo"])("同根 /%s 的 A 事务停在 PREPARED，另一会话可启动、提交 B 并写入其他文件", async (action) => {
+	const t = await setup("files");
+	let start!: () => void, release!: () => void;
+	const entered = new Promise<void>((ok) => { start = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let first: Promise<void> | undefined;
+	try {
+		const a = await t.open(), b = await t.open();
+		await write(a, "A", "甲"); await write(b, "B", "乙");
+		if (action === "redo") { await a.session.prompt("/undo"); await b.session.prompt("/undo"); }
+		const original = JournalStore.prototype.prepare;
+		vi.spyOn(JournalStore.prototype, "prepare").mockImplementationOnce(async function (this: JournalStore, descriptor, plan) {
+			await original.call(this, descriptor, plan);
+			start(); await gate;
+		});
+		first = a.session.prompt("/" + action);
+		await Promise.race([entered, first.then(() => { throw new Error("未开始 A 事务"); })]);
+		await expectOnlyTargetBlocked(t, "A");
+		await b.session.prompt("/" + action);
+		expect(b.notices.at(-1)?.text).toContain("ok files:1");
+		expect(await t.disk("B")).toBe(action === "undo" ? "0" : "乙");
+		const c = await t.open();
+		expect(c.runtime().controller.history().locked).toBe(false);
+		await write(c, "C", "丙"); expect(paths(c)).toEqual(["C"]);
+		release(); await first;
+		expect(a.notices.at(-1)?.text).toContain("ok files:1");
+		expect(await t.disk("A")).toBe(action === "undo" ? "0" : "甲");
+		await c.session.prompt("/undo"); await expect(t.disk("C")).rejects.toMatchObject({ code: "ENOENT" });
+	} finally { release(); await first?.catch(() => {}); await t.dispose(); }
+});
+
+it("同文件撤销和重做可并行规划，提交时按最新版本保留各自的片段", async () => {
+	const t = await setup("files");
+	try {
+		await writeFile(join(t.workspace, "A"), "甲0\n乙0\n");
+		const a = await t.open(), b = await t.open();
+		await write(a, "A", "甲1\n乙0\n"); await write(b, "A", "甲1\n乙1\n");
+		const plan = RestoreEngine.prototype.plan;
+		for (const action of ["undo", "redo"]) {
+			let ready!: () => void, started = 0;
+			const both = new Promise<void>((ok) => { ready = ok; });
+			const hook = vi.spyOn(RestoreEngine.prototype, "plan").mockImplementation(async function (this: RestoreEngine, ...args) {
+				if (args[2]?.includes("A") && !args[3]) {
+					if (++started === 2) ready();
+					await Promise.race([both, delay(1500).then(() => { throw new Error("第二个窗口无法进入规划"); })]);
+				}
+				return plan.apply(this, args);
+			});
+			await Promise.all([a.session.prompt("/" + action), b.session.prompt("/" + action)]);
+			hook.mockRestore();
+			expect(started).toBeGreaterThanOrEqual(2);
+			for (const h of [a, b]) expect(h.notices.at(-1)?.text).toContain("ok files:1");
+			expect(await t.disk("A")).toBe(action === "undo" ? "甲0\n乙0\n" : "甲1\n乙1\n");
+		}
+	} finally { await t.dispose(); }
+});
+
+it("重启补交 A 的事务期间可独立撤销 B，另一窗口不会把恢复中的事务当成遗留", async () => {
+	const t = await setup("files");
+	let start!: () => void, release!: () => void;
+	const entered = new Promise<void>((ok) => { start = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let restart: Promise<SdkHarness> | undefined;
+	try {
+		const a = await t.open(), b = await t.open();
+		await write(a, "A", "甲"); await write(b, "B", "乙");
+		const file = a.session.sessionFile!;
+		const failure = vi.spyOn(JournalStore.prototype, "markCommitted").mockRejectedValueOnce(new Error("模拟最终提交失败"));
+		await a.session.prompt("/undo");
+		expect(a.runtime().controller.history().locked).toBe(true);
+		failure.mockRestore(); await t.close(a);
+		const settle = JournalStore.prototype.settleRecovery;
+		const replay = vi.spyOn(JournalStore.prototype, "settleRecovery").mockImplementationOnce(async function (this: JournalStore, ...args) {
+			start(); await gate;
+			return settle.apply(this, args);
+		});
+		restart = t.open(t.workspace, file);
+		await Promise.race([entered, restart.then(() => { throw new Error("没有重放 A 的事务"); })]);
+		await expectOnlyTargetBlocked(t, "A");
+		await b.session.prompt("/undo");
+		expect(await t.disk("B")).toBe("0");
+		const other = await t.open();
+		expect(other.runtime().controller.history().locked).toBe(false);
+		release();
+		const again = await restart;
+		expect(replay).toHaveBeenCalledTimes(1);
+		await again.session.prompt("/redo"); await b.session.prompt("/redo");
+		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["甲", "乙"]);
+	} finally { release(); await restart?.catch(() => {}); await t.dispose(); }
+});
+
+it("两个原会话同时重启时，共享日志目录里的 A、B 两份遗留事务能独立恢复", async () => {
+	const t = await setup("files");
+	let release!: () => void;
+	const gate = new Promise<void>((ok) => { release = ok; });
+	let restarts: Promise<SdkHarness>[] = [];
+	try {
+		const a = await t.open(), b = await t.open();
+		await write(a, "A", "甲"); await write(b, "B", "乙");
+		const files = [a.session.sessionFile!, b.session.sessionFile!];
+		const failure = vi.spyOn(JournalStore.prototype, "markCommitted").mockRejectedValue(new Error("模拟提交中断"));
+		for (const h of [a, b]) {
+			await h.session.prompt("/undo");
+			expect(h.runtime().controller.history().locked).toBe(true);
+			await t.close(h);
+		}
+		failure.mockRestore();
+		const journal = new JournalStore({ transactionsRoot: join(t.sessionDir, ".pi-undo", "transactions") });
+		const pending = await journal.loadPending();
+		expect(pending).toHaveLength(2);
+		const settle = JournalStore.prototype.settleRecovery;
+		const replay = vi.spyOn(JournalStore.prototype, "settleRecovery").mockImplementation(async function (this: JournalStore, ...args) {
+			await gate;
+			return settle.apply(this, args);
+		});
+		restarts = files.map((file) => t.open(t.workspace, file));
+		await vi.waitFor(() => expect(replay).toHaveBeenCalledTimes(2), { timeout: 3_000 });
+		expect(replay.mock.calls.map(([id]) => id).sort()).toEqual(pending.map((item) => item.descriptor.opId).sort());
+		release();
+		const resumed = await Promise.all(restarts);
+		expect(await journal.loadPending()).toEqual([]);
+		for (const h of resumed) {
+			expect(h.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
+			await h.session.prompt("/redo");
+		}
+		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["甲", "乙"]);
+	} finally { release(); await Promise.allSettled(restarts); await t.dispose(); }
 });
 
 it("独立项目的 Bash 能在另一项目写入期间完成执行和自动结算", async () => {
@@ -630,7 +804,7 @@ it.skipIf(process.platform !== "darwin" || process.env.PI_UNDO_DISABLE_NATIVE ==
 			if (!await Promise.race([ready, task.then(() => { throw new Error("未等到刷盘屏障"); })])) return ctx.skip();
 			const [p] = await journal.loadPending();
 			expect(p?.state.phase).toBe("CURSOR_COMMITTED");
-			await expectBlocked(t, "独立目标");
+			await expectOnlyTargetBlocked(t, names[0]!);
 			release(); await task;
 			expect(h.runtime().controller.history().locked).toBe(true);
 			const records = await journal.mutationJournal(p!.descriptor.opId).load();
@@ -757,9 +931,9 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 			});
 			const task = h.session.prompt("/undo");
 			try {
-				await Promise.race([reached, task.then(() => { throw new Error("撤销未等到索引同步"); })]);
+				await Promise.race([reached, task.then(() => { throw new Error("撤销未等到索引同步：" + h.notices.at(-1)?.text); })]);
 				expect((await journal.loadPending()).map((p) => p.state.phase)).toEqual(["CURSOR_COMMITTED"]);
-				await expectBlocked(t, "独立目标");
+				await expectOnlyTargetBlocked(t, "A");
 			} finally { release(); try { await task; } finally { fault.mockRestore(); } }
 			expect(h.runtime().controller.history().locked).toBe(true);
 			const [pending] = await journal.loadPending();
@@ -1026,7 +1200,7 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
-	it("同一批次并行改写同一文件仍暂停，不能当作串行回执", async () => {
+	it("同一批次并行改写同一文件按真实落盘顺序合并为一次可撤销修改", async () => {
 		const t = await setup(backend);
 		try {
 			const h = await t.open();
@@ -1034,7 +1208,9 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 				fauxToolCall("write", { path: "A", content })), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
 			await h.session.prompt("同时修改同一文件");
 			const live = await t.disk("A"); expect(["甲", "乙"]).toContain(live);
-			await refuses(h, "undo", "history_paused"); expect(await t.disk("A")).toBe(live);
+			expect(paths(h)).toEqual(["A"]);
+			await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+			await h.session.prompt("/redo"); expect(await t.disk("A")).toBe(live);
 		} finally { await t.dispose(); }
 	});
 

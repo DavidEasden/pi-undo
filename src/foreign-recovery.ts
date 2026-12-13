@@ -7,7 +7,7 @@ import { fingerprintLeaf } from "./quarantine.ts";
 import { JournalRecovery, type JournalRecoveryDependencies, type JournalRecoveryResult } from "./recovery.ts";
 import { SessionState, type SessionEntry } from "./session-state.ts";
 
-/** 仅由显式 /undo-recover 在 workspace lock 内调用，不切换或改写当前会话。 */
+/** 仅由显式 /undo-recover 在会话和文件范围租约内调用，不切换或改写当前会话。 */
 export async function recoverForeignJournal(
 	pending: PendingJournal,
 	dependencies: JournalRecoveryDependencies,

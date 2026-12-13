@@ -1,0 +1,74 @@
+import { resolve } from "node:path";
+import { createEditToolDefinition, createWriteToolDefinition, type ExtensionAPI, type ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { canonicalJson, checksum } from "./encoding.ts";
+
+type Tool = ReturnType<ExtensionAPI["getAllTools"]>[number];
+type Enter = () => Promise<{ block: true; reason: string } | undefined>;
+type Leave = (isError: boolean) => Promise<void>;
+
+/** Pi 先串行预检，再执行同批工具。把文件租约移到 SDK 真正执行前，不能在预检里等兄弟调用。 */
+export class LocalToolDispatch {
+	private readonly registered = new Map<string, object>();
+	private readonly pending = new Map<string, { key: string; input: string; enter: Enter; leave: Leave }>();
+	private readonly tails = new Map<string, Promise<void>>();
+
+	tools(pi: ExtensionAPI): Tool[] {
+		return (pi.getAllTools?.() ?? []).map((tool) => this.registered.has(tool.name) && this.registered.get(tool.name) === tool.parameters
+			? { ...tool, sourceInfo: { ...tool.sourceInfo, source: "builtin", path: "builtin:" + tool.name } } : tool);
+	}
+
+	install(pi: ExtensionAPI, cwd: string): void {
+		if (!pi.registerTool || !pi.getActiveTools || !pi.getAllTools) return;
+		const active = new Set(pi.getActiveTools());
+		for (const tool of pi.getAllTools()) {
+			if (!active.has(tool.name) || tool.sourceInfo?.source !== "builtin" || tool.sourceInfo.path !== "builtin:" + tool.name) continue;
+			// 不接管用户同名工具，也不激活被禁用的工具。参数对象的独立引用用于辨别之后的同名覆盖。
+			if (tool.name === "write") {
+				const definition = createWriteToolDefinition(cwd), parameters = { ...definition.parameters };
+				pi.registerTool({ ...definition, parameters, execute: (...args) =>
+					this.execute(args[0], args[1], () => definition.execute(...args)) });
+				this.registered.set(tool.name, parameters);
+			} else if (tool.name === "edit") {
+				const definition = createEditToolDefinition(cwd), parameters = { ...definition.parameters };
+				pi.registerTool({ ...definition, parameters, execute: (...args) =>
+					this.execute(args[0], args[1], () => definition.execute(...args)) });
+				this.registered.set(tool.name, parameters);
+			}
+		}
+	}
+
+	defer(event: ToolCallEvent, cwd: string, path: string, enter: Enter, leave: Leave): { block: true; reason: string } | undefined {
+		if (this.pending.has(event.toolCallId)) return { block: true, reason: "pi-undo：重复的工具调用标识" };
+		const key = resolve(cwd, path).normalize("NFC").toUpperCase().normalize("NFC");
+		this.pending.set(event.toolCallId, { key, input: checksum(canonicalJson(event.input)), enter, leave });
+	}
+
+	private async execute<T>(id: string, input: unknown, run: () => Promise<T>): Promise<T> {
+		const task = this.pending.get(id);
+		if (!task) return run(); // 未启用运行时或预检已经保护了混合批次。
+		this.pending.delete(id);
+		const previous = this.tails.get(task.key);
+		let done!: () => void;
+		const tail = new Promise<void>((resolve) => { done = resolve; });
+		this.tails.set(task.key, tail);
+		try {
+			await previous;
+			if (task.input !== checksum(canonicalJson(input))) throw new Error("pi-undo：工具参数在预检后发生变化");
+			const blocked = await task.enter();
+			if (blocked) throw new Error(blocked.reason);
+			let failed = true;
+			try {
+				const result = await run();
+				failed = false;
+				return result;
+			} finally { await task.leave(failed); }
+		} finally {
+			if (this.tails.get(task.key) === tail) this.tails.delete(task.key);
+			done();
+		}
+	}
+
+	cancel(id: string): void { this.pending.delete(id); }
+	clear(): void { this.pending.clear(); }
+	owns(name: string): boolean { return this.registered.has(name); }
+}
