@@ -1,10 +1,12 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { planBashWrite } from "../src/bash-handoff.ts";
+import { fileStamp } from "../src/manual-checkpoint.ts";
 import { checksum } from "../src/encoding.ts";
 import { WorkspaceLock, workspaceLockPath } from "../src/workspace-lock.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
@@ -179,6 +181,53 @@ describe("持久工作区归属边界", () => {
 		const next = await parent.acquireToolFence(undefined, scope);
 		try { expect(await next.finishObservation!()).toBe(true); }
 		finally { await next.release(); }
+	});
+
+	it("跨进程在真实重定向之间交接版本，后退出的前驱不回写版本头，观察目录不保存正文", async () => {
+		const scope = { workspacePaths: [], bashTargets: ["A"], redirects: ["A"] };
+		const owner = await WorkspaceOwnership.open(registry, workspace);
+		const lease = await owner.acquireToolFence(undefined, scope);
+		try {
+			const first = planBashWrite("A", (await fileStamp(workspace, "A", false))!, null, Buffer.from("甲的内容"));
+			const start = await owner.acquirePublication();
+			try { await lease.launchBash!([first]); } finally { await start.release(); }
+			execFileSync("bash", ["-c", "printf 甲的内容 > A"], { cwd: workspace });
+			const script = `
+				import { WorkspaceOwnership } from ${JSON.stringify(new URL("../src/workspace-ownership.ts", import.meta.url).href)};
+				import { planBashWrite } from ${JSON.stringify(new URL("../src/bash-handoff.ts", import.meta.url).href)};
+				import { fileStamp } from ${JSON.stringify(new URL("../src/manual-checkpoint.ts", import.meta.url).href)};
+				import { readFile } from "node:fs/promises";
+				import { execFileSync } from "node:child_process";
+				const owner = await WorkspaceOwnership.open(${JSON.stringify(registry)}, process.cwd());
+				const lease = await owner.acquireToolFence(undefined, ${JSON.stringify(scope)});
+				try {
+					const before = { bytes: await readFile("A"), mode: 0o100644 };
+					const stamp = () => fileStamp(process.cwd(), "A", true);
+					const next = planBashWrite("A", await stamp(), before, Buffer.from("乙的内容"));
+					const start = await owner.acquirePublication();
+					try { await lease.launchBash([next]); } finally { await start.release(); }
+					execFileSync("bash", ["-c", "printf 乙的内容 > A"]);
+					const publish = await owner.acquirePublication();
+					try {
+						let proof;
+						await lease.finishObservation((_, proofs) => { proof = proofs.get("A"); }, new Map([["A", { stamp: await stamp(), mode: before.mode }]]));
+						if (proof.handed || proof.launch.before !== ${JSON.stringify(first.after)}) throw new Error("未衔接前驱");
+						await owner.versions.publishBash([proof.launch]);
+					} finally { await publish.release(); }
+				} finally { await lease.release(); }
+			`;
+			const worker = spawn(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", script], { cwd: workspace });
+			let error = "";
+			worker.stderr.on("data", (data) => { error += data; });
+			expect((await once(worker, "close"))[0], error).toBe(0);
+			const directory = join(registry, "tool-scopes-v1");
+			for (const name of (await readdir(directory)).filter((n) => n.endsWith(".json"))) {
+				expect(await readFile(join(directory, name), "utf8")).not.toMatch(/甲的内容|乙的内容/);
+			}
+			await lease.finishObservation!((_, proofs) => expect(proofs.get("A")).toMatchObject({ handed: true, launch: first }));
+			expect(await owner.versions.head("A")).toMatch(new RegExp("^" + checksum("乙的内容") + ":"));
+		} finally { await lease.release(); }
+		expect(await readdir(join(registry, "tool-scopes-v1"))).toEqual([]);
 	});
 
 	it("已退出进程的共享租约过期后回收其观察凭据，不影响后续 Bash", async () => {

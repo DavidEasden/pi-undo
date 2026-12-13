@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { fsyncDirectory, stageJsonReplacement, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
+import { follows, pairSlots, splitAppends, type BashLaunch, type BashProof, type BashSample, type BashSlot } from "./bash-handoff.ts";
 import { FileVersions } from "./file-versions.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { operationHasUnconfirmedExit } from "./operation-context.ts";
@@ -12,16 +13,18 @@ import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLock, WorkspaceLockError, workspaceLockPath, type WorkspaceLockLease, type WorkspaceLockWait } from "./workspace-lock.ts";
 
 /** 只有纯 Bash 使用共享租约；混合写入仍独占整根，未指定范围时全局互斥。 */
-export type ToolScope = readonly string[] | { readonly workspacePaths: readonly string[]; readonly sibling?: string; readonly bashTargets?: readonly string[] };
+export type ToolScope = readonly string[] | { readonly workspacePaths: readonly string[]; readonly sibling?: string; readonly bashTargets?: readonly string[]; readonly redirects?: readonly string[] };
 
-interface Observation { mine: string[] | null; peers: string[] | null; concurrent: boolean }
+interface Observation { mine: string[] | null; peers: string[] | null; concurrent: boolean; slots?: BashSlot[]; finished?: boolean }
 type Partition = (path: string) => "local" | "foreign" | "ambiguous";
 const shellKey = (root: string, path: string) => fold(resolve(root, path)).split(sep).join("/");
 const combine = (a: string[] | null, b: string[] | null) => a && b && a.length + b.length <= 2048 ? [...new Set([...a, ...b])].sort() : null;
 export interface ToolFence extends WorkspaceLockLease {
 	readonly workspaceWide?: true;
 	/** 共享批次完成现场观察后只核销一次。即使重叠窗口已退出，也不能重新取得独占观察凭据。 */
-	readonly finishObservation?: (classify?: (partition: Partition) => void) => Promise<boolean>;
+	readonly finishObservation?: (classify?: (partition: Partition, proofs: ReadonlyMap<string, BashProof>) => void,
+		verified?: ReadonlyMap<string, BashSample>) => Promise<boolean>;
+	readonly launchBash?: (writes: readonly BashLaunch[], resample?: boolean) => Promise<boolean>;
 }
 /** false 仅协调事务，true 独占全部工具写入，workspace 仅用于复核本工作区的 Bash 变更。 */
 export type MutationFence = boolean | "workspace";
@@ -156,6 +159,9 @@ export class WorkspaceOwnership {
 		const shared = whole && scope.workspacePaths.length === 0 && !publication;
 		// 只用声明做归属排除，绝不缩小租约范围。不能证明真实目录时退回未知范围。
 		const declared = shared && scope.bashTargets && !sibling ? await this.shellTargets(scope.bashTargets) : null;
+		const redirects = declared && whole && scope.redirects && scope.redirects.length <= 32 && declared.length === scope.bashTargets?.length
+			? scope.redirects.map((path) => ({ key: shellKey(this.workspace, path), target: resolve(this.workspace, path) }))
+				.filter((s) => declared.includes(s.key)) : [];
 		let budget = wait && "signal" in wait
 			? { ...wait, deadlineMs: wait.deadlineMs ?? Date.now() + DEFAULT_TOOL_WAIT_MS }
 			: wait ?? { deadlineMs: Date.now() + 30_000, label: "工具写入锁" };
@@ -190,23 +196,29 @@ export class WorkspaceOwnership {
 						const main = await this.scopes.acquire(root + suffix, budget);
 						const held = sibling && sibling !== root ? await couple(main, () => this.scopes.acquire(sibling + suffix, budget)) : main;
 						if (token) {
-							try { await this.startObservation(token, declared, peers); }
+							try { await this.startObservation(token, declared, peers, redirects); }
 							catch (error) { await held.release(); throw error; }
 						}
 						let finished = false;
 						lease = token ? {
 							workspaceWide: true,
-							finishObservation: async (classify) => {
+							launchBash: redirects.length ? async (writes, resample) => {
+								const prior = await this.locks.withLock("tool-writes-v1", () => this.launchOutputs(token, writes, resample));
+								if (!prior) return false;
+								await this.versions.publishBash(prior);
+								return true;
+							} : undefined,
+							finishObservation: async (classify, verified) => {
 								if (finished) return false;
 								finished = true;
-								const record = await this.locks.withLock("tool-writes-v1", () => this.readObservation(token));
+								const { record, proofs } = await this.locks.withLock("tool-writes-v1", () => this.finishOutputs(token, verified));
 								if (!record.concurrent) return true;
 								classify?.((path) => {
 									const key = shellKey(this.workspace, path);
 									const mine = !record.mine || sortedPathOverlaps(record.mine, key);
 									if (!mine) return "foreign";
 									return !record.peers || sortedPathOverlaps(record.peers, key) ? "ambiguous" : "local";
-								});
+								}, proofs);
 								return false;
 							},
 							release: () => this.locks.withLock("tool-writes-v1", async () => {
@@ -259,21 +271,120 @@ export class WorkspaceOwnership {
 		return record;
 	}
 
-	private async startObservation(token: string, mine: string[] | null, peers: Set<string>) {
-		// 只服务于活跃进程，随租约回收，不是持久化版本索引；入口锁内原子替换即可。
-		const save = async (id: string, data: Observation) => {
-			const file = this.observationPath(id);
-			const temp = await stageJsonReplacement(file, { ...data, digest: checksum(canonicalJson([id, data])) }, 0o600, false);
-			try { await rename(temp, file); }
-			catch (error) { await unlink(temp).catch(() => {}); throw error; }
-		};
-		const record: Observation = { mine, peers: [], concurrent: peers.size > 0 };
+	// 只服务于活跃进程，随租约回收，不是持久化版本索引；入口锁内原子替换即可。
+	private async saveObservation(id: string, data: Observation) {
+		const file = this.observationPath(id);
+		const temp = await stageJsonReplacement(file, { ...data, digest: checksum(canonicalJson([id, data])) }, 0o600, false);
+		try { await rename(temp, file); }
+		catch (error) { await unlink(temp).catch(() => {}); throw error; }
+	}
+
+	private async startObservation(token: string, mine: string[] | null, peers: Set<string>, slots: BashSlot[]) {
+		const record: Observation = { mine, peers: [], concurrent: peers.size > 0, slots };
 		for (const id of peers) {
 			const peer = await this.readObservation(id);
 			record.peers = combine(record.peers, peer.mine);
-			await save(id, { mine: peer.mine, peers: combine(peer.peers, mine), concurrent: true });
+			pairSlots(slots, peer.finished ? [] : peer.slots ?? [], peer.mine, id);
+			pairSlots(peer.slots ?? [], slots, mine, token);
+			await this.saveObservation(id, { ...peer, peers: combine(peer.peers, mine), concurrent: true });
 		}
-		await save(token, record);
+		await this.saveObservation(token, record);
+	}
+
+	private async peerSlot(token: string, slot: BashSlot) {
+		const id = slot.peer;
+		if (!id || !/^[a-f0-9-]{36}$/.test(id)) return;
+		const record = await this.readObservation(id).catch((error) => {
+			if (error.code !== "ENOENT") throw error;
+		});
+		const other = record?.slots?.find((s) => s.key === slot.key && s.peer === token);
+		if (record && other && !record.finished) return { other, save: () => this.saveObservation(id, record) };
+	}
+
+	/** 调用者已持发布租约。后继的实际输入就是前驱的输出样本，无需等待前驱脚本退出。 */
+	private async launchOutputs(token: string, writes: readonly BashLaunch[], resample = false) {
+		const record = await this.readObservation(token), prior: BashLaunch[] = [];
+		if (resample) for (const slot of record.slots ?? []) {
+			if (!slot.peer || slot.previous) continue;
+			const first = (await this.peerSlot(token, slot))?.other.launch;
+			if (!first) continue;
+			const observed = writes.find((w) => shellKey(this.workspace, w.path) === slot.key);
+			if (first.append && observed?.append && first.stamp === observed.stamp) continue;
+			if (!observed || first.stamp === observed.stamp || first.after.split(":")[0] !== observed.before.split(":")[0]) return;
+		}
+		for (const write of writes) {
+			const slot = record.slots?.find((s) => s.key === shellKey(this.workspace, write.path));
+			if (!slot || slot.target !== resolve(this.workspace, write.path) || slot.peer === null || slot.launch) continue;
+			if (slot.previous) {
+				if (slot.previous.stamp === write.stamp && slot.previous.head === write.head && write.before === write.head) slot.launch = write;
+				continue;
+			}
+			const peer = await this.peerSlot(token, slot);
+			if (slot.peer && !peer) continue;
+			if (!peer?.other.launch) { slot.launch = write; continue; }
+			const first = peer.other.launch;
+			// 同基线的两次追加可在退出时核对完整后缀；两次覆盖则必须实际见到中间版本。
+			if (first.append && write.append && first.head === write.head && first.stamp === write.stamp &&
+				first.mode === write.mode && first.before.split(":")[0] === write.before.split(":")[0]) {
+				slot.launch = write;
+				slot.appendPeer = first;
+				peer.other.appendPeer = write;
+			} else if (first.head !== write.head || write.mode === null || !follows(first, write.stamp, write.mode) ||
+				first.after.split(":")[0] !== write.before.split(":")[0]) {
+				slot.peer = null; peer.other.peer = null;
+			} else {
+				prior.push({ ...first, path: write.path });
+				peer.other.handed = write.mode;
+				slot.previous = { stamp: write.stamp, head: first.after };
+				slot.launch = { ...write, head: first.after, before: first.after, after: write.after === write.before ? first.after : write.after };
+			}
+			await peer.save();
+		}
+		await this.saveObservation(token, record);
+		return prior;
+	}
+
+	private async finishOutputs(token: string, verified?: ReadonlyMap<string, BashSample>) {
+		const record = await this.readObservation(token), proofs = new Map<string, BashProof>();
+		if (!record.slots?.length) return { record, proofs };
+		for (const slot of record.slots) {
+			const launch = slot.launch;
+			if (!slot.peer || !launch) continue;
+			if (slot.handed !== undefined) {
+				proofs.set(launch.path, { launch, mode: slot.handed, handed: true });
+				continue;
+			}
+			const output = verified?.get(launch.path);
+			if (!output || !follows(launch, output.stamp, output.mode)) continue;
+			const peer = await this.peerSlot(token, slot);
+			if (output.combinedBytes) {
+				if (!slot.appendPeer) continue;
+				const pair = splitAppends(launch, slot.appendPeer, output.combinedBytes);
+				if (!pair) continue;
+				const { last, combined } = pair;
+				if (slot.combined) {
+					if (slot.combined.stamp !== output.stamp || slot.combined.head !== last.after) continue;
+				} else if (slot.previous) {
+					if (!combined || slot.previous.head !== last.before) continue;
+				} else {
+					if (!peer) continue;
+					peer.other.combined = { stamp: output.stamp, head: last.after };
+					await peer.save();
+				}
+				// 两侧都看到最终文件时，仅先结算者发布一次最终版本；每侧仍只持有自己的边。
+				proofs.set(launch.path, { launch: pair.launch, mode: output.mode, handed: !!slot.combined,
+					publish: { ...last, head: slot.previous?.head ?? launch.head }, combined });
+				continue;
+			}
+			if (slot.combined || (!peer && (!slot.previous || slot.appendPeer))) continue;
+			if (peer && (!peer.other.launch || slot.appendPeer)) {
+				peer.other.previous = { stamp: output.stamp, head: launch.after };
+				await peer.save();
+			}
+			proofs.set(launch.path, { launch, mode: output.mode, handed: false });
+		}
+		await this.saveObservation(token, { ...record, finished: true });
+		return { record, proofs };
 	}
 
 	private async clearObservation(token: string) {

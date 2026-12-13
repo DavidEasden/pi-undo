@@ -595,7 +595,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				const change = run.files.get(path), edge = run.versions.get(path);
 				if (!edge || !change?.before || change.before.mode !== change.after.mode ||
 					Math.max(change.before.bytes.length, change.after.bytes.length) > FRAGMENT_BYTES) continue;
-				await ownership.versions.lineage.register({ ...edge, root: originRoot, backend, workspace: ownership.workspace,
+				await ownership.versions.lineage.register({ ...edge, ...(change.append ? { append: true } : {}), root: originRoot, backend, workspace: ownership.workspace,
 					left: settled.before.manifestId, right: settled.after.manifestId });
 			}
 			return settled;
@@ -887,6 +887,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		toolWrites: {
 			enable: () => { writes.enable(); proofEnabled = true; },
+			launchBash: writes.launchBash.bind(writes),
 			before: writes.before.bind(writes), result: writes.result.bind(writes), end: writes.end.bind(writes),
 		},
 		reporter,

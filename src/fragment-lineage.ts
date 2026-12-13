@@ -10,7 +10,7 @@ import { alignedChanges, splitUnits, type TextUnit } from "./text-fragments.ts";
 
 export interface OriginStore { root: string; backend: "files" | "git"; workspace: string }
 export interface OriginWrite extends OriginStore {
-	path: string; before: string; after: string; left: ManifestId; right: ManifestId;
+	path: string; before: string; after: string; left: ManifestId; right: ManifestId; append?: true;
 }
 export type OriginReader = (edge: OriginWrite) => Promise<readonly [FileImage, FileImage] | undefined>;
 
@@ -164,9 +164,11 @@ class Slots {
 	}
 	render(disabled: Set<string>) { return this.cells.flatMap(c => this.visible(c, disabled)); }
 
-	append(owner: string, before: string[], after: string[], disabled: Set<string>) {
+	append(owner: string, before: string[], after: string[], disabled: Set<string>, atEnd = false) {
 		if (!same(this.render(disabled), before)) return false;
-		const ranges = groups(before, after);
+		// 已核验的 >> 只在末尾插入。即使换行符或整行重复，也不必从多种最短编辑中猜位置。
+		const ranges = atEnd && after.length > before.length && before.every((v, i) => v === after[i])
+			? [{ lo: before.length, end: before.length, value: after.slice(before.length) }] : groups(before, after);
 		if (!ranges) return false;
 		const boundary = new Map<number, number>();
 		let offset = 0; boundary.set(0, 0);
@@ -199,7 +201,7 @@ function mergeHistory(writes: Step[], observed: Array<readonly [FileImage, FileI
 	for (const [i, pair] of observed.entries()) {
 		checkOperation();
 		const a = splitUnits(pair[0].bytes, unit), b = splitUnits(pair[1].bytes, unit);
-		if (!a || !b || !slots.append(writes[i]!.after, a, b, new Set(writes[i]!.inactiveBefore))) return;
+		if (!a || !b || !slots.append(writes[i]!.after, a, b, new Set(writes[i]!.inactiveBefore), writes[i]!.append)) return;
 	}
 	if (!Buffer.from(slots.render(previous).join("")).equals(live)) return;
 	const result = Buffer.from(slots.render(disabled).join(""));

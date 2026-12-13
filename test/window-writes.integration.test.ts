@@ -845,8 +845,8 @@ it.each(["同根", "父先", "子先", "子先跨界"])("%s 的两个真实 Bash
 	}
 });
 
-it("并发 Bash 在回执前覆盖共同文件，不丢同批其他文件的回执", async () => {
-	const t = await setup("files");
+it.each(["files", "git"])("%s：并发 Bash 在回执前覆盖共同文件，按真实写入而非退出顺序撤销和重做", async (backend) => {
+	const t = await setup(backend);
 	const ready = join(t.root, "先写完"), done = join(t.root, "后写完");
 	let active: Promise<void> | undefined;
 	try {
@@ -855,13 +855,25 @@ it("并发 Bash 在回执前覆盖共同文件，不丢同批其他文件的回�
 		await vi.waitFor(async () => expect((await lstat(ready)).isFile()).toBe(true), { timeout: 5000 });
 		await call(b, "bash", { command: "printf 二 > 共同 && printf 乙 > B" });
 		await writeFile(done, "结束"); await active;
-		expect([paths(a), paths(b)]).toEqual([["A"], ["B"]]);
-		await a.session.prompt("/undo"); await b.session.prompt("/undo");
-		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["0", "0", "二"]);
+		expect([paths(a), paths(b)]).toEqual([["A", "共同"], ["B", "共同"]]);
+		const version = (h: SdkHarness) => h.runtime().controller.listCheckpoints().at(-1)?.writeVersions?.find((v) => v.path === "共同");
+		expect(version(a)?.after).toBe(version(b)?.before);
+		await refuses(a, "undo", "write_conflict");
+		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["甲", "乙", "二"]);
+		const file = a.session.sessionFile!; await t.close(a);
+		const again = await t.open(t.workspace, file);
+		await b.session.prompt("/undo");
+		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["甲", "0", "一"]);
+		await again.session.prompt("/undo");
+		await expect(t.disk("共同")).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await t.disk("A")).toBe("0");
+		await again.session.prompt("/redo"); expect(await t.disk("共同")).toBe("一");
+		await b.session.prompt("/redo");
+		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["甲", "乙", "二"]);
 	} finally { await writeFile(done, "结束"); await active?.catch(() => {}); await t.dispose(); }
 });
 
-it.each(["files", "git"])("%s：并发 Bash 部分交叉只排除共同文件，先退出的版本可在重启后撤销", async (backend) => {
+it.each(["files", "git"])("%s：并发 Bash 在另一窗口预检期间写入，迟启动的窗口以实际输入为基线", async (backend) => {
 	const t = await setup(backend);
 	let entered!: () => void, release!: () => void;
 	const ready = new Promise<void>((ok) => { entered = ok; }), gate = new Promise<void>((ok) => { release = ok; });
@@ -873,14 +885,17 @@ it.each(["files", "git"])("%s：并发 Bash 部分交叉只排除共同文件，
 		active = call(a, "bash", { command: "printf 甲 > A && printf 一 > 共同" });
 		await Promise.race([ready, active.then(() => { throw new Error("未进入 Bash"); })]);
 		await call(b, "bash", { command: "printf 乙 > B && printf 二 > 共同" });
-		expect(paths(b)).toEqual(["B"]);
+		expect(paths(b)).toEqual(["B", "共同"]);
 		release(); await active;
-		expect(paths(a)).toEqual(["A"]);
+		expect(paths(a)).toEqual(["A", "共同"]);
 		const file = b.session.sessionFile!; await t.close(b);
 		const again = await t.open(t.workspace, file);
-		await again.session.prompt("/undo"); await a.session.prompt("/undo");
-		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["0", "0", "一"]);
-		await a.session.prompt("/redo"); await again.session.prompt("/redo");
+		await refuses(again, "undo", "write_conflict");
+		await a.session.prompt("/undo");
+		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["0", "乙", "二"]);
+		await again.session.prompt("/undo");
+		await expect(t.disk("共同")).rejects.toMatchObject({ code: "ENOENT" });
+		await again.session.prompt("/redo"); await a.session.prompt("/redo");
 		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["甲", "乙", "一"]);
 	} finally { release(); await Promise.allSettled([active]); await t.dispose(); }
 });
@@ -903,12 +918,141 @@ it("并发 Bash 写同一文件，即使字节回到老版本，老检查点也�
 		expect(await t.disk("A")).toBe("乙");
 		release(); await active;
 		for (const h of [a, b]) {
-			expect(paths(h)).toEqual([]);
+			expect(paths(h)).toEqual(["A"]);
 			expect(h.runtime().controller.manualPreview!()).toBeUndefined();
 		}
-		await refuses(original, "undo", "write_conflict");
+		const originalHead = original.runtime().controller.listCheckpoints().at(-1)!.writeVersions![0]!.after;
+		expect(a.runtime().controller.listCheckpoints().at(-1)!.writeVersions![0]!.after).not.toBe(originalHead);
+		await original.session.prompt("/undo");
+		expect(original.notices.at(-1)?.text).toContain("ok files:0");
 		expect(await t.disk("A")).toBe("原版本");
+		await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("乙");
+		await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
 	} finally { release(); await Promise.allSettled([active]); await t.dispose(); }
+});
+
+it("同文件交接后被外部换入同字节文件，不能由最后写入者撤销", async () => {
+	const t = await setup("files");
+	const ready = join(t.root, "先写"), done = join(t.root, "返回");
+	let active: Promise<void> | undefined;
+	try {
+		const a = await t.open(), b = await t.open(t.workspace, undefined, (pi) => pi.on("tool_result", async (event) => {
+			if (event.toolName !== "bash") return;
+			await writeFile(join(t.root, "替换"), "乙");
+			await rename(join(t.root, "替换"), join(t.workspace, "A"));
+		}));
+		active = call(a, "bash", { command: `printf 甲 > A && touch '${ready}' && while [ ! -f '${done}' ]; do sleep 0.05; done` });
+		await vi.waitFor(async () => expect((await lstat(ready)).isFile()).toBe(true), { timeout: 5_000 });
+		await call(b, "bash", { command: "printf 乙 > A && printf 独立 > B" });
+		await writeFile(done, "结束"); await active;
+		expect(paths(b)).toEqual(["B"]);
+		await b.session.prompt("/undo");
+		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["乙", "0"]);
+	} finally { await writeFile(done, "结束"); await active?.catch(() => {}); await t.dispose(); }
+});
+
+it("两个窗口同时提交单条重定向，以实际磁盘顺序建立两条相邻版本", async () => {
+	const t = await setup("files");
+	try {
+		const a = await t.open(), b = await t.open();
+		await Promise.all([call(a, "bash", { command: "printf 甲 > A" }), call(b, "bash", { command: "printf 乙 > A" })]);
+		const final = await t.disk("A");
+		const [first, last, middle] = final === "乙" ? [a, b, "甲"] as const : [b, a, "乙"] as const;
+		expect([paths(first), paths(last)], JSON.stringify([a.notices, b.notices])).toEqual([["A"], ["A"]]);
+		await last.session.prompt("/undo"); expect(await t.disk("A")).toBe(middle);
+		await first.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+		await first.session.prompt("/redo"); await last.session.prompt("/redo"); expect(await t.disk("A")).toBe(final);
+	} finally { await t.dispose(); }
+});
+
+it.each(["普通", "嵌套"])("%s Bash 交错追加，撤销前一段保留后一段，重启后仍可重做", async (kind) => {
+	const t = await setup("files");
+	const ready = join(t.root, "已经追加"), done = join(t.root, "返回");
+	let active: Promise<void> | undefined;
+	try {
+		const a = await t.open(), b = await t.open(t.workspace, undefined, undefined, kind === "嵌套" ? ["codemode"] : []);
+		await writeFile(join(t.workspace, "A"), "初始\n");
+		active = call(a, "bash", { command: `echo 甲 >> A && touch '${ready}' && while [ ! -f '${done}' ]; do sleep 0.05; done` });
+		await vi.waitFor(async () => expect((await lstat(ready)).isFile()).toBe(true), { timeout: 5_000 });
+		if (kind === "嵌套") await call(b, "codemode", { code: 'return await tools.bash({ command: "echo 乙 >> ./A" })' });
+		else await call(b, "bash", { command: "echo 乙 >> A" });
+		expect(await t.disk("A")).toBe("初始\n甲\n乙\n");
+		await writeFile(done, "结束"); await active;
+		for (const h of [a, b]) {
+			expect(paths(h)).toEqual(["A"]);
+			expect(h.notices.some((n) => /待确认|undo-checkpoint/.test(n.text))).toBe(false);
+		}
+		await a.session.prompt("/undo"); expect(await t.disk("A"), JSON.stringify(a.notices)).toBe("初始\n乙\n");
+		const file = a.session.sessionFile!; await t.close(a);
+		const again = await t.open(t.workspace, file);
+		await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("初始\n");
+		await again.session.prompt("/redo"); expect(await t.disk("A")).toBe("初始\n甲\n");
+		await b.session.prompt("/redo"); expect(await t.disk("A")).toBe("初始\n甲\n乙\n");
+	} finally { await writeFile(done, "结束"); await active?.catch(() => {}); await t.dispose(); }
+});
+
+it.each(["先写先退", "后写先退", "分开结算", "相同后缀", "夹入第三段"])("两条 Bash 均启动后才追加，只接受唯一顺序：%s", async (kind) => {
+	const t = await setup("files");
+	const mark = (name: string) => join(t.root, name);
+	const signal = (name: string) => writeFile(mark(name), "继续");
+	const wait = (name: string) => "while [ ! -f '" + mark(name) + "' ]; do sleep 0.02; done";
+	const script = (id: string, value: string) => ["touch '" + mark(id) + "'", wait("写" + id),
+		"printf " + value + " >> A", wait("退" + id)].join(" && ");
+	let left: Promise<void> | undefined, right: Promise<void> | undefined;
+	try {
+		const a = await t.open(), b = await t.open();
+		const suffix = kind === "相同后缀" ? "甲" : "乙乙";
+		left = call(a, "bash", { command: script("甲", "甲") });
+		right = call(b, "bash", { command: script("乙", suffix) });
+		for (const id of ["甲", "乙"]) await vi.waitFor(async () => expect((await lstat(mark(id))).isFile()).toBe(true), { timeout: 5_000 });
+		await signal("写甲");
+		await vi.waitFor(async () => expect(await t.disk("A")).toBe("0甲"));
+		if (kind === "分开结算") { await signal("退甲"); await left; }
+		if (kind === "夹入第三段") await writeFile(join(t.workspace, "A"), "0甲外");
+		await signal("写乙");
+		const final = (kind === "夹入第三段" ? "0甲外" : "0甲") + suffix;
+		await vi.waitFor(async () => expect(await t.disk("A")).toBe(final));
+		if (kind === "先写先退") { await signal("退甲"); await left; }
+		await signal("退乙"); await right;
+		await signal("退甲"); await left;
+		if (kind === "相同后缀" || kind === "夹入第三段") {
+			expect([paths(a), paths(b)]).toEqual([[], []]);
+			await a.session.prompt("/undo"); await b.session.prompt("/undo"); expect(await t.disk("A")).toBe(final);
+			return;
+		}
+		expect([paths(a), paths(b)], JSON.stringify([a.notices, b.notices])).toEqual([["A"], ["A"]]);
+		await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("0乙乙");
+		await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+		await b.session.prompt("/redo"); expect(await t.disk("A")).toBe("0乙乙");
+		await a.session.prompt("/redo"); expect(await t.disk("A")).toBe(final);
+	} finally {
+		await Promise.all(["写甲", "写乙", "退甲", "退乙"].map(signal));
+		await Promise.allSettled([left, right]); await t.dispose();
+	}
+});
+
+it.each(["未知脚本", "换入相同内容", "未观测到中间版本"])("并发 Bash 无法证明交接时不认领：%s", async (kind) => {
+	const t = await setup("files");
+	const ready = join(t.root, "已启动"), done = join(t.root, "继续");
+	let active: Promise<void> | undefined;
+	try {
+		const a = await t.open(), b = await t.open();
+		const wait = `touch '${ready}' && while [ ! -f '${done}' ]; do sleep 0.05; done`;
+		active = call(a, "bash", { command: kind === "未观测到中间版本" ? wait + " && printf 甲 > A" : "printf 甲 > A && " + wait });
+		await vi.waitFor(async () => expect((await lstat(ready)).isFile()).toBe(true), { timeout: 5_000 });
+		if (kind === "换入相同内容") {
+			await writeFile(join(t.root, "替换"), "甲");
+			await rename(join(t.root, "替换"), join(t.workspace, "A"));
+		}
+		await call(b, "bash", { command: kind === "未知脚本" ? 'p=A; printf 乙 > "$p"' : "printf 乙 > A" });
+		await writeFile(done, "结束"); await active;
+		for (const h of [a, b]) {
+			expect(paths(h), JSON.stringify(h.notices)).toEqual([]);
+			expect(h.runtime().controller.manualPreview!()).toBeUndefined();
+			await h.session.prompt("/undo");
+		}
+		expect(await t.disk("A")).toBe(kind === "未观测到中间版本" ? "甲" : "乙");
+	} finally { await writeFile(done, "结束"); await active?.catch(() => {}); await t.dispose(); }
 });
 
 it.each([false, true])("父目录 Bash 仍保护子项目的写工具：自动继续或由 Esc 取消，模型断流不占锁；取消=%s", async (cancel) => {

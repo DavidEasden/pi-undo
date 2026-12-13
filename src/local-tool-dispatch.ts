@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { createEditToolDefinition, createWriteToolDefinition, type ExtensionAPI, type ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, createEditToolDefinition, createWriteToolDefinition, type ExtensionAPI, type ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { canonicalJson, checksum } from "./encoding.ts";
 
 type Tool = ReturnType<ExtensionAPI["getAllTools"]>[number];
@@ -17,13 +17,23 @@ export class LocalToolDispatch {
 			? { ...tool, sourceInfo: { ...tool.sourceInfo, source: "builtin", path: "builtin:" + tool.name } } : tool);
 	}
 
-	install(pi: ExtensionAPI, cwd: string): void {
+	install(pi: ExtensionAPI, cwd: string, launch?: (id: string, input: unknown) => Promise<void>): void {
 		if (!pi.registerTool || !pi.getActiveTools || !pi.getAllTools) return;
 		const active = new Set(pi.getActiveTools());
 		for (const tool of pi.getAllTools()) {
 			if (!active.has(tool.name) || tool.sourceInfo?.source !== "builtin" || tool.sourceInfo.path !== "builtin:" + tool.name) continue;
 			// 不接管用户同名工具，也不激活被禁用的工具。参数对象的独立引用用于辨别之后的同名覆盖。
-			if (tool.name === "write") {
+			if (tool.name === "bash" && launch && pi.getSettings && process.env.PI_UNDO_BASH_REVIEW !== "1") {
+				// 沿用 SDK 的完整执行路径，不拆命令、不改输入。自定义 Shell 或前缀不接管。
+				const settings = pi.getSettings();
+				if (settings.shellPath || settings.shellCommandPrefix) continue;
+				const definition = createBashToolDefinition(cwd), parameters = { ...definition.parameters };
+				pi.registerTool({ ...definition, parameters, execute: async (...args) => {
+					await launch(args[0], args[1]);
+					return definition.execute(...args);
+				} });
+				this.registered.set(tool.name, parameters);
+			} else if (tool.name === "write") {
 				const definition = createWriteToolDefinition(cwd), parameters = { ...definition.parameters };
 				pi.registerTool({ ...definition, parameters, execute: (...args) =>
 					this.execute(args[0], args[1], () => definition.execute(...args)) });

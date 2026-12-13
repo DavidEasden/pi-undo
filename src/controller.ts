@@ -991,6 +991,15 @@ export class UndoControllerImpl implements UndoController {
 							reconciledVersions = review.versions;
 							changedPaths = review.versions.map((v) => v.path);
 							draft = review.draft;
+							// 其他脚本输出仍按现场复核；交接的版本可能已被后继覆盖，需按独立回执修正两侧快照。
+							if (toolWrites.handoffs?.size) {
+								const proven = await this.dependencies.settleToolWrites!(staged.before, after,
+									{ ...toolWrites, files: toolWrites.handoffs, failure: undefined, opaque: false });
+								checkpointBefore = proven.before; after = proven.after;
+								reconciledVersions = [...review.versions, ...proven.changedPaths.map((p) => toolWrites.versions.get(p)!)]
+									.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+								changedPaths = reconciledVersions.map((v) => v.path);
+							}
 						}
 					}
 				}

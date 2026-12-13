@@ -30,7 +30,7 @@ function kind(tool?: Tool): Kind {
 	return "unknown";
 }
 
-export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: readonly Call[]) {
+export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: readonly Call[], observeBash = false) {
 	const registry = new Map(tools.map((tool) => [tool.name, tool]));
 	const tool = registry.get(event.toolName), role = kind(tool);
 	if (role === "read") return { skip: true } as const;
@@ -47,7 +47,9 @@ export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: 
 	if (role === "local" && event.parentToolCallId && typeof path === "string") return { builtin: true, scope: [path] };
 	// 内置 Bash 按启动工作区协调，不从脚本推断读写范围。嵌套调用不属于外层消息的工具列表。
 	if (role === "shell" && (event.parentToolCallId || !batch.length)) {
-		return { builtin: true, scope: { workspacePaths: [] } };
+		const outputs = observeBash && event.toolName === "bash" ? bashOutputs(event.input.command) : undefined;
+		return { builtin: true, scope: { workspacePaths: [], bashTargets: outputs?.map((o) => o.path),
+			redirects: outputs?.filter((o) => o.bytes).map((o) => o.path) } };
 	}
 	if (!event.parentToolCallId && call && (role === "shell" || (role === "local" && call.arguments.path === path))) {
 		const paths: string[] = [];
@@ -62,7 +64,9 @@ export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: 
 		const commands = writers.map((writer) => bashOutputs(writer.arguments.command));
 		const bashTargets = !paths.length && event.toolName === "bash" && event.input.command === call.arguments.command && commands.every((outputs) => outputs !== undefined)
 			? commands.flatMap((outputs) => outputs.map(({ path }) => path)) : undefined;
-		return { builtin: true, scope: { workspacePaths: paths, bashTargets } };
+		const redirects = observeBash && bashTargets && commands.length === 1
+			? commands[0]?.filter((o) => o.bytes).map((o) => o.path) : undefined;
+		return { builtin: true, scope: { workspacePaths: paths, bashTargets, redirects } };
 	}
 	return { builtin: builtin(tool), scope: undefined };
 }

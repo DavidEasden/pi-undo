@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fsyncDirectory, stageJsonReplacement } from "./atomic-fs.ts";
+import type { BashLaunch } from "./bash-handoff.ts";
 import { canonicalJson, checksum, validWriteToken } from "./encoding.ts";
 import type { PathVersion } from "./model.ts";
 import { canSyncVersionShards, syncVersionShards } from "./native-sync.ts";
@@ -144,6 +145,14 @@ export class FileVersions {
 		await this.visit([{ path }], (_, value) => { head = value; return undefined; },
 			{ readOnly: true, allowMissingDirectory: true });
 		return head;
+	}
+
+	/** 只有看到真实输出后才发布启动时预留的版本。后退出的前驱不得再次推进版本头。 */
+	async publishBash(writes: readonly BashLaunch[]) {
+		await this.visit(writes, (write, head) => {
+			if ((head ?? null) !== write.head || !validWriteToken(write.after)) throw new Error("Bash 写入版本已变化");
+			return write.after;
+		});
 	}
 
 	async record(writes: readonly { path: string; before: FileImage | null; after: FileImage; collapse?: PathVersion }[]): Promise<Map<string, PathVersion>> {

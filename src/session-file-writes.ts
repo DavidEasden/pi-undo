@@ -1,6 +1,8 @@
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { createEditTool, createWriteTool, type EditToolInput, type ToolCallEvent, type ToolResultEvent, type WriteToolInput } from "@earendil-works/pi-coding-agent";
 
+import { planBashWrite, type BashLaunch, type BashProof, type BashSample } from "./bash-handoff.ts";
 import { prepareBashOutputs, verifyBashOutput, type BashOutput } from "./bash-outputs.ts";
 import { canonicalJson, checksum, standaloneRootChanges } from "./encoding.ts";
 import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
@@ -9,13 +11,14 @@ import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import { fileStamp } from "./manual-checkpoint.ts";
 import type { RootDiscovery, SiblingCheckout } from "./root-discovery.ts";
 import { SiblingWrites, type SiblingHistory, type SiblingMerge, type SiblingWindow } from "./sibling-worktree.ts";
+import { FRAGMENT_BYTES } from "./text-fragments.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { allCompleted, configuredTimeout } from "./operation-context.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
 import type { ToolFence, ToolScope, WorkspaceOwnership } from "./workspace-ownership.ts";
 
 export interface FileImage { readonly bytes: Buffer; readonly mode: number }
-export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage }
+export interface ToolWrite { readonly before: FileImage | null; readonly after: FileImage; readonly append?: true; readonly stamp?: string }
 export interface MergeReceipt { readonly base: string; readonly stamp: string }
 export interface OpaqueWitness { readonly before: ManifestId; readonly after: ManifestId; readonly head: string; readonly interrupted: boolean; readonly preceding?: string; readonly merge?: MergeReceipt; readonly confirmedStamp?: string }
 export interface RunWrites {
@@ -24,6 +27,8 @@ export interface RunWrites {
 	/** 栅栏内曾增删的独立子根（排序）。整轮不认领与其重叠的路径，但仍使已有版本头失效。 */
 	manualExcludedRoots?: readonly string[];
 	incompleteWitnesses?: boolean;
+	/** 即使轮前、轮后快照都不是本次写入版本，也需单独物化已核验的交接。 */
+	handoffs?: Map<string, ToolWrite>;
 	readonly files: Map<string, ToolWrite>;
 	readonly versions: Map<string, PathVersion>;
 	/** 多目录批次已取完现场证据；刷盘和释放跨窗口栅栏都完成后才可发布检查点。 */
@@ -56,6 +61,7 @@ function manualCandidates(run: RunWrites, unknown: ReadonlySet<string>): Set<str
 	return candidates;
 }
 
+interface BashImage { before: FileImage | null; bytes: Buffer; append: boolean }
 interface Call {
 	readonly run: RunWrites; lease?: ToolFence; unproven?: boolean; optimistic?: boolean; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer;
 	sibling?: SiblingWrites; stamp?: string; beforeStamp?: string; window?: SiblingWindow; outputs?: BashOutput[]; observedTool?: string;
@@ -80,6 +86,7 @@ export class SessionFileWrites {
 	private unknownPaths = new Set<string>();
 	private autoObserve = false;
 	private bashReceipts: Map<string, { before: string; after: string } | null> | null = new Map();
+	private bashWrites = new Map<string, BashImage>();
 	private mergeShell?: { id: string; input: string; succeeded?: boolean; source?: SiblingMerge };
 	private sibling?: SiblingWrites;
 	private resumeSibling?: Promise<void>;
@@ -344,6 +351,37 @@ export class SessionFileWrites {
 		}
 	}
 
+	/** Pi 完成全部预检后才真正启动 Bash。此时重新读文件，避免把等待预检期间别人的版本当成本轮输入。 */
+	async launchBash(id: string, input: unknown) {
+		const call = this.calls.get(id);
+		if (!call?.outputs || this.calls.size !== 1 || !this.bashReceipts || call.input !== checksum(canonicalJson(input))) return;
+		const held = await this.fence;
+		if (!held?.launchBash) return;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			// 如果两边恰好一起启动，给首次重定向一次采样间隔；期间不持任何发布锁。
+			if (attempt) { this.bashWrites.clear(); await delay(25); }
+			const publication = await this.ownership.acquirePublication();
+			try {
+				const launches: BashLaunch[] = [];
+				for (const [i, output] of call.outputs.entries()) {
+					if (!output.redirect || !output.bytes) continue;
+					const { path } = output;
+					const candidate: Call = { run: call.run, optimistic: true };
+					const before = await this.observe(path, candidate, BYTE_LIMIT - FRAGMENT_BYTES).catch(() => undefined);
+					if (before === undefined || candidate.aliased) continue;
+					const stamp = candidate.stamp ?? await fileStamp(this.ownership.workspace, path, false);
+					if (!stamp) continue;
+					const bytes = output.append ? Buffer.concat([before?.bytes ?? Buffer.alloc(0), output.append]) : output.bytes;
+					const head = await this.ownership.versions.head(path);
+					launches.push(planBashWrite(path, stamp, before, bytes, head, output.append));
+					call.outputs[i] = { ...output, bytes };
+					this.bashWrites.set(path, { before, bytes, append: !!output.append });
+				}
+				if (await held.launchBash(launches, attempt === 0)) return;
+			} finally { await publication.release(); }
+		}
+	}
+
 	async result(event: Pick<ToolResultEvent, "toolCallId" | "toolName" | "input" | "isError">): Promise<void> {
 		const call = this.calls.get(event.toolCallId) ?? this.nested.get(event.toolCallId);
 		if (call === undefined) return;
@@ -439,6 +477,7 @@ export class SessionFileWrites {
 		this.fence = undefined;
 		const batch = this.batch, opaque = this.opaqueRuns, baseline = this.opaqueBefore, unknown = this.unknownPaths;
 		const mergeShell = this.mergeShell; this.mergeShell = undefined;
+		const bashWrites = this.bashWrites; this.bashWrites = new Map();
 		const bashReceipts = this.bashReceipts; this.bashReceipts = new Map();
 		let autoObserve = this.autoObserve && bashReceipts !== null; this.autoObserve = false;
 		this.batch = []; this.opaqueRuns = new Map(); this.opaqueBefore = undefined; this.unknownPaths = new Set();
@@ -455,6 +494,7 @@ export class SessionFileWrites {
 			return;
 		}
 		try {
+			const previousFailure = run?.failure;
 			let observation: { before: ManifestId; after: ManifestId } | undefined;
 			let mergeReceipts: ReadonlyMap<string, MergeReceipt> | undefined;
 			if (baseline !== undefined) {
@@ -486,25 +526,51 @@ export class SessionFileWrites {
 					}
 				} catch { for (const run of opaque.keys()) fail(run, new WriteProofError("opaque_capture_failed")); }
 			}
-			if (unknown.size) {
-				// 先剔除其他窗口的目标，不能让后退出的 Bash 再次作废已经发布的版本头。
+			if (unknown.size || bashWrites.size) {
+				// 即使两次写入的净差异为零，后继仍应记录它实际覆盖的前驱版本。
 				const shared = (await lease)?.finishObservation;
 				const ambiguous = new Set<string>();
-				// 记录交集而非按窗口整体否决；跨窗口互相可见的差异不能发布两次。
-				if (shared) await shared((partition) => {
-					for (const path of unknown) {
-						const role = partition(path);
-						if (role === "foreign") unknown.delete(path);
-						else if (role === "ambiguous") ambiguous.add(path);
-					}
-				});
 				const owner = run && opaque.has(run) && run.failure?.code === "unattributed_paths" ? run : undefined;
-				const candidates = owner && observation ? manualCandidates(owner, unknown) : undefined;
-				// 共享 Bash 可以同时触及父子根中的同一物理分片；只在索引读改写期间互斥。
 				const publication = shared ? await this.ownership.acquirePublication() : undefined;
-				let heads;
-				try { heads = await this.ownership.versions.invalidate([...unknown], candidates); }
-				finally { await publication?.release(); }
+				let heads, candidates;
+				try {
+					const verified = new Map<string, BashSample>();
+					if (run && bashReceipts) for (const [path, write] of bashWrites) {
+						const receipt = bashReceipts.get(path);
+						if (!receipt && !write.append) continue;
+						const check: Call = { run, optimistic: true };
+						const maxBytes = write.bytes.length + (write.append ? FRAGMENT_BYTES : 0);
+						const live = await this.observe(path, check, BYTE_LIMIT - maxBytes).catch(() => undefined);
+						if (!live || !check.stamp) continue;
+						if (live.bytes.equals(write.bytes) && check.stamp === receipt?.after) verified.set(path, { stamp: check.stamp, mode: live.mode });
+						else if (write.append && live.bytes.length > write.bytes.length) {
+							verified.set(path, { stamp: check.stamp, mode: live.mode, combinedBytes: live.bytes });
+						}
+					}
+					const publish: BashLaunch[] = [];
+					if (shared) await shared((partition, proofs) => {
+						for (const path of unknown) {
+							const role = partition(path);
+							if (role === "foreign") unknown.delete(path);
+							else if (role === "ambiguous") ambiguous.add(path);
+						}
+						for (const [path, proof] of proofs) {
+							// 已交给后继的版本即使前驱后来失败也不能作废；失败的脚本本身不获撤销权。
+							if (proof.handed) unknown.delete(path);
+							const write = bashWrites.get(path);
+							if (!write || !run || !bashReceipts || !observation || !opaque.has(run)) continue;
+							if (!proof.handed) publish.push(proof.publish ?? proof.launch);
+							unknown.delete(path);
+							const image = proof.combined ? { before: { mode: proof.mode, bytes: proof.combined.before },
+								bytes: proof.combined.after, append: true } : write;
+							this.retainBashWrite(run, image, proof, verified.get(path)?.stamp);
+						}
+					}, verified);
+					await this.ownership.versions.publishBash(publish);
+					if (!unknown.size && owner && !previousFailure) owner.failure = undefined;
+					candidates = owner && observation ? manualCandidates(owner, unknown) : undefined;
+					heads = await this.ownership.versions.invalidate([...unknown], candidates);
+				} finally { await publication?.release(); }
 				const stamps = new Map<string, string>();
 				if (autoObserve) for (const path of heads.keys()) {
 					if (bashReceipts?.has(path)) continue;
@@ -549,6 +615,26 @@ export class SessionFileWrites {
 		}
 	}
 
+	private retainBashWrite(run: RunWrites, write: BashImage, proof: BashProof, stamp?: string) {
+		const { path, before, after } = proof.launch;
+		const old = run.versions.get(path), previous = run.files.get(path);
+		const size = (write.before?.bytes.length ?? 0) + write.bytes.length;
+		if (this.retained + size > BYTE_LIMIT || run.witnesses?.has(path) ||
+			(old && (old.after !== before || !previous || !sameImage(previous.after, write.before)))) {
+			run.handoffs?.delete(path);
+			run.files.delete(path);
+			return;
+		}
+		this.retained += size;
+		const image: ToolWrite = { before: previous ? previous.before : write.before,
+			stamp: proof.publish ? (proof.combined ? stamp : undefined) : proof.handed ? undefined : stamp,
+			after: { bytes: write.bytes, mode: proof.mode }, ...(write.append && (!previous || previous.append) ? { append: true } : {}) };
+		// 保持在常规回执中，便于同轮后续 write/edit 继续衔接；仅复核不明差异时才分离。
+		run.files.set(path, image);
+		(run.handoffs ??= new Map()).set(path, image);
+		run.versions.set(path, { path, before: old?.before ?? before, after });
+	}
+
 	private async recordBatch(batch: typeof this.batch): Promise<void> {
 		// 外层工具未结束时，串行子调用的回执会积在同一批。版本索引按路径返回结果；
 		// 遇到重复路径就先发布前一段，不能拿最后一次写入的版本头核验所有回执。
@@ -581,6 +667,19 @@ export class SessionFileWrites {
 		// agent_settled 保证执行已结束，收走嵌套调用因拦截而缺失的生命周期末端。
 		for (const id of [...this.calls.keys(), ...this.nested.keys()]) await this.end(id).catch(() => { if (run) fail(run, new WriteProofError("version_record_failed")); });
 		await this.resumeSibling;
+		if (run?.handoffs) for (const path of run.handoffs.keys()) {
+			const write = run.files.get(path);
+			if (!write || run.witnesses?.has(path)) { run.handoffs.delete(path); continue; }
+			// 最终输出被外部同字节替换时，内容摘要不足以证明归属。已交给下一版本的前驱不比对现场。
+			if (write.stamp && await fileStamp(this.ownership.workspace, path, true) !== write.stamp &&
+				await this.ownership.versions.head(path) === run.versions.get(path)?.after) {
+				const live = await this.observe(path, { run }, BYTE_LIMIT - write.after.bytes.length).catch(() => undefined);
+				if (live && sameImage(live, write.after)) {
+					run.files.delete(path); run.handoffs.delete(path); continue;
+				}
+			}
+			if (run.failure) { run.handoffs.set(path, write); run.files.delete(path); }
+		}
 		this.run = undefined;
 		this.resumeSibling = undefined;
 		this.runSiblingRoots = undefined;

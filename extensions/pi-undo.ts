@@ -27,6 +27,7 @@ export interface PiUndoRuntime {
 	readonly diffSource?: DiffSource;
 	readonly toolWrites?: {
 		enable(): void;
+		launchBash?(id: string, input: unknown): Promise<void>;
 		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal, onWait?: (pid: number, detail?: string) => void, scope?: ToolScope, batchId?: string): Promise<{ block: true; reason: string } | undefined>;
 		result(event: Pick<ToolResultEvent, "toolCallId" | "toolName" | "input" | "isError">): Promise<void>;
 		end(id: string): Promise<void>;
@@ -125,7 +126,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				runtime = next;
 				retryRecovery = false;
 				next.toolWrites?.enable();
-				if (next.toolWrites) local.install(pi, context.cwd);
+				if (next.toolWrites) local.install(pi, context.cwd, next.toolWrites.launchBash
+					? async (id, input) => runtime?.toolWrites?.launchBash?.(id, input) : undefined);
 				await next.controller.recover();
 				const history = next.controller.history();
 				if (history.locked) {
@@ -580,7 +582,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			const leaf = context.sessionManager.getLeafEntry?.();
 			const batch = leaf?.type === "message" && leaf.message.role === "assistant"
 				? leaf.message.content.filter((c) => c.type === "toolCall") : [];
-			const policy = toolPolicy(local.tools(pi), event, batch);
+			const policy = toolPolicy(local.tools(pi), event, batch, local.owns("bash"));
 			if ("skip" in policy) return;
 			if (!observer) return { block: true, reason: "pi-undo：尚未安全完成恢复，请稍后运行 /undo-recover。" };
 			if ("block" in policy) return policy;

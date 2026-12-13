@@ -3,19 +3,20 @@ import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
 import { fileStamp } from "./manual-checkpoint.ts";
 import { rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkParents } from "./path-safety.ts";
+import { FRAGMENT_BYTES } from "./text-fragments.ts";
 
 // 只接受可以逐字验证输出的完整语句，不执行脚本、不展开变量，也不据此缩小工具锁范围。
 const word = String.raw`('[^';&\n]*'|"[^"$\x60\\;&\n]*"|[\p{L}\p{N}\p{M}_+.,/:%=-]+)`;
-const redirect = new RegExp(`^(printf|echo)[ \\t]+${word}(?:[ \\t]+${word})?[ \\t]*>[ \\t]*${word}$`, "u");
+const redirect = new RegExp(`^(printf|echo)[ \\t]+${word}(?:[ \\t]+${word})?[ \\t]*(>>?)[ \\t]*${word}$`, "u");
 const remove = new RegExp(`^rm[ \\t]+(?:--[ \\t]+)?${word}$`, "u");
 const literal = (value: string) => /^["']/.test(value) ? value.slice(1, -1) : value;
 
-function output(statement: string): { path: string; bytes: Buffer | null } | undefined {
+function output(statement: string): { path: string; bytes: Buffer | null; append?: boolean } | undefined {
 	const deletion = remove.exec(statement);
 	if (deletion) return { path: literal(deletion[1]!), bytes: null };
 	const match = redirect.exec(statement);
 	if (!match) return;
-	const [, tool, format, argument, target] = match;
+	const [, tool, format, argument, direction, target] = match;
 	const text = literal(format!);
 	let value: string;
 	if (text.startsWith("-")) return;
@@ -29,10 +30,10 @@ function output(statement: string): { path: string; bytes: Buffer | null } | und
 		if (text.includes("%") || /\\(?!n)/.test(text)) return;
 		value = text.replaceAll("\\n", "\n");
 	}
-	return { path: literal(target!), bytes: Buffer.from(value) };
+	return { path: literal(target!), bytes: Buffer.from(value), append: direction === ">>" };
 }
 
-export interface BashOutput { readonly path: string; readonly bytes: Buffer | null; readonly before: string }
+export interface BashOutput { readonly path: string; readonly bytes: Buffer | null; readonly before: string; readonly append?: Buffer; readonly redirect?: boolean }
 
 // 完整匹配只读等待语句；标记文件也要参与交集检测，不能把任意前后缀当成无副作用。
 const waitLoop = new RegExp(`^while[ \\t]+\\[[ \\t]+!?[ \\t]*-[ef][ \\t]+${word}[ \\t]+\\][ \\t]*;[ \\t]*do[ \\t]+sleep[ \\t]+[0-9.]+[ \\t]*;[ \\t]*done$`, "u");
@@ -42,7 +43,7 @@ export function bashOutputs(command: unknown) {
 	if (typeof command !== "string" || command.length > 128 * 1024 || /[^\S \t\n]/u.test(command)) return;
 	const statements = command.trim().split(/&&|;|\n/).map((s) => s.trim());
 	if (statements.length > 512) return;
-	const outputs: { path: string; bytes?: Buffer | null }[] = [];
+	const outputs: { path: string; bytes?: Buffer | null; append?: boolean }[] = [];
 	for (let i = 0; i < statements.length; i++) {
 		const statement = statements[i]!;
 		if (/^(?:true|sleep[ \t]+[0-9.]+)$/.test(statement)) continue;
@@ -61,7 +62,7 @@ export async function prepareBashOutputs(cwd: string, command: unknown): Promise
 	const outputs: BashOutput[] = [];
 	try {
 		for (const entry of parsed) {
-			const local = isAbsolute(entry.path) ? relative(cwd, entry.path).split(sep).join("/") : entry.path;
+			const local = isAbsolute(entry.path) ? relative(cwd, entry.path).split(sep).join("/") : entry.path.replace(/^(?:\.\/)+/, "");
 			if (entry.bytes === undefined && local.startsWith("../")) continue;
 			const path = safeFilePath(cwd, local);
 			await assertNoSymlinkParents(cwd, [path]);
@@ -69,7 +70,11 @@ export async function prepareBashOutputs(cwd: string, command: unknown): Promise
 			if (!before || (entry.bytes === null && before.endsWith("/absent"))) return;
 			// touch 只能证明新增空文件；已有文件只改变时间，不提供内容回执。
 			if (entry.bytes === undefined && !before.endsWith("/absent")) continue;
-			outputs.push({ path, bytes: entry.bytes === undefined ? Buffer.alloc(0) : entry.bytes, before });
+			const append = entry.append && entry.bytes ? entry.bytes : undefined;
+			const bytes = append && !before.endsWith("/absent")
+				? Buffer.concat([(await readWorkspaceLeaf(cwd, path, false, FRAGMENT_BYTES)).bytes, append])
+				: entry.bytes === undefined ? Buffer.alloc(0) : entry.bytes;
+			outputs.push({ path, bytes, before, append, redirect: !!entry.bytes });
 		}
 		return outputs;
 	} catch (error) { rethrowOperationFailure(error); return; }
