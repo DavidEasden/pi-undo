@@ -480,12 +480,12 @@ export class RootDiscovery {
 	/** 在每轮开始时记录同级目录名称和已登记工作树，拒绝把已有路径当作本轮新建的工作树。 */
 	async siblingPathsAtStart(cwd: string): Promise<ReadonlySet<string> | undefined> {
 		const list = await this.gitOutput(["-C", cwd, "worktree", "list", "--porcelain", "-z"], 256 * 1024);
-		if (!list || list.includes("\\ufffd")) return;
+		if (!list || list.includes("\ufffd")) return;
 		const parent = dirname(cwd), nativePath = (path: string) => sep === "/" ? path : path.replaceAll("/", sep);
 		const entries = await readdir(parent, { withFileTypes: true });
 		if (entries.length > MAX_MANUAL_PATHS * 16) return;
 		const roots = new Set(entries.map((entry) => join(parent, entry.name)));
-		for (const field of list.split("\\0")) {
+		for (const field of list.split("\0")) {
 			if (field.startsWith("worktree ")) {
 				const path = nativePath(field.slice(9));
 				if (!isAbsolute(path)) return;
@@ -493,6 +493,39 @@ export class RootDiscovery {
 			}
 		}
 		return roots;
+	}
+
+	/** 仅在成功创建工作树的工具窗口中使用；不能把启动前存在的普通目录当作新来源。 */
+	async newSibling(cwd: string, previous: ReadonlySet<string>) {
+		const list = await this.gitOutput(["-C", cwd, "worktree", "list", "--porcelain", "-z"], 256 * 1024);
+		if (!list || list.includes("\ufffd")) return;
+		const roots = list.split("\0").filter((v) => v.startsWith("worktree ")).map((v) => v.slice(9).replaceAll("/", sep))
+			.filter((root) => dirname(root) === dirname(cwd) && !previous.has(root));
+		if (roots.length !== 1) return;
+		const info = await this.siblingCheckout(cwd, roots[0]!);
+		if (!info || info.mainHead === info.sourceHead) return info;
+		// 同一条 Bash 可能新建工作树、生成文件并提交。只有新 HEAD 日志能证明从主提交
+		// 起步且仅追加了一次普通提交，才允许后续快进；不能接收已有分支的历史差量。
+		const log = await this.gitOutput(["--no-replace-objects", "-C", info.root, "reflog", "show",
+			"--format=%H%x09%gs", "-n", "4", "HEAD"], 16 * 1024);
+		const entries = log?.split(/\r?\n/);
+		if (entries?.length === 4 && entries[0]?.startsWith(info.sourceHead + "\tcommit: ") &&
+			entries[1] === info.mainHead + "\treset: moving to HEAD" && entries[2] === info.mainHead + "\t" && entries[3] === "") return info;
+	}
+
+	/** 检查尚未提交的旁置产物，包含暂存、新增和删除，不展开忽略目录。 */
+	async siblingChanges(root: string) {
+		const git = ["--no-replace-objects", "-C", root];
+		const names = await allCompleted([
+			this.gitOutput([...git, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", "HEAD", "--"], 256 * 1024),
+			this.gitOutput([...git, "ls-files", "--others", "--exclude-standard", "-z"], 256 * 1024),
+		]);
+		const paths = new Set<string>();
+		for (const list of names) {
+			if (list === null || list.includes("\ufffd") || (list && !list.endsWith("\0"))) return;
+			for (const path of list.split("\0")) if (path) paths.add(path);
+		}
+		if (paths.size <= MAX_MANUAL_PATHS) return [...paths].sort();
 	}
 
 	/** 先从本仓库的登记表选出同级目录，再核验双方 Git 目录及反向指针；不去其他项目探测仓库。 */
@@ -551,10 +584,11 @@ export class RootDiscovery {
 		if (fields.length % 2 || fields.length > 2 * MAX_MANUAL_PATHS) return;
 		const files = new Map<string, { oldMode: number; newMode: number; oldId: string; newId: string }>();
 		for (let i = 0; i < fields.length; i += 2) {
-			const m = /^:(000000|100644|100755) (100644|100755) ([0-9a-f]+) ([0-9a-f]+) ([AM])$/.exec(fields[i]!);
+			const m = /^:(000000|100644|100755) (000000|100644|100755) ([0-9a-f]+) ([0-9a-f]+) ([AMD])$/.exec(fields[i]!);
 			const path = fields[i + 1]!;
 			if (!m || m[3]!.length !== from.length || m[4]!.length !== from.length ||
-				(m[1] === "000000") !== (m[5] === "A") || (m[5] === "A") !== /^0+$/.test(m[3]!) || /^0+$/.test(m[4]!) ||
+				(m[1] === "000000") !== (m[5] === "A") || (m[5] === "A") !== /^0+$/.test(m[3]!) ||
+				(m[2] === "000000") !== (m[5] === "D") || (m[5] === "D") !== /^0+$/.test(m[4]!) ||
 				!path || files.has(path)) return;
 			files.set(path, { oldMode: parseInt(m[1]!, 8), newMode: parseInt(m[2]!, 8), oldId: m[3]!, newId: m[4]! });
 		}

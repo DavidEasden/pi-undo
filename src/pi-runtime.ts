@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { OriginReader } from "./fragment-lineage.ts";
 import { FRAGMENT_BYTES } from "./text-fragments.ts";
 import { readLeafEntries } from "./diff-view.ts";
@@ -39,7 +39,7 @@ import { JournalRecovery, type JournalRecoveryDependencies } from "./recovery.ts
 import { recoverForeignJournal } from "./foreign-recovery.ts";
 import { loadRecoveryBoundary, persistRecoveryBoundary, preserveStaleTransaction } from "./preserved-recovery.ts";
 import { QuarantineManager } from "./quarantine.ts";
-import { pathSetsOverlap } from "./path-safety.ts";
+import { assertNoSymlinkParents, pathSetsOverlap } from "./path-safety.ts";
 import { RestoreEngine } from "./restore-engine.ts";
 import { emptyScopeTopology, RootDiscovery, type RootTopology } from "./root-discovery.ts";
 import { DurableCursorWriter, SessionState, type SessionEntrySource } from "./session-state.ts";
@@ -50,7 +50,7 @@ import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites, type FileImage } from "./session-file-writes.ts";
 import { reconcileToolChanges, verifyWorktreeMerge } from "./worktree-checkpoint.ts";
 import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
-import { admitManualFiles, freezeManualDraft, manualObservationConflicts } from "./manual-checkpoint.ts";
+import { admitManualFiles, fileStamp, freezeManualDraft, manualObservationConflicts } from "./manual-checkpoint.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, runWithOperationContext, withRecoveryBudget, type ProcessDiagnostic } from "./operation-context.ts";
@@ -111,7 +111,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const left = toolTopologies.get(before), right = toolTopologies.get(after);
 			return !!left && !!right && left.roots.length === right.roots.length && left.roots.every((r, i) =>
 				r.relativeRoot === right.roots[i]?.relativeRoot && r.treeId === right.roots[i]?.treeId);
-		});
+		}, backend === "git" ? {
+			path: join(privateRoot, "worktree-receipts", checksum(canonicalJson(sessionIdentity)) + ".json"),
+			active: (id) => typeof id === "string" && controller?.listCheckpoints().at(-1)?.checkpointId === id,
+		} : undefined);
 	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
@@ -197,6 +200,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const recoveryBackups: string[] = [];
 	let preservedCurrent = false;
 	let historyBoundary: string | null | undefined;
+	const readCursor = (pending: PendingJournal) => inspectCursorMarkers(pending.descriptor.sessionIdentity.path, pending.descriptor,
+		pending.descriptor.action === "tree" && pending.state.observedLogicalLeaf !== undefined
+			? pending.state.observedLogicalLeaf : pending.descriptor.toLogicalLeaf);
+	const cursorStamp = () => fileStamp(dirname(sessionIdentity.path), basename(sessionIdentity.path), true);
+	const cursorReads = new WeakMap<PendingJournal, { stamp: string; value: Awaited<ReturnType<typeof readCursor>> }>();
 	const recoveryDependencies: JournalRecoveryDependencies = {
 		// WAL/pack 已按逐项证据收敛；包括旧事务在内，不能再拿当前工作区做“差什么补什么”的覆盖。
 		verifyOnlyAfterMutations: true,
@@ -225,9 +233,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				preservedCurrent = true;
 			},
 		} : {}),
-		inspectCursor: (pending) => inspectCursorMarkers(pending.descriptor.sessionIdentity.path, pending.descriptor,
-			pending.descriptor.action === "tree" && pending.state.observedLogicalLeaf !== undefined
-				? pending.state.observedLogicalLeaf : pending.descriptor.toLogicalLeaf),
+		inspectCursor: async (pending) => {
+			const prepared = cursorReads.get(pending);
+			if (prepared && await cursorStamp() === prepared.stamp) return prepared.value;
+			return readCursor(pending);
+		},
 		finalizeCursor: (pending, inspection) => finalizeCursorMarker(
 			pending.descriptor.sessionIdentity.path,
 			pending.descriptor,
@@ -364,9 +374,25 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				}
 				for (const path of item.descriptor.scopePaths) paths.add(path);
 			}
+			// 此时已登记会话成员，但还不持文件范围。长会话的游标解析与其他窗口对同文件的操作可重叠。
+			if (bounded) for (const item of pending) {
+				if (!item.descriptor.scopePaths.length || !sameIdentity(item.descriptor.sessionIdentity, sessionIdentity)) continue;
+				try {
+					const stamp = await cursorStamp();
+					if (stamp) cursorReads.set(item, { stamp, value: await readCursor(item) });
+				} catch (error) { rethrowOperationFailure(error); }
+			}
 			const fence = await ownership.acquireFileFence(bounded ? [...paths] : undefined, deadlineMs);
-			try { return { split, result: await recovery.recover(pending) }; }
-			finally { if (!operationHasUnconfirmedExit()) await fence.release(); }
+			try {
+				// 排队期间发生交接时不能使用旧清单。文件版本仍由 recoverMutations 在首次变动前复核。
+				for (const item of pending) {
+					const current = await journal.load(item.descriptor.opId);
+					if (canonicalJson(current) !== canonicalJson(item) || (bounded && !await journal.hasBoundMutationScope(current))) {
+						return { split, result: { kind: "locked" as const, reason: "journal_invalid", operations: 0 } };
+					}
+				}
+				return { split, result: await recovery.recover(pending) };
+			} finally { if (!operationHasUnconfirmedExit()) await fence.release(); }
 		} finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
 	};
 
@@ -519,25 +545,33 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			// 轮后无须恢复文件，保留对话和历史，不复活已失效的文件版本头。
 			if (!delta.length) return { after, versions: [] };
 			if (!await manualSessionBound()) return { after };
-			let frozen: ReturnType<typeof freezeManualDraft> | undefined;
-			const manual = () => frozen ??= freezeManualDraft(store, ownership, restore, before, after, run);
-			const versions = await reconcileToolChanges(store, ownership, restore, before, after, toolTopologies.get(after)!, run, delta, manual, capture);
+			const versions = await reconcileToolChanges(store, ownership, before, after, toolTopologies.get(after)!, run, delta);
 			if (versions) return { after, versions };
-			const draft = await manual();
+			const draft = await freezeManualDraft(store, ownership, restore, before, after, run);
 			// 自动确认后仍无法归属的 Bash 候选可由用户补记；主动开启复核时保留选择流程。
 			const optional = run.workspaceReview && process.env.PI_UNDO_BASH_REVIEW !== "1";
 			if (!draft) return { after, versions: [], draft: optional ? undefined : { after, files: [] } };
 			const proven = draft.files.flatMap((f) => f.proven ? [f.proven] : []);
-			const outputs = draft.files.filter((f) => !f.proven && run.witnesses?.get(f.path)?.confirmedStamp === f.stamp);
-			if (outputs.length) {
+			const bases = new Map<string, string>();
+			let outputs = draft.files.filter((f) => {
+				if (f.proven || process.env.PI_UNDO_BASH_REVIEW === "1") return false;
+				const witness = run.witnesses?.get(f.path);
+				if (!witness?.merge) return witness?.confirmedStamp === f.stamp;
+				if (witness.merge.stamp !== f.stamp) return false;
+				bases.set(f.path, witness.merge.base);
+				return true;
+			});
+			// 冻结后又被替换的文件不拖累其他候选。只重试一次，且不重新签发任何文件戳。
+			for (let attempt = 0; outputs.length && attempt < 2; attempt++) {
 				try {
-					// 默认选中窗口内存在连续凭据的全部候选，复用手动全选的现场核验和版本发布。
 					const live = await capture(outputs.map((f) => f.path));
-					const accepted = await admitManualFiles(store, ownership, restore, before, after, live, outputs);
-					proven.push(...accepted);
+					proven.push(...await admitManualFiles(store, ownership, restore, before, after, live, outputs, bases));
 					proven.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+					break;
 				} catch (error) {
 					if (!(error instanceof WriteConflict)) throw error;
+					const stale = new Set(error.paths);
+					outputs = outputs.filter((f) => !stale.has(f.path));
 				}
 			}
 			if (proven.length) await ownership.claim();
@@ -595,6 +629,30 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			}
 			return { rollback, target: await store.patchFileImages(topology, target, images), versions: edges };
 		},
+		previewRestore: async (source, target, plan, versions, action) => {
+			// 大批次沿用批量校验器。常见的小范围可在另一窗口提交期间先完成散列与片段合成。
+			const paths = versions.map((v) => v.path);
+			if (paths.length > 32 || paths.includes(".")) return;
+			const observe = async () => {
+				await assertNoSymlinkParents(ownership.workspace, paths);
+				return allCompleted(paths.map((path) => fileStamp(ownership.workspace, path, undefined)));
+			};
+			const stamps = await observe();
+			if (stamps.some((s) => !s)) return;
+			const conflicts = await ownership.versions.conflicts(versions);
+			let rollback = source;
+			if (conflicts.length) {
+				const fragment = await dependencies.fragmentRestore?.(versions, source.manifestId, target.manifestId, conflicts, action);
+				if (!fragment) return;
+				({ rollback, target, versions } = fragment);
+				plan = await restore.plan(rollback, target, paths);
+			} else if (!await restore.canReuseManifestSource(source, target, paths)) return;
+			return { rollback, target, plan, versions, current: async () => {
+				await ownership.checkIdentity();
+				const [live, changed] = await allCompleted([observe(), ownership.versions.conflicts(versions)] as const);
+				return !changed.length && live.every((stamp, i) => stamp === stamps[i]);
+			} };
+		},
 		versionConflicts: (versions) => ownership.versions.conflicts(versions),
 		acquireTreeFence: async (changesFiles, deadlineMs) => {
 			if (changesFiles && !ownership.hasClaim()) await ownership.claim(deadlineMs);
@@ -629,8 +687,15 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		resolveTreeTarget: async (targetEntryId) =>
 			resolveTreeTarget(historyView(manager, sessionIdentity, historyBoundary).source, sessionIdentity, targetEntryId, resolvedAfter),
-		appendControl: async (customType, data) => appendControlEntry(pi, manager, customType,
-			backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: backend } : data),
+		appendControl: async (customType, data) => {
+			const id = await appendControlEntry(pi, manager, customType,
+				backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: backend } : data);
+			// 只在检查点已发布后保存旁置证据；私有缓存缺失时不得凭目录名称推断来源。
+			if (id && customType === "pi-undo:checkpoint" && isRecord(data) && typeof data.checkpointId === "string") {
+				await writes.saveSibling(data.checkpointId).catch(rethrowOperationFailure);
+			}
+			return id;
+		},
 		appendCursor: async (cursor) => cursorWriter.appendCursor(cursor, pi, sourceFor(manager)),
 		capture,
 		captureSessionOnly,

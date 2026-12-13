@@ -27,7 +27,7 @@ export interface JournalRecoveryDependencies {
 		journal: PendingJournal,
 		decision: "rollback" | "roll_forward",
 	) => Promise<{ readonly kind: "clean" } | { readonly kind: "conflict"; readonly paths: number }>;
-	readonly capture: () => Promise<SnapshotManifest>;
+	readonly capture: (scopePaths?: readonly string[]) => Promise<SnapshotManifest>;
 	readonly loadManifest: (id: ManifestId) => Promise<SnapshotManifest>;
 	readonly planRestore: (
 		current: SnapshotManifest,
@@ -159,7 +159,9 @@ export class JournalRecovery {
 
 			try {
 				if (journal.descriptor.scopePaths.length > 0) {
-					const current = await this.dependencies.capture();
+					// 仅验证收敛结果时，作用域外的目录无需在文件提交锁内重复读入。
+					const paths = journal.descriptor.scopePaths;
+					const current = await this.dependencies.capture(this.dependencies.verifyOnlyAfterMutations && !paths.includes(".") ? paths : undefined);
 					const targetId = inspection.kind === "match"
 						? journal.descriptor.targetManifestId
 						: journal.descriptor.rollbackManifestId;

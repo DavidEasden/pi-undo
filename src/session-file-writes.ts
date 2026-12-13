@@ -1,4 +1,4 @@
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createEditTool, createWriteTool, type EditToolInput, type ToolCallEvent, type ToolResultEvent, type WriteToolInput } from "@earendil-works/pi-coding-agent";
 
 import { prepareBashOutputs, verifyBashOutput, type BashOutput } from "./bash-outputs.ts";
@@ -8,9 +8,9 @@ import { MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManif
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import { fileStamp } from "./manual-checkpoint.ts";
 import type { RootDiscovery, SiblingCheckout } from "./root-discovery.ts";
-import { SiblingWrites, type SiblingMerge, type SiblingWindow } from "./sibling-worktree.ts";
+import { SiblingWrites, type SiblingHistory, type SiblingMerge, type SiblingWindow } from "./sibling-worktree.ts";
 import { WriteProofError } from "./write-proof-error.ts";
-import { configuredTimeout } from "./operation-context.ts";
+import { allCompleted, configuredTimeout } from "./operation-context.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
 import type { ToolFence, ToolScope, WorkspaceOwnership } from "./workspace-ownership.ts";
 
@@ -57,7 +57,7 @@ function manualCandidates(run: RunWrites, unknown: ReadonlySet<string>): Set<str
 }
 
 interface Call {
-	readonly run: RunWrites; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer;
+	readonly run: RunWrites; lease?: ToolFence; unproven?: boolean; optimistic?: boolean; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer;
 	sibling?: SiblingWrites; stamp?: string; beforeStamp?: string; window?: SiblingWindow; outputs?: BashOutput[]; observedTool?: string;
 }
 const BYTE_LIMIT = 128 * 1024 * 1024;
@@ -70,6 +70,7 @@ export function sameImage(a: FileImage | null, b: FileImage | null): boolean {
 export class SessionFileWrites {
 	private run?: RunWrites;
 	private readonly calls = new Map<string, Call>();
+	private readonly nested = new Map<string, Call>();
 	private fence?: Promise<ToolFence>;
 	private failedBatch?: { id: string; reason: string };
 	private batch: { path: string; before: FileImage | null; after: FileImage; run: RunWrites }[] = [];
@@ -78,9 +79,10 @@ export class SessionFileWrites {
 	private opaqueBefore?: Promise<SnapshotManifest | undefined>;
 	private unknownPaths = new Set<string>();
 	private autoObserve = false;
-	private bashReceipts: Map<string, { before: string; after: string }> | null = new Map();
+	private bashReceipts: Map<string, { before: string; after: string } | null> | null = new Map();
 	private mergeShell?: { id: string; input: string; succeeded?: boolean; source?: SiblingMerge };
 	private sibling?: SiblingWrites;
+	private resumeSibling?: Promise<void>;
 	private siblingProbe?: { root: string; lookup: Promise<SiblingCheckout | undefined> };
 	private runSiblingRoots?: Promise<ReadonlySet<string> | undefined>;
 	private retained = 0;
@@ -94,7 +96,12 @@ export class SessionFileWrites {
 		private readonly verifyMerge?: (run: RunWrites, before: SnapshotManifest, after: SnapshotManifest,
 			unknown: ReadonlySet<string>, sibling?: SiblingMerge) => Promise<ReadonlyMap<string, MergeReceipt> | undefined>,
 		private readonly siblingDiscovery?: RootDiscovery,
-		private readonly sameCheckout?: (before: SnapshotManifest, after: SnapshotManifest) => boolean) {}
+		private readonly sameCheckout?: (before: SnapshotManifest, after: SnapshotManifest) => boolean,
+		private readonly siblingHistory?: SiblingHistory) {}
+
+	async saveSibling(checkpoint: string) {
+		if (this.siblingHistory && this.sibling) await this.sibling.save(this.siblingHistory, checkpoint);
+	}
 
 	private async siblingTarget(absolute: string, run: RunWrites) {
 		const discovery = this.siblingDiscovery, cwd = this.ownership.workspace;
@@ -124,6 +131,12 @@ export class SessionFileWrites {
 		this.failedBatch = undefined;
 		this.run = { files: new Map(), versions: new Map(), opaque: false };
 		this.sibling = undefined;
+		this.siblingProbe = undefined;
+		const run = this.run;
+		this.resumeSibling = this.siblingDiscovery && this.siblingHistory
+			? SiblingWrites.resume(this.siblingHistory, this.ownership.workspace, this.siblingDiscovery, this.ownership.versions)
+				.then((source) => { if (this.run === run) this.sibling = source; }).catch(() => {})
+			: undefined;
 		this.runSiblingRoots = this.siblingDiscovery?.siblingPathsAtStart(this.ownership.workspace).catch(() => undefined);
 		this.retained = 0;
 	}
@@ -136,7 +149,7 @@ export class SessionFileWrites {
 			return undefined;
 		});
 		if (leaf === undefined) return null;
-		if (call.sibling) {
+		if (call.sibling || call.optimistic) {
 			call.stamp = await fileStamp(cwd, path, true, leaf.stat);
 			if (!call.stamp) throw new WriteProofError("file_replaced", [path]);
 		}
@@ -149,6 +162,51 @@ export class SessionFileWrites {
 		return { bytes: leaf.bytes, mode: 0o100000 | (this.exactModes ? bits : bits & 0o111 ? 0o755 : 0o644) };
 	}
 
+	private async predict(event: ToolCallEvent, call: Call) {
+		await this.ownership.checkIdentity();
+		call.input = checksum(canonicalJson(event.input));
+		const cwd = this.ownership.workspace;
+		const read = async (absolute: string) => {
+			const path = relative(cwd, absolute).split(sep).join("/");
+			if (!path || isAbsolute(path) || path === ".." || path.startsWith("../")) {
+				const target = await this.siblingTarget(absolute, call.run);
+				if (!target) throw new Error("目标在工作区外");
+				call.sibling = target.sibling; call.path = target.path;
+			} else call.path = safeFilePath(cwd, path);
+			call.before = await this.observe(call.path, call);
+			call.beforeStamp = call.stamp;
+		};
+		const write = async (absolute: string, content: string) => {
+			if (call.before === undefined) await read(absolute);
+			if (Buffer.byteLength(content) + (call.before?.bytes.length ?? 0) + this.retained > BYTE_LIMIT) throw new Error("写入凭据超出预算");
+			call.expected = Buffer.from(content);
+		};
+		// 在内存中使用同版内置工具解析路径和 edit 内容（含 BOM、CRLF、批量替换）；不写真实文件。
+		if (event.toolName === "write" && typeof event.input.path === "string" && typeof event.input.content === "string" &&
+			/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/.test(event.input.path) && !event.input.path.split("/").some((part) => part === ".." || part === ".")) {
+			await write(join(cwd, event.input.path), event.input.content);
+		} else if (event.toolName === "write") {
+			await createWriteTool(cwd, { operations: { mkdir: async () => {}, writeFile: write } })
+				.execute(event.toolCallId, event.input as WriteToolInput);
+		} else {
+			await createEditTool(cwd, { operations: { access: async () => {}, writeFile: write,
+				readFile: async (absolute) => { await read(absolute); if (!call.before) throw new Error("编辑文件缺失"); return call.before.bytes; },
+			} }).execute(event.toolCallId, event.input as EditToolInput);
+		}
+	}
+
+	/** 只预演已核验的单目标。读取、edit 匹配和差异计算期间不阻塞其他窗口落盘。 */
+	private async preview(event: ToolCallEvent, run: RunWrites, path: string) {
+		const [local] = await this.ownership.localTargets([path]) ?? [];
+		if (!local) return;
+		const head = await this.ownership.versions.head(local);
+		const candidate: Call = { run, optimistic: true };
+		await this.predict(event, candidate);
+		if (candidate.path !== local || !candidate.expected || candidate.aliased || candidate.sibling) return;
+		const stamp = candidate.beforeStamp ?? (candidate.before === null ? await fileStamp(this.ownership.workspace, local, false) : undefined);
+		if (stamp) return { candidate, stamp, head, path: local };
+	}
+
 	async before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal,
 		onWait?: (pid: number, detail?: string) => void, scope?: ToolScope, batchId?: string): Promise<{ block: true; reason: string } | undefined> {
 		if (!this.enabled) return;
@@ -156,26 +214,50 @@ export class SessionFileWrites {
 		if (batchId && this.failedBatch?.id === batchId) return { block: true, reason: this.failedBatch.reason };
 		// 不能先取工具栅栏再等输入快照的工作区锁：恢复事务使用相反的取锁顺序。
 		await this.beforeFileTool?.(signal);
+		await this.resumeSibling;
 		if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };
 		const run = this.run ?? { files: new Map(), versions: new Map(), opaque: false } as RunWrites;
-		if (this.calls.has(event.toolCallId)) {
+		if (this.calls.has(event.toolCallId) || this.nested.has(event.toolCallId)) {
 			fail(run, new WriteProofError("duplicate_tool_call"));
 			return { block: true, reason: "pi-undo：重复的工具调用标识" };
 		}
 		const call: Call = { run };
-		this.calls.set(event.toolCallId, call);
+		// 外层未知扩展有自己的栅栏，子调用须复用。独立沙箱则按每次真实调用登记，
+		// 不持有 A 等待 B，也不要求后来加入的目标包含在第一个调用的范围中。
+		let independent = !!event.parentToolCallId && !this.calls.has(event.parentToolCallId) &&
+			builtin && Array.isArray(scope) && scope.length === 1 && (event.toolName === "write" || event.toolName === "edit");
+		let checkout: string | undefined;
+		if (independent && Array.isArray(scope)) {
+			const supplied = scope[0] as string;
+			const path = supplied.startsWith("./") ? resolve(this.ownership.workspace, supplied) : supplied;
+			if (path !== supplied) scope = [path];
+			if (!await this.ownership.localTargets([path])) {
+				const target = await this.siblingTarget(resolve(this.ownership.workspace, path), run).catch(() => undefined);
+				if (target) {
+					checkout = target.sibling.binding.root;
+					scope = [target.path];
+				} else independent = false;
+			}
+		}
+		const pending = independent ? this.nested : this.calls;
+		pending.set(event.toolCallId, call);
+		const preview = !checkout && !this.fence && Array.isArray(scope) && scope.length === 1 && builtin &&
+			(event.toolName === "write" || event.toolName === "edit") && scope[0] === event.input.path
+			? await this.preview(event, run, scope[0]).catch(() => undefined) : undefined;
 		let held: ToolFence;
 		try {
 			// Pi 并行批次先发出全部 tool_call 才执行工具；同一批共用一把锁，不能逐调用等自己的锁。
 			const startedAt = Date.now(), deadlineMs = startedAt + configuredTimeout("PI_UNDO_TOOL_WAIT_MS", DEFAULT_TOOL_WAIT_MS);
 			const tool = /^[\p{L}\p{N}_.:-]{1,96}$/u.test(event.toolName) ? event.toolName : "tool";
 			if (scope && "workspacePaths" in scope && this.sibling) scope = { ...scope, sibling: this.sibling.binding.root };
-			held = await (this.fence ??= this.ownership.acquireToolFence({
+			const acquire = () => this.ownership.acquireToolFence({
 				signal: signal ?? new AbortController().signal, onWait, deadlineMs, startedAt, tool, custom: !builtin, label: "工具写入锁",
-			}, scope));
+			}, scope, checkout);
+			held = independent ? call.lease = await acquire() : await (this.fence ??= acquire());
 			if (held.localPaths || held.workspaceWide) {
 				const path = "path" in event.input ? event.input.path : undefined;
-				const target = typeof path === "string" && isAbsolute(path) ? relative(this.ownership.workspace, path).split(sep).join("/") : path;
+				const target = typeof path === "string" && (isAbsolute(path) || checkout || path.startsWith("./"))
+					? relative(checkout ?? this.ownership.workspace, resolve(this.ownership.workspace, path)).split(sep).join("/") : path;
 				// codemode 可在执行中并发追加调用。未知工具或越界写入不能借用已取得的较小范围。
 				const covered = held.workspaceWide
 					? builtin && (event.toolName === "bash" || (!held.finishObservation && (event.toolName === "write" || event.toolName === "edit") &&
@@ -187,8 +269,9 @@ export class SessionFileWrites {
 				}
 			}
 		} catch (error) {
-			this.calls.delete(event.toolCallId);
-			if (this.calls.size === 0) this.fence = undefined;
+			pending.delete(event.toolCallId);
+			await call.lease?.release();
+			if (!independent && this.calls.size === 0) this.fence = undefined;
 			if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };
 			const reason = error instanceof WorkspaceLockError
 				? error.code === "lock_timeout"
@@ -205,13 +288,14 @@ export class SessionFileWrites {
 		// 快进候选仍要求单独执行的内置 Bash；合并路径由 Git 提交和文件回执证明。
 		if (builtin && event.toolName === "bash" && this.calls.size === 1) {
 			this.mergeShell = { id: event.toolCallId, input: checksum(canonicalJson(event.input)) };
+			if (/\bworktree\s+add\b/.test(String(event.input.command))) await this.runSiblingRoots;
 			if (this.sibling) {
 				try { call.window = await this.sibling.window(); } catch {
 					await this.releaseCall(event.toolCallId);
 					return { block: true, reason: "pi-undo：工作树核验被中断，本次工具未执行。" };
 				}
 			}
-		} else this.mergeShell = undefined;
+		} else if (!independent) this.mergeShell = undefined;
 		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) {
 			await this.observeOpaque(run, held.workspaceWide);
 			if (process.env.PI_UNDO_BASH_REVIEW !== "1" && (builtin && held.workspaceWide && event.toolName === "bash" ||
@@ -224,38 +308,23 @@ export class SessionFileWrites {
 			} else this.bashReceipts = null;
 			return;
 		}
-		try {
-			await this.ownership.checkIdentity();
-			call.input = checksum(canonicalJson(event.input));
-			const cwd = this.ownership.workspace;
-			const read = async (absolute: string) => {
-				const path = relative(cwd, absolute).split(sep).join("/");
-				if (!path || isAbsolute(path) || path === ".." || path.startsWith("../")) {
-					const target = await this.siblingTarget(absolute, run);
-					if (!target) throw new Error("目标在工作区外");
-					call.sibling = target.sibling; call.path = target.path;
-				} else call.path = safeFilePath(cwd, path);
-				call.before = await this.observe(call.path, call);
-				call.beforeStamp = call.stamp;
-			};
-			const write = async (absolute: string, content: string) => {
-				if (call.before === undefined) await read(absolute);
-				if (Buffer.byteLength(content) + (call.before?.bytes.length ?? 0) + this.retained > BYTE_LIMIT) throw new Error("写入凭据超出预算");
-				call.expected = Buffer.from(content);
-			};
-			// 在内存中使用同版内置工具解析路径和 edit 内容（含 BOM、CRLF、批量替换）；不写真实文件。
-			if (event.toolName === "write" && typeof event.input.path === "string" && typeof event.input.content === "string" &&
-				/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/.test(event.input.path) && !event.input.path.split("/").some((part) => part === ".." || part === ".")) {
-				await write(join(cwd, event.input.path), event.input.content);
-			} else if (event.toolName === "write") {
-				await createWriteTool(cwd, { operations: { mkdir: async () => {}, writeFile: write } })
-					.execute(event.toolCallId, event.input as WriteToolInput);
-			} else {
-				await createEditTool(cwd, { operations: { access: async () => {}, writeFile: write,
-					readFile: async (absolute) => { await read(absolute); if (!call.before) throw new Error("编辑文件缺失"); return call.before.bytes; },
-				} }).execute(event.toolCallId, event.input as EditToolInput);
+		if (preview) {
+			const current = held.localPaths?.includes(preview.path) && await allCompleted([
+				fileStamp(this.ownership.workspace, preview.path, undefined), this.ownership.versions.head(preview.path),
+			] as const).catch(() => undefined);
+			if (current && current[0] === preview.stamp && current[1] === preview.head &&
+				preview.candidate.input === checksum(canonicalJson(event.input))) {
+				Object.assign(call, preview.candidate, { optimistic: false });
+			} else if (!current || event.toolName === "write") {
+				// 全文覆盖无法合并过期输入，不能让迟到的写入抹掉刚刚提交的版本。
+				await this.releaseCall(event.toolCallId);
+				return { block: true, reason: "pi-undo：准备写入期间文件版本已变化，未覆盖新内容。请重新读取后重试。" };
 			}
-			if ([...this.calls.values()].some((other) => other !== call && other.sibling === call.sibling && other.path === call.path)) {
+		}
+		try {
+			// edit 允许在最新版本上重新匹配；片段已变化或不唯一时仍由同版 SDK 拒绝。
+			if (!call.expected) await this.predict(event, call);
+			if ([...pending.values()].some((other) => other !== call && other.sibling === call.sibling && other.path === call.path)) {
 				if (call.sibling) call.sibling.invalid = true;
 				else fail(run, new WriteProofError("overlapping_writes", call.path ? [call.path] : []));
 			}
@@ -264,13 +333,19 @@ export class SessionFileWrites {
 			this.retained += bytes;
 		} catch {
 			if (call.sibling) call.sibling.invalid = true;
+			if (independent) {
+				// 未匹配的 edit 由 SDK 报原错误；连输入都无法核验时则不能无凭据执行。
+				if (call.before !== undefined) return;
+				await this.releaseCall(event.toolCallId);
+				return { block: true, reason: "pi-undo：无法核验嵌套写入目标，未执行工具。" };
+			}
 			this.bashReceipts = null;
 			await this.observeOpaque(run);
 		}
 	}
 
 	async result(event: Pick<ToolResultEvent, "toolCallId" | "toolName" | "input" | "isError">): Promise<void> {
-		const call = this.calls.get(event.toolCallId);
+		const call = this.calls.get(event.toolCallId) ?? this.nested.get(event.toolCallId);
 		if (call === undefined) return;
 		try {
 			const { path, before, run } = call;
@@ -279,14 +354,28 @@ export class SessionFileWrites {
 			const shell = this.mergeShell;
 			if (shell?.id === event.toolCallId) {
 				shell.succeeded = !event.isError && shell.input === checksum(canonicalJson(event.input));
-				if (shell.succeeded) shell.source = await call.window?.finish();
+				if (shell.succeeded) {
+					shell.source = await call.window?.finish();
+					if (!this.sibling && this.siblingDiscovery && event.toolName === "bash" &&
+						/\bworktree\s+add\b/.test(String(event.input.command))) {
+						const roots = await this.runSiblingRoots;
+						const info = roots && await this.siblingDiscovery.newSibling(this.ownership.workspace, roots).catch(() => undefined);
+						if (info) {
+							this.sibling = new SiblingWrites(info, this.ownership.workspace, this.siblingDiscovery,
+								this.ownership.versions.forWorkspace(info.root), true);
+							await this.sibling.observeOutputs().catch(() => { this.sibling!.invalid = true; });
+						}
+					}
+				}
+				// 无关的测试失败不能销毁整轮来源；下一个窗口仍逐项复查 HEAD、版本和文件戳。
 			}
 			if (call.outputs && this.bashReceipts) {
 				if (event.isError || event.toolName !== "bash" || call.input !== checksum(canonicalJson(event.input))) this.bashReceipts = null;
 				else for (const output of call.outputs) {
 					const after = await verifyBashOutput(this.ownership.workspace, output);
-					if (!after || !this.bashReceipts || this.bashReceipts.has(output.path)) { this.bashReceipts = null; break; }
-					this.bashReceipts.set(output.path, { before: output.before, after });
+					if (!this.bashReceipts) break;
+					// 文件冲突只撤销这一项的证据；保留键，禁止退回按快照差异自动确认该路径。
+					this.bashReceipts.set(output.path, !after || this.bashReceipts.has(output.path) ? null : { before: output.before, after });
 				}
 			}
 			if (path === undefined || before === undefined) return;
@@ -304,14 +393,15 @@ export class SessionFileWrites {
 			const previous = run.files.get(path);
 			if (previous && !sameImage(previous.after, before)) throw new WriteProofError("interleaved_writes", [path]);
 			run.files.set(path, { before: previous ? previous.before : before, after });
-			this.batch.push({ path, run, before, after });
+			if (call.lease) await this.recordDistinctPaths([{ path, run, before, after }]);
+			else this.batch.push({ path, run, before, after });
 		} catch (error) {
 			this.missingProof(call, error instanceof WriteProofError ? error : new WriteProofError("file_observation_failed", call.path ? [call.path] : []));
 		} finally { await this.releaseCall(event.toolCallId); }
 	}
 
 	async end(id: string): Promise<void> {
-		const call = this.calls.get(id);
+		const call = this.calls.get(id) ?? this.nested.get(id);
 		if (!call) return;
 		try {
 			if (call.observedTool) this.bashReceipts = null;
@@ -327,10 +417,20 @@ export class SessionFileWrites {
 	private missingProof(call: Call, error: WriteProofError) {
 		if (call.sibling) { call.sibling.invalid = true; return; }
 		fail(call.run, error);
-		if (call.path) this.unknownPaths.add(call.path);
+		if (call.lease) call.unproven = true;
+		else if (call.path) this.unknownPaths.add(call.path);
 	}
 
 	private async releaseCall(id: string): Promise<void> {
+		const nested = this.nested.get(id);
+		if (nested) {
+			this.nested.delete(id);
+			if (!this.nested.size) this.siblingProbe = undefined;
+			try {
+				if (nested.unproven && nested.path) await this.ownership.versions.invalidate([nested.path]);
+			} finally { await nested.lease?.release(); }
+			return;
+		}
 		const window = this.calls.get(id)?.window;
 		if (window) await window.close().catch(() => { if (this.mergeShell?.id === id) this.mergeShell = undefined; });
 		if (!this.calls.delete(id) || this.calls.size !== 0) return;
@@ -387,10 +487,20 @@ export class SessionFileWrites {
 				} catch { for (const run of opaque.keys()) fail(run, new WriteProofError("opaque_capture_failed")); }
 			}
 			if (unknown.size) {
+				// 先剔除其他窗口的目标，不能让后退出的 Bash 再次作废已经发布的版本头。
+				const shared = (await lease)?.finishObservation;
+				const ambiguous = new Set<string>();
+				// 记录交集而非按窗口整体否决；跨窗口互相可见的差异不能发布两次。
+				if (shared) await shared((partition) => {
+					for (const path of unknown) {
+						const role = partition(path);
+						if (role === "foreign") unknown.delete(path);
+						else if (role === "ambiguous") ambiguous.add(path);
+					}
+				});
 				const owner = run && opaque.has(run) && run.failure?.code === "unattributed_paths" ? run : undefined;
 				const candidates = owner && observation ? manualCandidates(owner, unknown) : undefined;
 				// 共享 Bash 可以同时触及父子根中的同一物理分片；只在索引读改写期间互斥。
-				const shared = (await lease)?.finishObservation;
 				const publication = shared ? await this.ownership.acquirePublication() : undefined;
 				let heads;
 				try { heads = await this.ownership.versions.invalidate([...unknown], candidates); }
@@ -401,7 +511,6 @@ export class SessionFileWrites {
 					const stamp = await fileStamp(this.ownership.workspace, path, undefined);
 					if (stamp) stamps.set(path, stamp);
 				}
-				const concurrent = shared && !await shared();
 				if (candidates?.size && owner && observation) {
 					const records = owner.witnesses ??= new Map<string, OpaqueWitness>();
 					// 两批之间没有持栅栏。只比较首尾会吃掉另一窗口插入的版本；
@@ -422,7 +531,7 @@ export class SessionFileWrites {
 						const confirmedStamp = output ? (!previous || previous.confirmedStamp === output.before ? output.after : undefined)
 							: (!previous || previous.confirmedStamp ? stamps.get(path) : undefined);
 						records.set(path, { before: previous?.before ?? observation.before, after: observation.after, confirmedStamp,
-							head: head.invalid, interrupted: concurrent || interrupted.has(path), preceding: previous ? previous.preceding : head.previous,
+							head: head.invalid, interrupted: ambiguous.has(path) || interrupted.has(path), preceding: previous ? previous.preceding : head.previous,
 							...(receipt ? { merge: { stamp: receipt.stamp, base: head.previous?.startsWith(receipt.base + ":")
 								? head.previous : receipt.base } } : {}) });
 					}
@@ -470,16 +579,17 @@ export class SessionFileWrites {
 	async take(): Promise<RunWrites | undefined> {
 		const run = this.run;
 		// agent_settled 保证执行已结束，收走嵌套调用因拦截而缺失的生命周期末端。
-		for (const id of [...this.calls.keys()]) await this.end(id).catch(() => { if (run) fail(run, new WriteProofError("version_record_failed")); });
+		for (const id of [...this.calls.keys(), ...this.nested.keys()]) await this.end(id).catch(() => { if (run) fail(run, new WriteProofError("version_record_failed")); });
+		await this.resumeSibling;
 		this.run = undefined;
-		this.sibling = undefined;
+		this.resumeSibling = undefined;
 		this.runSiblingRoots = undefined;
 		this.retained = 0;
 		return run;
 	}
 
 	async dispose(): Promise<void> {
-		if (this.calls.size !== 0) throw new Error("仍有文件工具尚未结束，不能提前释放其写入锁");
+		if (this.calls.size !== 0 || this.nested.size !== 0) throw new Error("仍有文件工具尚未结束，不能提前释放其写入锁");
 		await Promise.all(this.draining);
 		this.run = undefined;
 		this.sibling = undefined;

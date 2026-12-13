@@ -1,3 +1,4 @@
+import { bashOutputs } from "./bash-outputs.ts";
 import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 
 type Tool = ReturnType<ExtensionAPI["getAllTools"]>[number];
@@ -42,6 +43,8 @@ export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: 
 		if (role === "delegate") return { block: true, reason: "pi-undo：独立 Agent 调度请与写入工具分批调用。" } as const;
 	}
 	const path = "path" in event.input ? event.input.path : undefined;
+	// 内置沙箱的实际本地调用已经有独立的执行与结束钩子，不能把整个沙箱当成一个未知写入者。
+	if (role === "local" && event.parentToolCallId && typeof path === "string") return { builtin: true, scope: [path] };
 	// 内置 Bash 按启动工作区协调，不从脚本推断读写范围。嵌套调用不属于外层消息的工具列表。
 	if (role === "shell" && (event.parentToolCallId || !batch.length)) {
 		return { builtin: true, scope: { workspacePaths: [] } };
@@ -55,7 +58,11 @@ export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: 
 			else if (entry === "local" && typeof writer.arguments.path === "string") paths.push(writer.arguments.path);
 			else return { builtin: true, scope: undefined };
 		}
-		return { builtin: true, scope: shell ? { workspacePaths: paths } : paths };
+		if (!shell) return { builtin: true, scope: paths };
+		const commands = writers.map((writer) => bashOutputs(writer.arguments.command));
+		const bashTargets = !paths.length && event.toolName === "bash" && event.input.command === call.arguments.command && commands.every((outputs) => outputs !== undefined)
+			? commands.flatMap((outputs) => outputs.map(({ path }) => path)) : undefined;
+		return { builtin: true, scope: { workspacePaths: paths, bashTargets } };
 	}
 	return { builtin: builtin(tool), scope: undefined };
 }

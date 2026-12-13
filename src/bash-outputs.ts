@@ -1,3 +1,4 @@
+import { isAbsolute, relative, sep } from "node:path";
 import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
 import { fileStamp } from "./manual-checkpoint.ts";
 import { rethrowOperationFailure } from "./operation-context.ts";
@@ -33,20 +34,42 @@ function output(statement: string): { path: string; bytes: Buffer | null } | und
 
 export interface BashOutput { readonly path: string; readonly bytes: Buffer | null; readonly before: string }
 
-export async function prepareBashOutputs(cwd: string, command: unknown): Promise<BashOutput[] | undefined> {
+// 完整匹配只读等待语句；标记文件也要参与交集检测，不能把任意前后缀当成无副作用。
+const waitLoop = new RegExp(`^while[ \\t]+\\[[ \\t]+!?[ \\t]*-[ef][ \\t]+${word}[ \\t]+\\][ \\t]*;[ \\t]*do[ \\t]+sleep[ \\t]+[0-9.]+[ \\t]*;[ \\t]*done$`, "u");
+const touch = new RegExp(`^touch[ \\t]+(?:--[ \\t]+)?${word}$`, "u");
+
+export function bashOutputs(command: unknown) {
 	if (typeof command !== "string" || command.length > 128 * 1024 || /[^\S \t\n]/u.test(command)) return;
-	const statements = command.trim().split(/&&|;|\n/);
+	const statements = command.trim().split(/&&|;|\n/).map((s) => s.trim());
 	if (statements.length > 512) return;
+	const outputs: { path: string; bytes?: Buffer | null }[] = [];
+	for (let i = 0; i < statements.length; i++) {
+		const statement = statements[i]!;
+		if (/^(?:true|sleep[ \t]+[0-9.]+)$/.test(statement)) continue;
+		if (statement.startsWith("while ") && waitLoop.test(statements.slice(i, i + 3).join(";"))) { i += 2; continue; }
+		const marker = touch.exec(statement);
+		const entry = marker ? { path: literal(marker[1]!) } : output(statement);
+		if (!entry || !entry.path || entry.path.startsWith("-") || entry.path.includes("\\")) return;
+		outputs.push(entry);
+	}
+	return outputs;
+}
+
+export async function prepareBashOutputs(cwd: string, command: unknown): Promise<BashOutput[] | undefined> {
+	const parsed = bashOutputs(command);
+	if (!parsed) return;
 	const outputs: BashOutput[] = [];
 	try {
-		for (const statement of statements) {
-			const entry = output(statement.trim());
-			if (!entry || entry.path.startsWith("-") || entry.path.includes("\\")) return;
-			const path = safeFilePath(cwd, entry.path);
+		for (const entry of parsed) {
+			const local = isAbsolute(entry.path) ? relative(cwd, entry.path).split(sep).join("/") : entry.path;
+			if (entry.bytes === undefined && local.startsWith("../")) continue;
+			const path = safeFilePath(cwd, local);
 			await assertNoSymlinkParents(cwd, [path]);
 			const before = await fileStamp(cwd, path, undefined);
 			if (!before || (entry.bytes === null && before.endsWith("/absent"))) return;
-			outputs.push({ ...entry, before });
+			// touch 只能证明新增空文件；已有文件只改变时间，不提供内容回执。
+			if (entry.bytes === undefined && !before.endsWith("/absent")) continue;
+			outputs.push({ path, bytes: entry.bytes === undefined ? Buffer.alloc(0) : entry.bytes, before });
 		}
 		return outputs;
 	} catch (error) { rethrowOperationFailure(error); return; }

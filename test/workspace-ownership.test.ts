@@ -150,6 +150,37 @@ describe("持久工作区归属边界", () => {
 		expect(await readdir(join(registry, "tool-scopes-v1"))).toEqual([]);
 	});
 
+	it("跨进程交换同根和父子根的输出声明，先退出也保留交集，后续批次不继承", async () => {
+		const child = join(workspace, "sub");
+		await mkdir(child);
+		const parent = await WorkspaceOwnership.open(registry, workspace);
+		const scope = { workspacePaths: [], bashTargets: ["A", "sub/重复"] };
+		const first = await parent.acquireToolFence(undefined, scope);
+		try {
+			const script = `
+				import { WorkspaceOwnership } from ${JSON.stringify(new URL("../src/workspace-ownership.ts", import.meta.url).href)};
+				const owner = await WorkspaceOwnership.open(${JSON.stringify(registry)}, ${JSON.stringify(child)});
+				const lease = await owner.acquireToolFence(undefined, { workspacePaths: [], bashTargets: ["B", "重复"] });
+				try {
+					const solo = await lease.finishObservation((classify) => {
+						if (classify("B") !== "local" || classify("重复") !== "ambiguous") throw new Error("子根范围不符");
+					});
+					if (solo) throw new Error("遗漏并发批次");
+				} finally { await lease.release(); }
+			`;
+			const worker = spawn(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", script]);
+			let error = "";
+			worker.stderr.on("data", (data) => { error += data; });
+			expect((await once(worker, "close"))[0], error).toBe(0);
+			const roles: string[] = [];
+			expect(await first.finishObservation!((partition) => roles.push(...["A", "sub/重复", "sub/B"].map(partition)))).toBe(false);
+			expect(roles).toEqual(["local", "ambiguous", "foreign"]);
+		} finally { await first.release(); }
+		const next = await parent.acquireToolFence(undefined, scope);
+		try { expect(await next.finishObservation!()).toBe(true); }
+		finally { await next.release(); }
+	});
+
 	it("已退出进程的共享租约过期后回收其观察凭据，不影响后续 Bash", async () => {
 		const owner = await WorkspaceOwnership.open(registry, workspace);
 		const script = `

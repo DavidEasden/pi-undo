@@ -1,22 +1,27 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, realpath, rmdir } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { fsyncDirectory, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
+import { fsyncDirectory, stageJsonReplacement, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
 import { FileVersions } from "./file-versions.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { operationHasUnconfirmedExit } from "./operation-context.ts";
-import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath } from "./path-safety.ts";
+import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath, sortedPathOverlaps } from "./path-safety.ts";
 import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLock, WorkspaceLockError, workspaceLockPath, type WorkspaceLockLease, type WorkspaceLockWait } from "./workspace-lock.ts";
 
 /** 只有纯 Bash 使用共享租约；混合写入仍独占整根，未指定范围时全局互斥。 */
-export type ToolScope = readonly string[] | { readonly workspacePaths: readonly string[]; readonly sibling?: string };
+export type ToolScope = readonly string[] | { readonly workspacePaths: readonly string[]; readonly sibling?: string; readonly bashTargets?: readonly string[] };
+
+interface Observation { mine: string[] | null; peers: string[] | null; concurrent: boolean }
+type Partition = (path: string) => "local" | "foreign" | "ambiguous";
+const shellKey = (root: string, path: string) => fold(resolve(root, path)).split(sep).join("/");
+const combine = (a: string[] | null, b: string[] | null) => a && b && a.length + b.length <= 2048 ? [...new Set([...a, ...b])].sort() : null;
 export interface ToolFence extends WorkspaceLockLease {
 	readonly workspaceWide?: true;
 	/** 共享批次完成现场观察后只核销一次。即使重叠窗口已退出，也不能重新取得独占观察凭据。 */
-	readonly finishObservation?: () => Promise<boolean>;
+	readonly finishObservation?: (classify?: (partition: Partition) => void) => Promise<boolean>;
 }
 /** false 仅协调事务，true 独占全部工具写入，workspace 仅用于复核本工作区的 Bash 变更。 */
 export type MutationFence = boolean | "workspace";
@@ -80,7 +85,7 @@ export class WorkspaceOwnership {
 			lockRoot: join(directory, "tool-scopes-v1"), pathFor: scopeLockPath,
 			onReclaimed: async (id) => {
 				const token = shellId(id);
-				if (token) await this.consumeObservation(token);
+				if (token) await this.clearObservation(token);
 			},
 		});
 		this.versions = new FileVersions(join(directory, "file-versions-v1"), workspace);
@@ -133,8 +138,8 @@ export class WorkspaceOwnership {
 	}
 
 	/** 入口锁只保护扫描与发布。活动的全局工具也有独立租约，排队时不持有入口。 */
-	async acquireToolFence(wait?: WorkspaceLockWait, scope?: ToolScope): Promise<ToolFence> {
-		return this.acquireScope(wait, scope);
+	async acquireToolFence(wait?: WorkspaceLockWait, scope?: ToolScope, checkout?: string): Promise<ToolFence> {
+		return this.acquireScope(wait, scope, false, undefined, checkout);
 	}
 
 	/** 发布只与重叠的发布、精确写入和恢复互斥，绝不等待 Bash 执行结束。 */
@@ -142,12 +147,15 @@ export class WorkspaceOwnership {
 		return this.acquireScope(wait, { workspacePaths: [] }, true);
 	}
 
-	private async acquireScope(wait?: WorkspaceLockWait, scope?: ToolScope, publication = false, handoff?: () => number): Promise<ToolFence> {
-		const root = fold(this.workspace);
+	private async acquireScope(wait?: WorkspaceLockWait, scope?: ToolScope, publication = false, handoff?: () => number,
+		checkout = this.workspace): Promise<ToolFence> {
+		const root = fold(checkout);
 		const whole = scope !== undefined && "workspacePaths" in scope;
 		const paths = whole ? scope.workspacePaths : scope;
 		const sibling = whole && scope.sibling ? fold(scope.sibling) : undefined;
 		const shared = whole && scope.workspacePaths.length === 0 && !publication;
+		// 只用声明做归属排除，绝不缩小租约范围。不能证明真实目录时退回未知范围。
+		const declared = shared && scope.bashTargets && !sibling ? await this.shellTargets(scope.bashTargets) : null;
 		let budget = wait && "signal" in wait
 			? { ...wait, deadlineMs: wait.deadlineMs ?? Date.now() + DEFAULT_TOOL_WAIT_MS }
 			: wait ?? { deadlineMs: Date.now() + 30_000, label: "工具写入锁" };
@@ -155,7 +163,7 @@ export class WorkspaceOwnership {
 			const gate = await this.locks.acquire("tool-writes-v1", budget);
 			let blocking: string | undefined, lease: ToolFence | undefined;
 			try {
-				const local = paths && (whole || paths.length > 0) ? await this.localTargets(paths) : undefined;
+				const local = paths && (whole || paths.length > 0) ? await this.localTargets(paths, checkout) : undefined;
 				const targets = local && !whole ? [...new Set(local.map(fold))].sort() : undefined;
 				const active = await this.scopes.activeIdentities(local ? async (name) =>
 					await this.unrelatedScope(root, name) && (!sibling || await this.unrelatedScope(sibling, name)) : undefined);
@@ -176,20 +184,34 @@ export class WorkspaceOwnership {
 				}
 				if (!blocking) {
 					if (whole && local) {
-						// 旁置工作树与主根一次登记，共用同一份观察凭据。登记前先撤销所有重叠窗口的凭据。
+						// 主根和旁置根共享一份观察记录。新窗口在入口内与所有交叠租约双向交换输出范围。
 						const token = shared ? randomUUID() : undefined;
-						if (shared) for (const peer of peers) await this.consumeObservation(peer);
 						const suffix = token ? "\0bash:" + token : publication ? PUBLICATION : "";
 						const main = await this.scopes.acquire(root + suffix, budget);
 						const held = sibling && sibling !== root ? await couple(main, () => this.scopes.acquire(sibling + suffix, budget)) : main;
-						if (token && !peers.size) {
-							try { await mkdir(this.observationPath(token)); }
+						if (token) {
+							try { await this.startObservation(token, declared, peers); }
 							catch (error) { await held.release(); throw error; }
 						}
+						let finished = false;
 						lease = token ? {
 							workspaceWide: true,
-							finishObservation: () => this.consumeObservation(token),
-							release: async () => { try { await this.consumeObservation(token); } finally { await held.release(); } },
+							finishObservation: async (classify) => {
+								if (finished) return false;
+								finished = true;
+								const record = await this.locks.withLock("tool-writes-v1", () => this.readObservation(token));
+								if (!record.concurrent) return true;
+								classify?.((path) => {
+									const key = shellKey(this.workspace, path);
+									const mine = !record.mine || sortedPathOverlaps(record.mine, key);
+									if (!mine) return "foreign";
+									return !record.peers || sortedPathOverlaps(record.peers, key) ? "ambiguous" : "local";
+								});
+								return false;
+							},
+							release: () => this.locks.withLock("tool-writes-v1", async () => {
+								try { await held.release(); } finally { await this.clearObservation(token); }
+							}),
 						} : { release: held.release, workspaceWide: true };
 					} else {
 						const key = targets ? root + "\0" + JSON.stringify(targets) : GLOBAL_SCOPE;
@@ -214,14 +236,48 @@ export class WorkspaceOwnership {
 		}
 	}
 
-	private observationPath(token: string): string { return join(this.directory, "tool-scopes-v1", token + ".solo"); }
+	private async shellTargets(paths: readonly string[]) {
+		if (paths.length > 512) return null;
+		const keys: string[] = [];
+		try {
+			for (const path of paths) {
+				const target = resolve(this.workspace, path);
+				if (path.includes("\0") || path.split(/[\\/]/).includes("..") || await realpath(dirname(target)) !== dirname(target)) return null;
+				const file = await lstat(target).catch((e) => { if (e.code !== "ENOENT") throw e; });
+				if (file && (!file.isFile() || file.nlink !== 1)) return null;
+				keys.push(shellKey(this.workspace, path));
+			}
+			return [...new Set(keys)].sort();
+		} catch { return null; }
+	}
 
-	private async consumeObservation(token: string): Promise<boolean> {
-		try { await rmdir(this.observationPath(token)); return true; }
-		catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-			throw error;
+	private observationPath(token: string): string { return join(this.directory, "tool-scopes-v1", token + ".json"); }
+
+	private async readObservation(token: string): Promise<Observation> {
+		const { digest, ...record } = JSON.parse(await readFile(this.observationPath(token), "utf8"));
+		if (digest !== checksum(canonicalJson([token, record]))) throw new Error("Bash 观察范围校验失败");
+		return record;
+	}
+
+	private async startObservation(token: string, mine: string[] | null, peers: Set<string>) {
+		// 只服务于活跃进程，随租约回收，不是持久化版本索引；入口锁内原子替换即可。
+		const save = async (id: string, data: Observation) => {
+			const file = this.observationPath(id);
+			const temp = await stageJsonReplacement(file, { ...data, digest: checksum(canonicalJson([id, data])) }, 0o600, false);
+			try { await rename(temp, file); }
+			catch (error) { await unlink(temp).catch(() => {}); throw error; }
+		};
+		const record: Observation = { mine, peers: [], concurrent: peers.size > 0 };
+		for (const id of peers) {
+			const peer = await this.readObservation(id);
+			record.peers = combine(record.peers, peer.mine);
+			await save(id, { mine: peer.mine, peers: combine(peer.peers, mine), concurrent: true });
 		}
+		await save(token, record);
+	}
+
+	private async clearObservation(token: string) {
+		await unlink(this.observationPath(token)).catch((error) => { if (error.code !== "ENOENT") throw error; });
 	}
 
 	/** 只信任可由完整登记记录反查的根。无法识别的锁、全局锁和重叠根都必须拒绝。 */
@@ -236,17 +292,18 @@ export class WorkspaceOwnership {
 		} catch { return false; }
 	}
 
-	async localTargets(paths: readonly string[]): Promise<string[] | undefined> {
+	async localTargets(paths: readonly string[], checkout = this.workspace): Promise<string[] | undefined> {
 		try {
 			await this.checkIdentity();
+			if (checkout !== this.workspace && (dirname(checkout) !== dirname(this.workspace) || await realpath(checkout) !== checkout)) return;
 			const local = paths.map((p) => isAbsolute(p) && resolve(p) === p &&
-				!/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(p) ? relative(this.workspace, p).split(sep).join("/") : p);
+				!/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(p) ? relative(checkout, p).split(sep).join("/") : p);
 			// 特殊空格、别名和非常规路径都退回全局保护。
 			if (local.some((p) => p === "." || !/^[\p{L}\p{N}\p{M}_./ -]+$/u.test(p) ||
 				p.split("/").some((part) => part.toLowerCase() === ".git" || (process.platform === "win32" && /[. ]$/.test(part))))) return;
-			await assertNoSymlinkParents(this.workspace, local);
+			await assertNoSymlinkParents(checkout, local);
 			for (const path of local) {
-				const file = await lstat(join(this.workspace, path)).catch((error) => {
+				const file = await lstat(join(checkout, path)).catch((error) => {
 					if (error.code !== "ENOENT") throw error;
 					return undefined;
 				});

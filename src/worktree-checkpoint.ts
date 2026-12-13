@@ -2,9 +2,8 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { readScopedEntries } from "./diff-view.ts";
 import { checksum } from "./encoding.ts";
-import { admitManualFiles, fileStamp, type ManualDraft } from "./manual-checkpoint.ts";
+import { fileStamp } from "./manual-checkpoint.ts";
 import type { PathVersion, SnapshotManifest } from "./model.ts";
-import type { RestoreEngine } from "./restore-engine.ts";
 import { allCompleted } from "./operation-context.ts";
 import { sortedPathOverlaps, sortedStartsWith } from "./path-safety.ts";
 import type { RootDiscovery, RootTopology } from "./root-discovery.ts";
@@ -14,7 +13,7 @@ import type { SnapshotStore } from "./snapshot-store.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { matches, settleToolWrites } from "./write-checkpoint.ts";
 
-/** 在同一工具栅栏内证明：主根快进到了临时工作树的提交，且提交中每一个文件都来自本轮内置写回执。 */
+/** 先验证快进来源，再逐项核验提交与磁盘；同一工具的无关产物不获得合并凭据。 */
 export async function verifyWorktreeMerge(discovery: RootDiscovery, store: SnapshotStore, ownership: WorkspaceOwnership,
 	run: RunWrites, before: SnapshotManifest, after: SnapshotManifest, left: RootTopology | undefined,
 	right: RootTopology | undefined, unknown: ReadonlySet<string>, sibling?: SiblingMerge): Promise<ReadonlyMap<string, MergeReceipt> | undefined> {
@@ -33,8 +32,7 @@ export async function verifyWorktreeMerge(discovery: RootDiscovery, store: Snaps
 	const writeFor = (p: string) => sibling ? sibling.files.get(p) : run.files.get(root + "/" + p);
 	if ((sibling && ((!sibling.includeCommittedOutputs && sibling.files.size !== paths.length) ||
 		[...sibling.files.keys()].some((p) => !files.has(p)))) ||
-		paths.some((p) => !unknown.has(p) || (!writeFor(p) && !sibling?.includeCommittedOutputs) || run.files.has(p)) ||
-		[...unknown].some((p) => !files.has(p) && !sortedStartsWith(paths, p + "/"))) return;
+		paths.some((p) => !unknown.has(p) || (!writeFor(p) && !sibling?.includeCommittedOutputs) || run.files.has(p))) return;
 	if ((await ownership.ownedPaths([...paths, ...sourcePaths])).length !== paths.length + sourcePaths.length) return;
 	const sourceVersions = sourcePaths.flatMap((p) => run.versions.get(p) ?? []);
 	if (sourceVersions.length !== sourcePaths.length || (await ownership.versions.conflicts(sourceVersions.map((v) => ({ ...v, before: v.after })))).length) return;
@@ -43,15 +41,20 @@ export async function verifyWorktreeMerge(discovery: RootDiscovery, store: Snaps
 		readScopedEntries(store, after, targets, true), root ? readScopedEntries(store, after, source, true) : undefined] as const);
 	const receipts = new Map<string, MergeReceipt>();
 	for (const [p, change] of files) {
-		const write = writeFor(p), x = a.get(p), y = b.get(p), z = c?.get(root + "/" + p);
-		if ((x && x.rootPath !== ".") || y?.rootPath !== "." || (root && (z?.rootPath !== root || (write && !matches(write.after, z.entry, false)))) ||
+		const write = root ? run.files.get(root + "/" + p) : undefined, x = a.get(p), y = b.get(p), z = c?.get(root + "/" + p);
+		const proof = sibling?.files.get(p);
+		if (proof && (proof.after.blob !== change.newId || proof.after.mode !== change.newMode ||
+			(!(sibling?.includeCommittedOutputs && proof.scriptBase) &&
+				(proof.before ? proof.before.blob !== change.oldId || proof.before.mode !== change.oldMode : change.oldMode !== 0)))) return;
+		if ((x && x.rootPath !== ".") || (root && (z?.rootPath !== root || (write && !matches(write.after, z.entry, false)))) ||
 			(x ? x.entry.kind !== "file" || x.entry.mode !== change.oldMode || x.entry.blobId !== change.oldId : change.oldMode !== 0) ||
-			y.entry.kind !== "file" || y.entry.mode !== change.newMode || y.entry.blobId !== change.newId ||
-			(write && (!matches(write.before, x?.entry, false) || !matches(write.after, y.entry, false)))) return;
+			(y ? y.rootPath !== "." || y.entry.kind !== "file" || y.entry.mode !== change.newMode || y.entry.blobId !== change.newId
+				: change.newMode !== 0) ||
+			(write && (!matches(write.before, x?.entry, false) || !matches(write.after, y?.entry, false)))) return;
 		const oldBytes = x?.entry.kind === "file" && x.entry.blobId
 			? Buffer.from(await store.readBlob(before.manifestId, x.rootPath, x.entry.blobId, x.entry.relativePath)) : undefined;
-		const stamp = await fileStamp(ownership.workspace, p, true);
-		if (!stamp) return;
+		const stamp = await fileStamp(ownership.workspace, p, y !== undefined);
+		if (!stamp) continue;
 		receipts.set(p, { base: write ? (write.before ? checksum(write.before.bytes) : "absent")
 			: oldBytes ? checksum(oldBytes) : "absent", stamp });
 	}
@@ -72,10 +75,9 @@ async function explainedDelta(before: SnapshotManifest, after: SnapshotManifest,
 	return [...(run.witnesses?.keys() ?? [])].every((p) => !changed.has(p) || done.has(p) || sortedStartsWith(proven, p + "/"));
 }
 
-/** 普通工具与工作树共用净变化核验；只有合并回执需要额外发布版本。 */
-export async function reconcileToolChanges(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
-	before: SnapshotManifest, after: SnapshotManifest, topology: RootTopology, run: RunWrites, delta: readonly string[],
-	manual: () => Promise<ManualDraft | undefined>, capture: (paths: readonly string[]) => Promise<SnapshotManifest>): Promise<readonly PathVersion[] | undefined> {
+/** 仅临时产物消失的快路径。其余候选（含合并）统一在冻结现场后按文件确认。 */
+export async function reconcileToolChanges(store: SnapshotStore, ownership: WorkspaceOwnership,
+	before: SnapshotManifest, after: SnapshotManifest, topology: RootTopology, run: RunWrites, delta: readonly string[]): Promise<readonly PathVersion[] | undefined> {
 	const excluded = run.manualExcludedRoots ?? [];
 	if (run.witnesses === null || run.incompleteWitnesses) return;
 	const stable = new Map([...run.files].filter(([p]) => !sortedPathOverlaps(excluded, p) && !run.witnesses?.has(p)));
@@ -83,17 +85,9 @@ export async function reconcileToolChanges(store: SnapshotStore, ownership: Work
 		{ ...run, failure: undefined, opaque: false, files: stable }, () => Promise.resolve(delta));
 	if (direct.before !== before || direct.after !== after) return;
 	const changed = new Set(delta);
-	const merged = new Map([...(run.witnesses ?? [])].flatMap(([p, w]) =>
-		w.merge && !w.interrupted && changed.has(p) ? [[p, w.merge] as const] : []));
-	const paths = [...new Set([...direct.changedPaths, ...merged.keys()])].sort();
-	if (!await explainedDelta(before, after, run, changed, paths)) return;
+	if (!await explainedDelta(before, after, run, changed, direct.changedPaths)) return;
 	const directVersions = direct.changedPaths.flatMap((p) => run.versions.get(p) ?? []);
 	if (directVersions.length !== direct.changedPaths.length ||
 		(await ownership.versions.conflicts(directVersions.map((v) => ({ ...v, before: v.after })))).length) return;
-	if (!merged.size) return directVersions;
-	const expected = new Set(paths);
-	const files = (await manual())?.files.filter((f) => expected.has(f.path));
-	if (!files || files.length !== paths.length || files.some((f) => merged.has(f.path) && merged.get(f.path)!.stamp !== f.stamp)) return;
-	const bases = new Map([...merged].map(([p, receipt]) => [p, receipt.base]));
-	return admitManualFiles(store, ownership, restore, before, after, await capture(paths), files, bases);
+	return directVersions;
 }

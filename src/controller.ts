@@ -70,6 +70,12 @@ export interface ControllerDependencies {
 	/** 仅在文件版本不同且检查点有工具凭据时准备片段事务；不能证明独立则不移动会话。 */
 	readonly fragmentRestore?: (versions: readonly PathVersion[], source: ManifestId, target: ManifestId, conflicts: readonly string[], action: "undo" | "redo") =>
 		Promise<{ rollback: SnapshotManifest; target: SnapshotManifest; versions: PathVersion[] } | undefined>;
+	/** 锁外读取源内容并准备片段，返回的闭包只在提交锁内复核身份和版本后才能生效。 */
+	readonly previewRestore?: (source: SnapshotManifest, target: SnapshotManifest, plan: RestorePlan, versions: PathVersion[],
+		action: "undo" | "redo") => Promise<{
+			rollback: SnapshotManifest; target: SnapshotManifest; plan: RestorePlan; versions: PathVersion[];
+			current(): Promise<boolean>;
+		} | undefined>;
 	readonly versionConflicts?: (versions: readonly PathVersion[]) => Promise<readonly string[]>;
 	readonly acquireTreeFence?: (changesFiles: boolean, deadlineMs?: number) => Promise<{ release(): Promise<void> }>;
 	readonly findUserEntryAfter: (startEntryId: string) => string | null;
@@ -1471,6 +1477,8 @@ export class UndoControllerImpl implements UndoController {
 				? materializedAfterId ?? checkpoint.afterManifestId
 				: checkpoint.beforeManifestId;
 			const forcePendingCapture = afterPending && materializedAfterId === undefined;
+			let writeVersions = checkpoint.writeVersions?.map((v) => action === "undo" ? { path: v.path, before: v.after, after: v.before } : v);
+			let preview: Awaited<ReturnType<NonNullable<ControllerDependencies["previewRestore"]>>>;
 			let prepared: { target: SnapshotManifest; plan: RestorePlan } | undefined;
 			if (!forcePendingCapture && checkpoint.changedPaths.length && this.dependencies.requiresToolProof?.() && this.dependencies.acquireCommandLock) {
 				try {
@@ -1479,6 +1487,10 @@ export class UndoControllerImpl implements UndoController {
 					] as const));
 					const plan = await profile.measure("plan", () => this.dependencies.planRestore(source, target, checkpoint.changedPaths));
 					prepared = { target, plan };
+					if (writeVersions?.length && checkpoint.writeScope === "tool-files-v1" && !isCheckpointAfterPending(checkpoint)) {
+						try { preview = await this.dependencies.previewRestore?.(source, target, plan, writeVersions, action); }
+						catch (error) { rethrowOperationFailure(error); }
+					}
 				} catch (error) {
 					if (operationFailure(error) !== undefined || isUnconfirmedExit(error)) throw error;
 					return done({ code: "restore_failed_safe", changedFiles: 0 });
@@ -1505,8 +1517,10 @@ export class UndoControllerImpl implements UndoController {
 					message: "该检查点涉及已独立管理的子目录；未修改文件或移动会话" });
 			}
 			let fragment: Awaited<ReturnType<NonNullable<ControllerDependencies["fragmentRestore"]>>>;
-			let writeVersions = checkpoint.writeVersions?.map((v) => action === "undo" ? { path: v.path, before: v.after, after: v.before } : v);
-			if (writeVersions && this.dependencies.versionConflicts) {
+			if (preview && await preview.current()) {
+				fragment = preview;
+				writeVersions = preview.versions;
+			} else if (writeVersions && this.dependencies.versionConflicts) {
 				const conflicts = await this.dependencies.versionConflicts(writeVersions);
 				if (conflicts.length) {
 					const originalTarget = action === "undo" ? checkpoint.beforeManifestId : checkpoint.afterManifestId;
@@ -1537,7 +1551,9 @@ export class UndoControllerImpl implements UndoController {
 			let plan: RestorePlan;
 			let targetLogicalLeaf: string | null;
 			try {
-				if (prepared && !fragment && rollback.manifestId === referenceManifestId) {
+				if (preview && fragment === preview) {
+					({ target, plan } = preview);
+				} else if (prepared && !fragment && rollback.manifestId === referenceManifestId) {
 					({ target, plan } = prepared);
 				} else {
 					target = fragment?.target ?? await profile.measure("load", () =>

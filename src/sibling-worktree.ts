@@ -1,19 +1,36 @@
 import { isUtf8 } from "node:buffer";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 
+import { writeJsonAtomic } from "./atomic-fs.ts";
+import { canonicalJson, checksum, validWriteToken } from "./encoding.ts";
 import type { FileVersions } from "./file-versions.ts";
 import { fileStamp } from "./manual-checkpoint.ts";
 import { MAX_MANUAL_PATHS, type PathVersion } from "./model.ts";
 import { allCompleted, rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkParents } from "./path-safety.ts";
 import type { RootDiscovery, SiblingCheckout } from "./root-discovery.ts";
-import { sameImage, type FileImage, type ToolWrite } from "./session-file-writes.ts";
+import type { FileImage } from "./session-file-writes.ts";
 
-interface SourceWrite extends ToolWrite { readonly stamp: string; readonly version: PathVersion }
+interface ImageId { readonly blob: string; readonly mode: number }
+interface SourceWrite {
+	readonly before: ImageId | null; readonly after: ImageId; readonly stamp: string; readonly version: PathVersion;
+	/** 本次内置写接续的是已核验的脚本中间态，恢复起点仍取快进前的主提交。 */
+	readonly scriptBase: boolean;
+}
+const sameId = (a: ImageId | null, b: ImageId | null) => a?.blob === b?.blob && a?.mode === b?.mode;
+const imageId = (image: FileImage, length: number): ImageId => ({
+	mode: image.mode, blob: createHash(length === 64 ? "sha256" : "sha1").update("blob " + image.bytes.length + "\0").update(image.bytes).digest("hex"),
+});
+
+export interface SiblingHistory {
+	readonly path: string;
+	readonly active: (checkpoint: string) => boolean;
+}
 export interface SiblingMerge {
-	readonly from: string; readonly to: string; readonly common: string; readonly files: ReadonlyMap<string, ToolWrite>;
+	readonly from: string; readonly to: string; readonly common: string; readonly files: ReadonlyMap<string, SourceWrite>;
 	readonly includeCommittedOutputs: boolean;
 }
 export interface SiblingWindow { finish(): Promise<SiblingMerge | undefined>; close(): Promise<void> }
@@ -60,26 +77,84 @@ async function gone(path: string): Promise<boolean> {
 	try { await lstat(path); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
 }
 
-/** 只在本轮内保留一个已登记旁置根的回执。外部绝对路径永不作为主会话检查点路径。 */
+/** 只保留已登记旁置根的来源摘要；外部路径永不作为主会话检查点恢复目标。 */
 export class SiblingWrites {
 	private readonly files = new Map<string, SourceWrite>();
 	invalid = false;
 	private publishing = Promise.resolve();
+	private dirty = new Map<string, string>();
+	private sourceHead: string;
 	constructor(readonly binding: SiblingCheckout, private readonly workspace: string,
 		private readonly discovery: RootDiscovery, private readonly versions: FileVersions,
-		readonly includeCommittedOutputs: boolean) {}
+		readonly includeCommittedOutputs: boolean) { this.sourceHead = binding.sourceHead; }
+
+	/** 私有记录绑定会话、活跃检查点、两个 Git 根及目录身份。正文不写入日志。 */
+	async save(history: SiblingHistory, checkpoint: string) {
+		if (this.invalid) return;
+		const { key, root, mainHead } = this.binding;
+		const data = { schemaVersion: 1, checkpoint, key, root, mainHead, sourceHead: this.sourceHead,
+			created: this.includeCommittedOutputs, files: [...this.files], dirty: [...this.dirty] };
+		await writeJsonAtomic(history.path, { ...data, checksum: checksum(canonicalJson(data)) });
+	}
+
+	static async resume(history: SiblingHistory, workspace: string, discovery: RootDiscovery, versions: FileVersions) {
+		const file = await open(history.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+		try {
+			const stat = await file.stat();
+			if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return;
+			const { checksum: hash, ...data } = JSON.parse(await file.readFile("utf8"));
+			if (data.schemaVersion !== 1 || checksum(canonicalJson(data)) !== hash || !history.active(data.checkpoint) ||
+				!Array.isArray(data.files) || !Array.isArray(data.dirty) || data.files.length > MAX_MANUAL_PATHS || data.dirty.length > MAX_MANUAL_PATHS) return;
+			const binding = await discovery.siblingCheckout(workspace, data.root);
+			if (!binding || binding.key !== data.key || binding.mainHead !== data.mainHead || binding.sourceHead !== data.sourceHead) return;
+			const source = new SiblingWrites(binding, workspace, discovery, versions.forWorkspace(binding.root), data.created === true);
+			for (const [path, entry] of data.files) {
+				if (path !== entry.version.path || !validWriteToken(entry.version.before) || !validWriteToken(entry.version.after)) return;
+				source.files.set(path, entry);
+			}
+			source.dirty = new Map(data.dirty);
+			if (await source.unchanged()) return source;
+		} finally { await file.close(); }
+	}
+
+	private async pendingOutputs() {
+		const paths = await this.discovery.siblingChanges(this.binding.root);
+		if (!paths) return;
+		await assertNoSymlinkParents(this.binding.root, paths);
+		const dirty = new Map<string, string>();
+		for (const path of paths) {
+			if (this.files.has(path)) continue;
+			const stamp = await fileStamp(this.binding.root, path, undefined);
+			if (!stamp) return;
+			dirty.set(path, stamp);
+		}
+		return dirty;
+	}
+
+	async observeOutputs() {
+		if (!this.includeCommittedOutputs) return;
+		const dirty = await this.pendingOutputs();
+		if (!dirty) this.invalid = true;
+		else this.dirty = dirty;
+	}
 
 	record(path: string, before: FileImage | null, after: FileImage, beforeStamp: string | undefined, stamp: string): Promise<void> {
 		// 同一工具批里的并行编辑可能共享一个 JSON 分片，必须串行发布，且在工具栅栏释放前完成。
 		return this.publishing = this.publishing.then(async () => {
 			if (this.invalid) return;
-			const previous = this.files.get(path);
+			const previous = this.files.get(path), size = this.binding.mainHead.length;
+			const left = before && imageId(before, size), right = imageId(after, size);
 			if ((!previous && this.files.size >= MAX_MANUAL_PATHS) || (previous &&
-				(previous.stamp !== beforeStamp || !sameImage(previous.after, before)))) { this.invalid = true; return; }
-			const collapse = previous && sameImage(previous.before, after) ? previous.version : undefined;
+				(previous.stamp !== beforeStamp || !sameId(previous.after, left)))) { this.invalid = true; return; }
+			const output = this.dirty.get(path);
+			if (output && output !== beforeStamp) { this.invalid = true; return; }
+			const scriptBase = previous?.scriptBase ?? (this.includeCommittedOutputs && !!output);
+			this.dirty.delete(path);
+			const collapse = previous && sameId(previous.before, right) ? previous.version : undefined;
 			const v = (await this.versions.record([{ path, before, after, collapse }])).get(path)!;
 			if (previous && previous.version.after !== v.before) { this.invalid = true; return; }
-			this.files.set(path, { before: previous ? previous.before : before, after, stamp, version: previous ? { ...v, before: previous.version.before } : v });
+			this.files.set(path, { before: previous ? previous.before : left, after: right, stamp, scriptBase,
+				version: previous ? { ...v, before: previous.version.before } : v });
 		}).catch((error) => { this.invalid = true; rethrowOperationFailure(error); });
 	}
 
@@ -87,32 +162,48 @@ export class SiblingWrites {
 		const paths = [...this.files.keys()];
 		await assertNoSymlinkParents(this.binding.root, paths);
 		for (const [path, w] of this.files) if (await fileStamp(this.binding.root, path, true) !== w.stamp) return false;
+		if (this.includeCommittedOutputs) {
+			const dirty = await this.pendingOutputs();
+			if (!dirty || dirty.size !== this.dirty.size || [...dirty].some(([path, stamp]) => this.dirty.get(path) !== stamp)) return false;
+		}
 		return !(await this.versions.conflicts([...this.files.values()].map(({ version: v }) => ({ ...v, before: v.after })))).length;
 	}
 
 	async window(): Promise<SiblingWindow | undefined> {
-		if (this.invalid || !this.files.size) return;
+		if (this.invalid || (!this.files.size && !this.includeCommittedOutputs)) return;
 		let a: Awaited<ReturnType<typeof openLog>>, b: typeof a, keep = false;
 		try {
 			const info = await this.discovery.siblingCheckout(this.workspace, this.binding.root);
-			if (info?.key !== this.binding.key || !await this.unchanged()) return;
+			if (info?.key !== this.binding.key || info.mainHead !== this.binding.mainHead || info.sourceHead !== this.sourceHead ||
+				!await this.unchanged()) { this.invalid = true; return; }
 			a = await openLog(info.mainDir); b = await openLog(info.sourceDir);
 			if (!a || !b) return;
 			const main = a, source = b;
 			keep = true;
 			return { close: async () => { await allCompleted([main.close(), source.close()]); }, finish: async () => {
 				try {
-					const m = movement(await main.appended(false));
+					const change = await main.appended(false), m = movement(change);
+					const tail = await source.appended(true), commit = movement(tail);
+					if (change === "") {
+						if (tail !== "") {
+							if (!commit || commit.from !== info.sourceHead || !commit.action.startsWith("commit: ")) { this.invalid = true; return; }
+							this.sourceHead = commit.to;
+						}
+						await this.observeOutputs();
+						return;
+					}
 					if (this.invalid || !m || m.from !== info.mainHead || m.to === m.from ||
 						![`merge ${info.branch}: Fast-forward`, `merge refs/heads/${info.branch}: Fast-forward`].includes(m.action)) return;
-					const tail = await source.appended(true), commit = movement(tail);
 					if (info.sourceHead === m.to ? tail !== "" : !commit || commit.from !== info.sourceHead ||
 						commit.to !== m.to || !commit.action.startsWith("commit: ")) return;
 					const current = await this.discovery.siblingCheckout(this.workspace, info.root);
+					if (current && commit) await this.observeOutputs();
 					if (current ? current.key !== info.key || current.sourceHead !== m.to || current.mainHead !== m.to || !await this.unchanged()
 						: !await gone(info.root) || !await gone(info.sourceDir)) return;
+					if (this.invalid) return;
+					this.invalid = true; // 合并回执只可消费一次。
 					return { from: m.from, to: m.to, common: info.common, includeCommittedOutputs: this.includeCommittedOutputs,
-						files: new Map([...this.files].filter(([, w]) => !sameImage(w.before, w.after))) };
+						files: new Map([...this.files].filter(([, w]) => !sameId(w.before, w.after))) };
 				} catch (error) { rethrowOperationFailure(error); return; }
 			} };
 		} catch (error) { rethrowOperationFailure(error); return; }

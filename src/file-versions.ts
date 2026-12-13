@@ -138,6 +138,14 @@ export class FileVersions {
 		}
 	}
 
+	/** 乐观读不占发布锁；必须在取得目标租约后再核对，不能仅凭字节一致跳过版本检查。 */
+	async head(path: string): Promise<string | undefined> {
+		let head: string | undefined;
+		await this.visit([{ path }], (_, value) => { head = value; return undefined; },
+			{ readOnly: true, allowMissingDirectory: true });
+		return head;
+	}
+
 	async record(writes: readonly { path: string; before: FileImage | null; after: FileImage; collapse?: PathVersion }[]): Promise<Map<string, PathVersion>> {
 		const versions = new Map<string, PathVersion>();
 		await this.visit(writes, (write, head) => {

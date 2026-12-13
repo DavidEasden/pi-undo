@@ -10,6 +10,7 @@ import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FileVersions } from "../src/file-versions.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import { IdleMaintenance } from "../src/idle-maintenance.ts";
+import * as journalModule from "../src/journal.ts";
 import { JournalStore } from "../src/journal.ts";
 import * as nativeSync from "../src/native-sync.ts";
 import { nativeExecutable } from "../src/native-restore.ts";
@@ -385,6 +386,52 @@ it("内置工具搜索和只读 codemode 不持锁，嵌套写入仍须等待并
 	} finally { await t.dispose(); }
 });
 
+it.each(["files", "git"])("%s：内置 codemode 同时派发多个目标，不等无关文件锁并保留同文件顺序", async (backend) => {
+	const t = await setup(backend);
+	vi.stubEnv("PI_UNDO_TOOL_WAIT_MS", "700");
+	try {
+		const h = await t.open(t.workspace, undefined, undefined, ["codemode"]);
+		const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
+		const held = await owner.acquireToolFence(undefined, ["隔离"]);
+		const fence = vi.spyOn(WorkspaceOwnership.prototype, "acquireToolFence");
+		try {
+			await call(h, "codemode", { code: `
+				const results = await Promise.allSettled([
+					tools.write({ path: "A", content: "甲" }),
+					tools.edit({ path: ${JSON.stringify(join(t.workspace, "B"))}, edits: [{ oldText: "0", newText: "乙" }] }),
+					tools.write({ path: "sub/B", content: "丙" })
+				]);
+				await tools.edit({ path: "A", edits: [{ oldText: "甲", newText: "最终" }] });
+				return results;
+			` });
+			expect(fence.mock.calls.map(([, scope]) => scope)).toEqual(expect.arrayContaining([["A"], [join(t.workspace, "B")], ["sub/B"]]));
+			expect(fence.mock.calls.every(([, scope]) => Array.isArray(scope) && scope.length === 1)).toBe(true);
+			expect(paths(h), JSON.stringify(h.notices)).toEqual(["A", "B", "sub/B"]);
+		} finally { await held.release(); }
+		const files = ["A", "B", "sub/B"];
+		expect(await Promise.all(files.map(t.disk))).toEqual(["最终", "乙", "丙"]);
+		await h.session.prompt("/undo"); expect(await Promise.all(files.map(t.disk))).toEqual(["0", "0", "0"]);
+		await h.session.prompt("/redo"); expect(await Promise.all(files.map(t.disk))).toEqual(["最终", "乙", "丙"]);
+	} finally { await t.dispose(); }
+});
+
+it("codemode 内的单文件等待不占用同批其他目标，完成的目标立即交还", async () => {
+	const t = await setup("files");
+	const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
+	const gate = await owner.acquireToolFence(undefined, ["A"]);
+	let task: Promise<void> | undefined, released = false;
+	try {
+		const h = await t.open(t.workspace, undefined, undefined, ["codemode"]);
+		task = call(h, "codemode", { code: 'return await Promise.allSettled([tools.write({path:"A",content:"甲"}), tools.write({path:"B",content:"乙"})])' });
+		await vi.waitFor(async () => expect(await t.disk("B")).toBe("乙"), { timeout: 3500 });
+		expect(await t.disk("A")).toBe("0");
+		await (await owner.acquireToolFence({ deadlineMs: Date.now() + 1000, label: "独立交还" }, ["B"])).release();
+		await gate.release(); released = true; await task;
+		expect(paths(h)).toEqual(["A", "B"]);
+		await h.session.prompt("/undo"); expect(await Promise.all(["A", "B"].map(t.disk))).toEqual(["0", "0"]);
+	} finally { if (!released) await gate.release(); await task?.catch(() => {}); await t.dispose(); }
+});
+
 it("同根不同文件的真实工具能够并行执行，版本头独立撤回，绝对路径也受保护", async () => {
 	const t = await setup("files");
 	let start!: () => void, release!: () => void;
@@ -430,6 +477,39 @@ it.each(["write", "edit"])("同文件 %s 在另一窗口预检期间可完成，
 		await b.session.prompt("/redo"); await a.session.prompt("/redo");
 		expect(await t.disk("A")).toBe("甲 乙");
 	} finally { release(); await Promise.allSettled([first, second]); await t.dispose(); }
+});
+
+it.each(["write", "edit"])("同文件 %s 的锁外预演过期时，拒绝全文覆盖或重匹配独立片段", async (tool) => {
+	const t = await setup("files");
+	let start!: () => void, release!: () => void;
+	const entered = new Promise<void>((ok) => { start = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let first: Promise<void> | undefined;
+	try {
+		await writeFile(join(t.workspace, "A"), "左 右");
+		const a = await t.open(), b = await t.open();
+		const acquire = WorkspaceOwnership.prototype.acquireToolFence;
+		const read = vi.spyOn(FileVersions.prototype, "head");
+		vi.spyOn(WorkspaceOwnership.prototype, "acquireToolFence").mockImplementationOnce(async function (this: WorkspaceOwnership, ...args) {
+			start(); await gate;
+			return acquire.apply(this, args);
+		});
+		first = call(a, tool, tool === "write" ? { path: "A", content: "过期" } :
+			{ path: "A", edits: [{ oldText: "左", newText: "甲" }] });
+		await Promise.race([entered, first.then(() => { throw new Error("未准备文件写入"); })]);
+		expect(read).toHaveBeenCalledWith("A");
+		await write(b, "A", "左 乙");
+		release(); await first;
+		if (tool === "write") {
+			expect(paths(a)).toEqual([]);
+			expect(a.session.messages.filter((m) => m.role === "toolResult" && m.isError)).toHaveLength(1);
+		} else {
+			expect(paths(a)).toEqual(["A"]);
+			expect(await t.disk("A")).toBe("甲 乙");
+			await a.session.prompt("/undo");
+		}
+		expect(await t.disk("A")).toBe("左 乙");
+		await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("左 右");
+	} finally { release(); await first?.catch(() => {}); await t.dispose(); }
 });
 
 it("两个窗口同时编辑同一文件的不同片段，实际顺序下均可独立撤销", async () => {
@@ -502,6 +582,58 @@ it("同文件撤销和重做可并行规划，提交时按最新版本保留各�
 			expect(await t.disk("A")).toBe(action === "undo" ? "甲0\n乙0\n" : "甲1\n乙1\n");
 		}
 	} finally { await t.dispose(); }
+});
+
+it("撤销在锁外合成片段期间允许同文件提交，过期计划不得复活另一窗口已撤销的内容", async () => {
+	const t = await setup("files");
+	let start!: () => void, release!: () => void;
+	const entered = new Promise<void>((ok) => { start = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let first: Promise<void> | undefined;
+	try {
+		const a = await t.open(), b = await t.open();
+		await writeFile(join(t.workspace, "A"), "左\n右\n");
+		await write(a, "A", "甲\n右\n"); await write(b, "A", "甲\n乙\n");
+		const rebase = FileVersions.prototype.rebase;
+		vi.spyOn(FileVersions.prototype, "rebase").mockImplementationOnce(async function (this: FileVersions, ...args) {
+			const result = await rebase.apply(this, args);
+			start(); await gate;
+			return result;
+		});
+		first = a.session.prompt("/undo");
+		await Promise.race([entered, first.then(() => { throw new Error("没有进入片段合成"); })]);
+		await b.session.prompt("/undo"); expect(b.notices.at(-1)?.text).toContain("ok files:1");
+		expect(await t.disk("A")).toBe("甲\n右\n");
+		release(); await first;
+		expect(a.notices.at(-1)?.text).toContain("ok files:1"); expect(await t.disk("A")).toBe("左\n右\n");
+	} finally { release(); await first?.catch(() => {}); await t.dispose(); }
+});
+
+it("重启恢复在读游标期间不占同文件租约，提交前拒绝插入的新版本", async () => {
+	const t = await setup("files");
+	let start!: () => void, release!: () => void;
+	const entered = new Promise<void>((ok) => { start = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let restart: Promise<SdkHarness> | undefined;
+	try {
+		const a = await t.open(), b = await t.open();
+		await write(a, "A", "甲");
+		const file = a.session.sessionFile!;
+		const failure = vi.spyOn(JournalStore.prototype, "markCommitted").mockRejectedValueOnce(new Error("模拟提交中断"));
+		await a.session.prompt("/undo"); failure.mockRestore(); await t.close(a);
+		const inspect = journalModule.inspectCursorMarkers;
+		vi.spyOn(journalModule, "inspectCursorMarkers").mockImplementationOnce(async (...args) => {
+			const cursor = await inspect(...args);
+			start(); await gate;
+			return cursor;
+		});
+		restart = t.open(t.workspace, file);
+		await Promise.race([entered, restart.then(() => { throw new Error("未进入恢复预读"); })]);
+		vi.stubEnv("PI_UNDO_TOOL_WAIT_MS", "750");
+		await write(b, "A", "乙"); expect(await t.disk("A")).toBe("乙");
+		release();
+		const again = await restart;
+		expect(again.runtime().controller.history().locked).toBe(true);
+		expect(await t.disk("A")).toBe("乙");
+	} finally { release(); await restart?.catch(() => {}); await t.dispose(); }
 });
 
 it("重启补交 A 的事务期间可独立撤销 B，另一窗口不会把恢复中的事务当成遗留", async () => {
@@ -668,36 +800,89 @@ it("同名自定义 bash 和混合未知工具仍须全局协调", async () => {
 	} finally { await held.release(); await t.dispose(); }
 });
 
-it.each(["同根", "父先", "子先"])("%s 的两个真实 Bash 重叠执行并独立结算，不把对方的文件带入撤销", async (kind) => {
+it.each(["同根", "父先", "子先", "子先跨界"])("%s 的两个真实 Bash 重叠执行并独立结算，不把对方的文件带入撤销", async (kind) => {
 	const t = await setup("files");
 	const started = join(t.root, "开始"), done = join(t.root, "完成");
 	let active: Promise<void> | undefined, second: Promise<void> | undefined;
 	try {
-		const a = await t.open(kind === "子先" ? t.sub : t.workspace);
+		const a = await t.open(kind.startsWith("子先") ? t.sub : t.workspace);
 		const b = await t.open(kind === "父先" ? t.sub : t.workspace);
-		const target = kind === "子先" ? "sub/B" : "B";
+		const target = kind === "子先跨界" ? "sub/B" : "B";
+		const onDisk = kind === "父先" ? "sub/B" : target;
 		active = call(a, "bash", { command: `printf 甲 > X && touch '${started}' && while [ ! -f '${done}' ]; do sleep 0.05; done` });
 		await vi.waitFor(async () => expect((await lstat(started)).isFile()).toBe(true), { timeout: 5_000 });
 		second = call(b, "bash", { command: "printf 乙 > " + target });
 		expect(await Promise.race([second.then(() => true), delay(4_000).then(() => false)])).toBe(true);
-		expect(await t.disk(kind === "同根" ? "B" : "sub/B")).toBe("乙");
-		expect(paths(b)).toEqual([]);
+		expect(await t.disk(onDisk)).toBe("乙");
+		expect(paths(b)).toEqual([target]);
 		await writeFile(done, "结束"); await active;
+		expect(paths(a)).toEqual(["X"]);
+		if (kind === "子先跨界") {
+			// 父窗口的命令本身不等待；子窗口结算并正式登记边界后，父窗口不能恢复其下文件。
+			await refuses(b, "undo", "nested_workspace_conflict");
+			await a.session.prompt("/undo");
+			await expect(t.disk("sub/X")).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await t.disk("sub/B")).toBe("乙");
+			return;
+		}
 		for (const h of [a, b]) {
-			expect(paths(h)).toEqual([]);
 			expect(h.runtime().controller.manualPreview!()).toBeUndefined();
 			expect(h.notices.some((n) => /待确认|undo-checkpoint|等待写入锁/.test(n.text))).toBe(false);
-			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok files:0");
+			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok files:1");
+			if (h === a) expect(await t.disk(onDisk)).toBe("乙");
 		}
+		await expect(t.disk(kind === "子先" ? "sub/X" : "X")).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await t.disk(onDisk)).toBe("0");
+		await b.session.prompt("/redo"); await a.session.prompt("/redo");
 		expect(await t.disk(kind === "子先" ? "sub/X" : "X")).toBe("甲");
-		expect(await t.disk(kind === "同根" ? "B" : "sub/B")).toBe("乙");
+		expect(await t.disk(onDisk)).toBe("乙");
 		await call(b, "bash", { command: "printf 丙 > " + target });
 		expect(paths(b)).toEqual([target]);
 		await b.session.prompt("/undo");
-		expect(await t.disk(kind === "同根" ? "B" : "sub/B")).toBe("乙");
+		expect(await t.disk(onDisk)).toBe("乙");
 	} finally {
 		await writeFile(done, "结束"); await Promise.allSettled([active, second]); await t.dispose();
 	}
+});
+
+it("并发 Bash 在回执前覆盖共同文件，不丢同批其他文件的回执", async () => {
+	const t = await setup("files");
+	const ready = join(t.root, "先写完"), done = join(t.root, "后写完");
+	let active: Promise<void> | undefined;
+	try {
+		const a = await t.open(), b = await t.open();
+		active = call(a, "bash", { command: `printf 一 > 共同 && printf 甲 > A && touch '${ready}' && while [ ! -f '${done}' ]; do sleep 0.05; done` });
+		await vi.waitFor(async () => expect((await lstat(ready)).isFile()).toBe(true), { timeout: 5000 });
+		await call(b, "bash", { command: "printf 二 > 共同 && printf 乙 > B" });
+		await writeFile(done, "结束"); await active;
+		expect([paths(a), paths(b)]).toEqual([["A"], ["B"]]);
+		await a.session.prompt("/undo"); await b.session.prompt("/undo");
+		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["0", "0", "二"]);
+	} finally { await writeFile(done, "结束"); await active?.catch(() => {}); await t.dispose(); }
+});
+
+it.each(["files", "git"])("%s：并发 Bash 部分交叉只排除共同文件，先退出的版本可在重启后撤销", async (backend) => {
+	const t = await setup(backend);
+	let entered!: () => void, release!: () => void;
+	const ready = new Promise<void>((ok) => { entered = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let active: Promise<void> | undefined;
+	try {
+		const a = await t.open(t.workspace, undefined, (pi) => pi.on("tool_call", async (e) => {
+			if (e.toolName === "bash") { entered(); await gate; }
+		})), b = await t.open();
+		active = call(a, "bash", { command: "printf 甲 > A && printf 一 > 共同" });
+		await Promise.race([ready, active.then(() => { throw new Error("未进入 Bash"); })]);
+		await call(b, "bash", { command: "printf 乙 > B && printf 二 > 共同" });
+		expect(paths(b)).toEqual(["B"]);
+		release(); await active;
+		expect(paths(a)).toEqual(["A"]);
+		const file = b.session.sessionFile!; await t.close(b);
+		const again = await t.open(t.workspace, file);
+		await again.session.prompt("/undo"); await a.session.prompt("/undo");
+		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["0", "0", "一"]);
+		await a.session.prompt("/redo"); await again.session.prompt("/redo");
+		expect(await Promise.all(["A", "B", "共同"].map(t.disk))).toEqual(["甲", "乙", "一"]);
+	} finally { release(); await Promise.allSettled([active]); await t.dispose(); }
 });
 
 it("并发 Bash 写同一文件，即使字节回到老版本，老检查点也不能覆盖", async () => {
