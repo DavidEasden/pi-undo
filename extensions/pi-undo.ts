@@ -336,7 +336,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			}
 			// 1 = 最近一次 run（栈顶）。
 			const checkpoint = checkpoints[checkpoints.length - position]!;
-			const label = runLabel(checkpoint.rawPrompt, position) + (checkpoint.review?.length ? `（含 ${checkpoint.review.length} 个待确认文件）` : "");
+			const label = runLabel(checkpoint.rawPrompt, position) + (checkpoint.review?.length
+				? `（含 ${checkpoint.review.length} 个${checkpoint.reviewOptional ? "可补记" : "待确认"}文件）` : "");
 			try {
 				let afterManifestId = checkpoint.afterManifestId;
 				if (isCheckpointAfterPending(checkpoint)) {

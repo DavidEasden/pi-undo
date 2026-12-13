@@ -17,20 +17,20 @@ import { matches, WriteConflict } from "./write-checkpoint.ts";
 export interface ManualFile extends ReviewFile {
 	readonly proven?: PathVersion;
 }
-export interface ManualDraft { readonly after: SnapshotManifest; readonly files: readonly ManualFile[] }
+export interface ManualDraft { readonly after: SnapshotManifest; readonly files: readonly ManualFile[]; readonly optional?: true }
 export interface ManualPreview { readonly id: string; readonly files: readonly Pick<ManualFile, "path" | "status">[] }
 
 type Entries = Awaited<ReturnType<typeof readScopedEntries>>;
 
 /** 身份变化即拒绝，不能把目录、符号链接或其他硬链接当成可恢复的普通文件。 */
-export async function fileStamp(workspace: string, path: string, present: boolean, observed?: BigIntStats): Promise<string | undefined> {
+export async function fileStamp(workspace: string, path: string, present: boolean | undefined, observed?: BigIntStats): Promise<string | undefined> {
 	const absolute = join(workspace, path);
 	const inspect = (p: string) => lstat(p, { bigint: true }).catch((error) => {
 		if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
 		throw error;
 	});
 	const [parent, file] = await allCompleted([inspect(dirname(absolute)), inspect(absolute)] as const);
-	if (!parent?.isDirectory() || !parent.ino || present !== (file !== undefined)) return undefined;
+	if (!parent?.isDirectory() || !parent.ino || (present !== undefined && present !== (file !== undefined))) return undefined;
 	const directory = `${parent.dev}:${parent.ino}:${parent.birthtimeNs}`;
 	if (!file) return directory + "/absent";
 	// 旁置回执要绑定刚读过字节的 inode；不能给观察后同名换入的文件签发凭据。

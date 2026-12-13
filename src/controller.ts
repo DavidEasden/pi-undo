@@ -1039,7 +1039,7 @@ export class UndoControllerImpl implements UndoController {
 			changedFiles = changedPaths.length;
 			const endLeafId = this.dependencies.getLogicalLeafId() ?? staged.startEntryId;
 			const checkpoint = this.createCheckpoint({ ...staged, before: checkpointBefore }, after, changedPaths, userEntryId,
-				endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)), draft?.files);
+				endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)), draft);
 			failureStage = "settled.checkpoint";
 			const checkpointEntryId = await measure("settled.checkpoint", () =>
 				this.dependencies.appendControl("pi-undo:checkpoint", checkpoint));
@@ -1447,7 +1447,7 @@ export class UndoControllerImpl implements UndoController {
 			const redo = action === "redo" ? this.redoStack.at(-1) : undefined;
 			const checkpoint = action === "undo" ? this.undoStack.at(-1) : redo?.checkpoint;
 			if (checkpoint === undefined) return done(noop());
-			if (checkpoint.review) return done({ code: "review_required", changedFiles: 0,
+			if (checkpoint.review && !checkpoint.reviewOptional) return done({ code: "review_required", changedFiles: 0,
 				message: "本轮还有待确认文件，请运行 /undo-checkpoint 选择范围" });
 			if (checkpoint.changedPaths.length && this.dependencies.requiresToolProof?.() && checkpoint.writeScope === undefined) {
 				return done({ code: "legacy_scope_unverified", changedFiles: 0, message: "旧检查点没有窗口写入凭据；可用 /diff 查看，未更改文件或会话" });
@@ -2054,7 +2054,7 @@ export class UndoControllerImpl implements UndoController {
 		userEntryId: string,
 		endLeafId: string,
 		writeVersions?: readonly PathVersion[],
-		review?: CheckpointRecord["review"],
+		draft?: ManualDraft,
 	): CheckpointRecord {
 		const payload = {
 			schemaVersion: 1 as const,
@@ -2066,7 +2066,8 @@ export class UndoControllerImpl implements UndoController {
 			endLeafId,
 			rawPrompt: staged.rawPrompt,
 			...(writeVersions ? { writeScope: "tool-files-v1" as const, writeVersions } : {}),
-			...(review ? { review } : {}),
+			...(draft ? { review: draft.files } : {}),
+			...(draft?.optional ? { reviewOptional: true as const } : {}),
 			beforeManifestId: staged.before.manifestId,
 			afterManifestId: after.manifestId,
 			changedPaths: [...changedPaths].sort(),

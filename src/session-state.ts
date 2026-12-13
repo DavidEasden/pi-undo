@@ -344,6 +344,7 @@ function checkpointFromEntry(entry: SessionEntry, expectedIdentity: SessionFileI
 			if (record.writeScope !== "tool-files-v1" || record.beforeManifestId === record.afterManifestId ||
 				!validReview(record.review, record.changedPaths) || !isCanonicalChangedPaths(record.review.map((f) => f.path))) throw new Error("待确认范围无效");
 			fields.push("review");
+			if (record.reviewOptional === true && record.review.length) fields.push("reviewOptional");
 			fields.sort();
 		}
 		fields.push("writeScope", "writeVersions");

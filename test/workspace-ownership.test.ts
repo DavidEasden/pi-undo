@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { link, lstat, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -113,7 +113,65 @@ describe("持久工作区归属边界", () => {
 		await (await parent.acquireToolFence()).release();
 	});
 
-	it("整根 Bash 保护同根、父子及已知旁置工作树，不影响无关项目；越界混合目标不能降级", async () => {
+	it("另一进程的同根和子根 Bash 可先完成，两侧均失去独占凭据，发布与恢复仍协调", async () => {
+		const child = join(workspace, "sub");
+		await mkdir(child);
+		const parent = await WorkspaceOwnership.open(registry, workspace);
+		const sub = await WorkspaceOwnership.open(registry, child);
+		const shell = { workspacePaths: [] };
+		const first = await parent.acquireToolFence(undefined, shell);
+		const limit = () => ({ deadlineMs: Date.now() + 150, label: "测试" });
+		try {
+			const script = `
+				import { WorkspaceOwnership } from ${JSON.stringify(new URL("../src/workspace-ownership.ts", import.meta.url).href)};
+				for (const root of ${JSON.stringify([workspace, child])}) {
+					const owner = await WorkspaceOwnership.open(${JSON.stringify(registry)}, root);
+					const lease = await owner.acquireToolFence({ deadlineMs: Date.now() + 1500, label: "共享" }, { workspacePaths: [] });
+					try { if (await lease.finishObservation()) throw new Error("并发观察不能自动认领"); }
+					finally { await lease.release(); }
+				}
+			`;
+			const worker = spawn(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", script]);
+			let error = "";
+			worker.stderr.on("data", (data) => { error += data; });
+			expect((await once(worker, "close"))[0], error).toBe(0);
+			expect(await first.finishObservation!()).toBe(false);
+			const publish = await sub.acquirePublication(limit());
+			try {
+				await (await parent.acquireToolFence(limit(), shell)).release();
+				await expect(parent.acquirePublication(limit())).rejects.toMatchObject({ code: "lock_timeout" });
+			} finally { await publish.release(); }
+			await expect(sub.acquireToolFence(limit(), ["A"])).rejects.toMatchObject({ code: "lock_timeout" });
+			await expect(parent.acquireTreeFence(true, Date.now() + 150)).rejects.toMatchObject({ code: "lock_timeout" });
+		} finally { await first.release(); }
+		const next = await sub.acquireToolFence(limit(), shell);
+		try { expect(await next.finishObservation!()).toBe(true); }
+		finally { await next.release(); }
+		expect(await readdir(join(registry, "tool-scopes-v1"))).toEqual([]);
+	});
+
+	it("已退出进程的共享租约过期后回收其观察凭据，不影响后续 Bash", async () => {
+		const owner = await WorkspaceOwnership.open(registry, workspace);
+		const script = `
+			import { WorkspaceOwnership } from ${JSON.stringify(new URL("../src/workspace-ownership.ts", import.meta.url).href)};
+			const owner = await WorkspaceOwnership.open(${JSON.stringify(registry)}, ${JSON.stringify(workspace)});
+			await owner.acquireToolFence(undefined, { workspacePaths: [] });
+		`;
+		const worker = spawn(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", script]);
+		expect((await once(worker, "close"))[0]).toBe(0);
+		const dir = join(registry, "tool-scopes-v1");
+		const scope = join(dir, (await readdir(dir)).find((s) => s.endsWith(".lock"))!);
+		const file = join(scope, (await readdir(scope)).find((s) => s.startsWith("owner."))!);
+		const dead = JSON.parse(await readFile(file, "utf8"));
+		expect(dead.pid).toBe(worker.pid);
+		await writeFile(file, JSON.stringify({ ...dead, leaseExpiresAt: Date.now() - 1 }));
+		const next = await owner.acquireToolFence(undefined, { workspacePaths: [] });
+		try { expect(await next.finishObservation!()).toBe(true); }
+		finally { await next.release(); }
+		expect(await readdir(dir)).toEqual([]);
+	});
+
+	it("Bash 混合写入保护同根、父子及已知旁置工作树，不影响无关项目；越界混合目标不能降级", async () => {
 		const parent = await WorkspaceOwnership.open(registry, workspace);
 		const create = async (root: string) => {
 			await mkdir(root);

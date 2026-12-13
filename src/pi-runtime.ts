@@ -468,12 +468,26 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const versions = await reconcileToolChanges(store, ownership, restore, before, after, toolTopologies.get(after)!, run, delta, manual, capture);
 			if (versions) return { after, versions };
 			const draft = await manual();
-			// 有完整首尾快照却没有可安全认领的文件时，保留该轮；只有明确跳过才可仅撤对话。
-			if (!draft) return { after, versions: [], draft: { after, files: [] } };
+			// 共享 Bash 的不明差异不阻塞撤销；未知扩展和主动要求复核的会话仍走确认流程。
+			const optional = run.workspaceReview && process.env.PI_UNDO_BASH_REVIEW !== "1";
+			if (!draft) return { after, versions: [], draft: optional ? undefined : { after, files: [] } };
 			const proven = draft.files.flatMap((f) => f.proven ? [f.proven] : []);
-			const files = draft.files.filter((f) => !f.proven);
+			const outputs = optional ? draft.files.filter((f) => !f.proven && run.witnesses?.get(f.path)?.bashStamp === f.stamp) : [];
+			if (outputs.length) {
+				try {
+					// 必须同时通过工具内容回执、窗口内身份、完整快照、归属和当前版本复核。
+					const live = await capture(outputs.map((f) => f.path));
+					const accepted = await admitManualFiles(store, ownership, restore, before, after, live, outputs);
+					proven.push(...accepted);
+					proven.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+				} catch (error) {
+					if (!(error instanceof WriteConflict)) throw error;
+				}
+			}
 			if (proven.length) await ownership.claim();
-			return { after, versions: proven, draft: files.length ? { after, files } : undefined };
+			const recorded = new Set(proven.map((v) => v.path));
+			const files = draft.files.filter((f) => !recorded.has(f.path));
+			return { after, versions: proven, draft: files.length ? { after, files, ...(optional ? { optional: true as const } : {}) } : undefined };
 		},
 		admitManual: async (before, after, files, claimBudgetMs) => {
 			if (!await manualSessionBound()) throw new Error("无法核验补点会话身份");
@@ -692,7 +706,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (settlement.outcome === "failed" && settlement.failureStage === "settled.writeProof") {
 				const detail = writeProofNotice ? `：${writeProofNotice}` : "";
 				context.ui.notify(`本轮无法确认文件写入归属${detail}。本轮未建立撤销点，旧记录仍可用 /diff 查看。`, "warning");
-			} else if (settlement.outcome === "ok") {
+			} else if (settlement.outcome === "ok" && process.env.PI_UNDO_BASH_REVIEW === "1") {
 				const preview = controller?.manualPreview();
 				if (preview && !preview.files.length) context.ui.notify("本轮有无法核验的文件变化，未授予文件恢复权限。撤销时可选择仅撤对话。", "warning");
 				else if (preview) context.ui.notify(`本轮已记录 ${settlement.changedFiles ?? 0} 个文件，另有 ${preview.files.length} 个待确认。撤销时选择，或用 /undo-checkpoint 提前确认。`, "info");

@@ -94,6 +94,8 @@ export interface CheckpointRecord {
 	readonly endLeafId: string;
 	readonly rawPrompt: string;
 	readonly review?: readonly ReviewFile[];
+	/** 未核验的 Bash 输出只供主动补记，普通撤销、重做不包含这些路径。 */
+	readonly reviewOptional?: true;
 	readonly writeScope?: "tool-files-v1" | "manual-files-v1";
 	readonly writeVersions?: readonly PathVersion[];
 	readonly beforeManifestId: ManifestId;

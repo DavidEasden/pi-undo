@@ -215,6 +215,7 @@ it("显式恢复时注销和重新登记共用时限，注销争用后仍可读�
 });
 
 it("补记和显式恢复争用时返回 busy，不放行缺少保护的写入，重试能完成", async () => {
+	vi.stubEnv("PI_UNDO_BASH_REVIEW", "1");
 	const t = await setup("files");
 	try {
 		const h = await t.open();
@@ -400,7 +401,7 @@ it("同根不同文件的真实工具能够并行执行，版本头独立撤回�
 	} finally { release(); await Promise.allSettled([first, second]); await t.dispose(); }
 });
 
-it("独立项目的 Bash 能在另一项目写入期间完成执行和待确认结算", async () => {
+it("独立项目的 Bash 能在另一项目写入期间完成执行和自动结算", async () => {
 	const t = await setup("files"), otherRoot = join(t.root, "另一个项目");
 	await mkdir(otherRoot);
 	let entered!: () => void, release!: () => void;
@@ -418,7 +419,7 @@ it("独立项目的 Bash 能在另一项目写入期间完成执行和待确认�
 		expect(await readFile(join(otherRoot, "中文 文件.txt"), "utf8")).toBe("乙");
 		shell = call(b, "bash", { command: "printf 1 > X" });
 		expect(await Promise.race([shell.then(() => true), delay(3000).then(() => false)])).toBe(true);
-		expect(b.runtime().controller.manualPreview!()?.files.map((file) => file.path)).toEqual(["X"]);
+		expect(paths(b)).toEqual(["X"]);
 		expect(await t.disk("A")).toBe("0");
 		release(); await active;
 		expect(await t.disk("A")).toBe("甲");
@@ -426,7 +427,7 @@ it("独立项目的 Bash 能在另一项目写入期间完成执行和待确认�
 	} finally { release(); await Promise.allSettled([active, independent, shell]); await t.dispose(); }
 });
 
-it.each(["files", "git"])("%s 长 Bash 不阻塞独立项目的写入和 Bash，两个窗口分别确认撤销", async (backend) => {
+it.each(["files", "git"])("%s 长 Bash 不阻塞独立项目的写入和 Bash，两个窗口分别直接撤销", async (backend) => {
 	const t = await setup(backend), otherRoot = join(t.root, "独立项目");
 	await mkdir(otherRoot);
 	let start!: () => void, release!: () => void;
@@ -445,9 +446,8 @@ it.each(["files", "git"])("%s 长 Bash 不阻塞独立项目的写入和 Bash，
 		expect(await readFile(join(otherRoot, "A"), "utf8")).toBe("丙");
 		release(); await long;
 		for (const h of [a, b]) {
-			const preview = h.runtime().controller.manualPreview!()!;
-			expect(preview.files.map((file) => file.path)).toEqual(["A"]);
-			await h.session.prompt("/undo " + preview.id + " all");
+			expect(paths(h)).toEqual(["A"]);
+			await h.session.prompt("/undo");
 		}
 		expect(await t.disk("A")).toBe("0");
 		expect(await readFile(join(otherRoot, "A"), "utf8")).toBe("乙");
@@ -471,7 +471,7 @@ it.each(["Bash 在前", "写工具在前", "嵌套"])("%s：内置 Bash 不因�
 			expect(await t.disk("A")).toBe("写");
 		}
 		expect(await t.disk("B")).toBe("新");
-		expect(h.runtime().controller.manualPreview!()?.files.map((file) => file.path)).toEqual(["B"]);
+		expect(paths(h)).toEqual(kind === "嵌套" ? ["B"] : ["A", "B"]);
 	} finally { await held.release(); await t.dispose(); }
 });
 
@@ -494,7 +494,65 @@ it("同名自定义 bash 和混合未知工具仍须全局协调", async () => {
 	} finally { await held.release(); await t.dispose(); }
 });
 
-it.each([false, true])("父目录 Bash 仍保护子项目：工具自动继续或由 Esc 取消，模型断流不占锁；取消=%s", async (cancel) => {
+it.each(["同根", "父先", "子先"])("%s 的两个真实 Bash 重叠执行并独立结算，不把对方的文件带入撤销", async (kind) => {
+	const t = await setup("files");
+	const started = join(t.root, "开始"), done = join(t.root, "完成");
+	let active: Promise<void> | undefined, second: Promise<void> | undefined;
+	try {
+		const a = await t.open(kind === "子先" ? t.sub : t.workspace);
+		const b = await t.open(kind === "父先" ? t.sub : t.workspace);
+		const target = kind === "子先" ? "sub/B" : "B";
+		active = call(a, "bash", { command: `printf 甲 > X && touch '${started}' && while [ ! -f '${done}' ]; do sleep 0.05; done` });
+		await vi.waitFor(async () => expect((await lstat(started)).isFile()).toBe(true), { timeout: 5_000 });
+		second = call(b, "bash", { command: "printf 乙 > " + target });
+		expect(await Promise.race([second.then(() => true), delay(4_000).then(() => false)])).toBe(true);
+		expect(await t.disk(kind === "同根" ? "B" : "sub/B")).toBe("乙");
+		expect(paths(b)).toEqual([]);
+		await writeFile(done, "结束"); await active;
+		for (const h of [a, b]) {
+			expect(paths(h)).toEqual([]);
+			expect(h.runtime().controller.manualPreview!()).toBeUndefined();
+			expect(h.notices.some((n) => /待确认|undo-checkpoint|等待写入锁/.test(n.text))).toBe(false);
+			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok files:0");
+		}
+		expect(await t.disk(kind === "子先" ? "sub/X" : "X")).toBe("甲");
+		expect(await t.disk(kind === "同根" ? "B" : "sub/B")).toBe("乙");
+		await call(b, "bash", { command: "printf 丙 > " + target });
+		expect(paths(b)).toEqual([target]);
+		await b.session.prompt("/undo");
+		expect(await t.disk(kind === "同根" ? "B" : "sub/B")).toBe("乙");
+	} finally {
+		await writeFile(done, "结束"); await Promise.allSettled([active, second]); await t.dispose();
+	}
+});
+
+it("并发 Bash 写同一文件，即使字节回到老版本，老检查点也不能覆盖", async () => {
+	const t = await setup("git");
+	let entered!: () => void, release!: () => void;
+	const ready = new Promise<void>((ok) => { entered = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+	let active: Promise<void> | undefined;
+	try {
+		const original = await t.open();
+		await write(original, "A", "原版本");
+		const a = await t.open(t.workspace, undefined, (pi) => pi.on("tool_call", async (event) => {
+			if (event.toolName === "bash") { entered(); await gate; }
+		})), b = await t.open();
+		active = call(a, "bash", { command: "printf 原版本 > A" });
+		await Promise.race([ready, active.then(() => { throw new Error("未进入 Bash"); })]);
+		await refuses(original, "undo", "busy");
+		await call(b, "bash", { command: "printf 乙 > A" });
+		expect(await t.disk("A")).toBe("乙");
+		release(); await active;
+		for (const h of [a, b]) {
+			expect(paths(h)).toEqual([]);
+			expect(h.runtime().controller.manualPreview!()).toBeUndefined();
+		}
+		await refuses(original, "undo", "write_conflict");
+		expect(await t.disk("A")).toBe("原版本");
+	} finally { release(); await Promise.allSettled([active]); await t.dispose(); }
+});
+
+it.each([false, true])("父目录 Bash 仍保护子项目的写工具：自动继续或由 Esc 取消，模型断流不占锁；取消=%s", async (cancel) => {
 	const t = await setup("files");
 	const otherRoot = t.sub;
 	await writeFile(join(otherRoot, "目标"), "原文");
@@ -980,7 +1038,8 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
-	it("Shell 写入可见产物待确认；撤销时列出路径，检查点不保存正文或命令", async () => {
+	it("主动开启复核后撤销时列出路径，检查点不保存正文或命令", async () => {
+		vi.stubEnv("PI_UNDO_BASH_REVIEW", "1");
 		const t = await setup(backend);
 		try {
 			await writeFile(join(t.workspace, "~$报告.docx"), "锁文件");

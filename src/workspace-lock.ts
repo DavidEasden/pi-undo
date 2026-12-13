@@ -48,6 +48,7 @@ export interface WorkspaceLockOptions {
 	readonly acquireTimeoutMs?: number;
 	readonly clock?: () => number;
 	readonly pathFor?: typeof workspaceLockPath;
+	readonly onReclaimed?: (identity: string) => Promise<void>;
 }
 
 export interface LiveOwnerWait {
@@ -88,6 +89,7 @@ export interface WorkspaceLockLease {
 export class WorkspaceLock {
 	private readonly lockRoot: string;
 	private readonly pathFor: typeof workspaceLockPath;
+	private readonly onReclaimed?: WorkspaceLockOptions["onReclaimed"];
 	private readonly leaseMs: number;
 	private readonly retryMs: number;
 	private readonly acquireTimeoutMs: number;
@@ -98,6 +100,7 @@ export class WorkspaceLock {
 	constructor(options: WorkspaceLockOptions = {}) {
 		this.lockRoot = options.lockRoot ?? join(tmpdir(), "pi-undo-workspace-locks");
 		this.pathFor = options.pathFor ?? workspaceLockPath;
+		this.onReclaimed = options.onReclaimed;
 		this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
 		this.retryMs = options.retryMs ?? DEFAULT_RETRY_MS;
 		this.acquireTimeoutMs = options.acquireTimeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
@@ -142,6 +145,8 @@ export class WorkspaceLock {
 			if (state.kind !== "valid" || this.pathFor(this.lockRoot, state.owner.workspaceIdentity) !== dir) {
 				throw new WorkspaceLockError("lock_compromised", "无法核验在用的工作区写入锁");
 			}
+			// 共享租约不会触发 waitForRelease；扫描时也要回收已过期且确认退出的持有者。
+			if (state.owner.leaseExpiresAt <= this.clock() && await this.reclaimStaleLease(dir, state.owner.workspaceIdentity, state)) continue;
 			result.push(state.owner.workspaceIdentity);
 		}
 		return result;
@@ -342,6 +347,7 @@ export class WorkspaceLock {
 			}
 			throw error;
 		}
+		await this.onReclaimed?.(workspaceIdentity);
 		return removeEmptyDirectory(lockDirectory);
 	}
 }

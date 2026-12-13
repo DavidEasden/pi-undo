@@ -27,7 +27,8 @@ import {
  */
 
 describe("真实 pi 1.2.0 SDK", () => {
-	it("待确认轮次不自动跨越；显式仅切换对话后文件不变、重启不接回原栈", async () => {
+	it("手动复核的轮次不自动跨越；显式仅切换对话后文件不变、重启不接回原栈", async ({ onTestFinished }) => {
+		vi.stubEnv("PI_UNDO_BASH_REVIEW", "1"); onTestFinished(() => { vi.unstubAllEnvs(); });
 		const { temp, harness } = await createFreshHarness(undefined, { tools: ["bash", "write"] });
 		let h = harness;
 		try {

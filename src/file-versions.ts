@@ -40,7 +40,7 @@ export class FileVersions {
 		options: { allowMissingDirectory?: boolean; confirmDurability?: boolean; readOnly?: boolean } = {}) {
 		if (!changes.length) return;
 		// 同根的不同文件可同时执行，但同一目录的版本头共享 JSON；只串行化分片读改写。
-		// 父子根仍互斥，恢复 advance 已独占全局工具栅栏。
+		// 父子根的 Bash 可共享执行，但失效与结算都持整根发布租约；事务恢复则独占全局。
 		const visit = () => this.visitLocked(changes, update, options);
 		if (options.readOnly || options.confirmDurability) return visit();
 		return this.publication.withLock("versions:" + this.workspace.normalize("NFC").toUpperCase().normalize("NFC"), visit);
