@@ -9,7 +9,7 @@ import type { DiscoveryRoot } from "./model.ts";
 import { checkOperation, currentOperationContext } from "./operation-context.ts";
 import { relativeSafePath } from "./path-safety.ts";
 import { RootDiscovery, type RootTopology } from "./root-discovery.ts";
-import { mapConcurrentOrdered } from "./snapshot-store.ts";
+import { mapConcurrentOrdered, SnapshotStoreError } from "./snapshot-store.ts";
 
 const IO_CONCURRENCY = 8;
 /** 与现有有界对象读取一样，超限时报错，不发布缺少文件的检查点。 */
@@ -132,15 +132,15 @@ async function readInspectedLeaf({ absolute, stat }: { absolute: string; stat: B
 		if (!stat.isFile() || stat.size > BigInt(Math.min(MAX_FILE_BYTES, maxBytes))) throw new Error(`文件类型或大小不支持快照：${path}`);
 		const handle = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
 		try {
-			if (!sameBinding(stat, await handle.stat({ bigint: true }))) throw new Error(`文件打开期间发生变化：${path}`);
+			if (!sameBinding(stat, await handle.stat({ bigint: true }))) throw new SnapshotStoreError("capture_failed", `文件打开期间发生变化：${path}`);
 			bytes = bounded ? await readBounded(handle, Number(stat.size)) : await handle.readFile({ signal: currentOperationContext()?.signal });
 			if (BigInt(bytes.length) !== stat.size || !sameBinding(stat, await handle.stat({ bigint: true }))) {
-				throw new Error(`文件读取期间发生变化：${path}`);
+				throw new SnapshotStoreError("capture_failed", `文件读取期间发生变化：${path}`);
 			}
 		} finally { await handle.close(); }
 	}
 	const [, current] = await Promise.all([assertParentBound(absolute), lstat(absolute, { bigint: true })]);
-	if (!sameBinding(stat, current)) throw new Error(`文件读取后绑定变化：${path}`);
+	if (!sameBinding(stat, current)) throw new SnapshotStoreError("capture_failed", `文件读取后绑定变化：${path}`);
 	return { bytes, stat };
 }
 

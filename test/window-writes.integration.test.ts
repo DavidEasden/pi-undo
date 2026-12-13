@@ -522,9 +522,15 @@ it("两个窗口同时编辑同一文件的不同片段，实际顺序下均可�
 			call(b, "edit", { path: "A", edits: [{ oldText: "右", newText: "乙" }] }),
 		]);
 		expect(await t.disk("A")).toBe("甲\n乙\n");
-		expect([paths(a), paths(b)]).toEqual([["A"], ["A"]]);
+		const diagnostics = [a, b].map((h) => ({
+			notices: h.notices,
+			barriers: h.session.sessionManager.getEntries().filter((e) => e.type === "custom" && e.customType === "pi-undo:barrier"),
+		}));
+		expect([paths(a), paths(b)], JSON.stringify(diagnostics)).toEqual([["A"], ["A"]]);
 		await a.session.prompt("/undo"); expect(await t.disk("A")).toBe("左\n乙\n");
 		await b.session.prompt("/undo"); expect(await t.disk("A")).toBe("左\n右\n");
+		await b.session.prompt("/redo"); expect(await t.disk("A")).toBe("左\n乙\n");
+		await a.session.prompt("/redo"); expect(await t.disk("A")).toBe("甲\n乙\n");
 	} finally { await t.dispose(); }
 });
 

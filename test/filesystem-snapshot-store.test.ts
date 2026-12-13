@@ -80,6 +80,16 @@ describe("文件快照后端", () => {
 		} finally { release(); await reading.catch(() => {}); }
 	});
 
+	it("批次检查后、打开前文件被改写，报告可重试的快照冲突", async () => {
+		const { cwd } = await fixture();
+		const candidates = Array.from({ length: 16 }, (_, i) => ({ path: "f" + i, symlink: false }));
+		// 混合批次先检查全部文件，再按指定并发数读取。串行读取可将改写固定在 f1 的检查和打开之间。
+		await Promise.all(candidates.map(({ path }, i) => writeFile(join(cwd, path), i === 0 ? Buffer.alloc(65537) : "旧")));
+		await expect(captureWorkspaceLeaves(cwd, candidates, 1, async ({ path }) => {
+			if (path === "f0") await writeFile(join(cwd, "f1"), "新内容");
+		})).rejects.toMatchObject({ name: "SnapshotStoreError", code: "capture_failed", message: "文件打开期间发生变化：f1" });
+	});
+
 	it.skipIf(process.platform === "win32")("小文件批次任一叶子在枚举后被换成链接，不放行输入或发布清单", async () => {
 		const { cwd, topology, store } = await fixture();
 		const candidates = Array.from({ length: 16 }, (_, i) => ({ path: "f" + i, symlink: false }));
