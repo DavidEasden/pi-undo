@@ -20,13 +20,60 @@ import {
 } from "./pi-sdk.fixture.ts";
 
 /**
- * 真实 pi 1.2.0 SDK + faux provider 回归（夹具见 pi-sdk.fixture.ts）。
+ * 真实 Pi SDK + faux provider 回归（夹具见 pi-sdk.fixture.ts）。
  *
  * 覆盖：普通 undo/redo 与重启重建、第二轮 settled 检查点未完成时的撤销归属、
  * 原生 tree 用户目标（含 pi-undo:start 物理父节点）与带 summary 的导航。
  */
 
-describe("真实 pi 1.2.0 SDK", () => {
+describe("真实 Pi SDK", () => {
+	it.for(["files", "git"])("%s 纯图片输入建立独立撤销点，重做只恢复第二轮文件", async (backend, { onTestFinished }) => {
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+		onTestFinished(() => { vi.unstubAllEnvs(); });
+		const { temp, harness: h } = await createFreshHarness();
+		const other = join(temp.workspace, "other.txt");
+		try {
+			setUpRun(h.faux, "value.txt", "第一轮", "已改");
+			await h.session.prompt("改第一份文件");
+			setUpRun(h.faux, "other.txt", "第二轮", "已写");
+			await h.session.prompt("", { images: [{ type: "image", mimeType: "image/png",
+				data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" }] });
+			expect(h.runtime().controller.history().undoCount).toBe(2);
+			await h.session.prompt("/diff");
+			expect(h.notices.at(-1)?.text).toContain("other.txt");
+			await h.session.prompt("/undo");
+			expect(await readValue(temp.workspace)).toBe("第一轮");
+			await expect(readFile(other)).rejects.toMatchObject({ code: "ENOENT" });
+			await h.session.prompt("/redo");
+			expect(await readFile(other, "utf8")).toBe("第二轮");
+		} finally { await closeHarness(h, temp.sessionDir); }
+	});
+
+	it.for(["files", "git"])("%s 工具写入后到回复结束前拒绝重建运行时", async (backend, { onTestFinished }) => {
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+		onTestFinished(() => { vi.unstubAllEnvs(); });
+		let entered!: () => void, release!: () => void;
+		const ready = new Promise<void>((resolve) => { entered = resolve; });
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		const { temp, harness: h } = await createFreshHarness([(pi) => pi.on("message_end", async (event) => {
+			if (event.message.role === "toolResult") { entered(); await gate; }
+		})]);
+		const previous = h.runtime();
+		setUpRun(h.faux, "value.txt", "已写", "结束");
+		const task = h.session.prompt("改文件");
+		try {
+			await Promise.race([ready, task.then(() => { throw new Error("没有工具回执"); })]);
+			expect(h.session.isIdle).toBe(false);
+			await h.session.prompt("/undo-recover");
+			expect(h.runtime()).toBe(previous);
+			expect(h.notices.at(-1)?.text).toContain("请等待");
+			release();
+			await task;
+			await h.session.prompt("/undo");
+			expect(await readValue(temp.workspace)).toBe("before\n");
+		} finally { release(); await task; await closeHarness(h, temp.sessionDir); }
+	});
+
 	it("手动复核的轮次不自动跨越；显式仅切换对话后文件不变、重启不接回原栈", async ({ onTestFinished }) => {
 		vi.stubEnv("PI_UNDO_BASH_REVIEW", "1"); onTestFinished(() => { vi.unstubAllEnvs(); });
 		const { temp, harness } = await createFreshHarness(undefined, { tools: ["bash", "write"] });
@@ -176,6 +223,8 @@ describe("真实 pi 1.2.0 SDK", () => {
 			});
 			expect(current.runtime().controller.recoveryReason?.()).toBe("session_identity_mismatch");
 			const currentId = current.session.sessionId;
+			await current.session.prompt("/undo-gc");
+			expect(current.notices.at(-1)?.text).toContain("请先完成恢复事务");
 			await current.session.prompt("/undo-recover");
 			expect(current.runtime().controller.history().locked).toBe(false);
 			expect(current.session.sessionId).toBe(currentId);
@@ -448,6 +497,10 @@ describe("真实 pi 1.2.0 SDK", () => {
 			await vi.waitFor(() => expect(settledEntered).toBe(true));
 			await delay(100);
 			expect(promptReturned, "TUI prompt 不得等待后台 settled 快照").toBe(true);
+			expect(harness.session.isIdle).toBe(true);
+			await harness.session.prompt("/undo-recover");
+			expect(harness.runtime().controller).toBe(controller);
+			expect(harness.notices.at(-1)?.text).toContain("检查点结算");
 			releaseGate();
 			await prompt;
 			await vi.waitFor(() =>

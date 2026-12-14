@@ -1,0 +1,41 @@
+name: 项目检查
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [functional, performance]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - if: matrix.suite == 'functional'
+        run: npm run typecheck
+      - name: 编译当前平台助手
+        run: |
+          cargo build --release --locked --manifest-path native/pi-undo-fs/Cargo.toml
+          cp native/pi-undo-fs/target/release/pi-undo-fs native/bin/pi-undo-fs-linux-x64
+      - run: npm run test:${{ matrix.suite }} -- --maxWorkers=1
+        env:
+          PI_UNDO_RUN_RESIDENT_LIVE: "1"
+      - name: 重复验证双窗口交接
+        if: matrix.suite == 'functional'
+        run: |
+          for round in 1 2 3; do
+            npx vitest run test/window-writes.integration.test.ts -t '两个窗口同时提交单条重定向' --maxWorkers=1
+          done

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { fsyncDirectory, writeBytesAtomic, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
 import {
@@ -13,6 +13,7 @@ import {
 	topologyFingerprint,
 } from "./encoding.ts";
 import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
+import { GitObjectCompactor } from "./git-object-compactor.ts";
 import { ignoredScanRoots, scanIgnoredDirectories } from "./ignored-directory-scan.ts";
 import { allowsNativeMountFastPaths } from "./native-capabilities.ts";
 import { GIT_DEPENDENCY_IGNORE_POLICY, isDependencyBoundary } from "./model.ts";
@@ -30,12 +31,12 @@ import { allCompleted, checkOperation, configuredTimeout, OperationError, operat
 import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath, sortedPathOverlaps } from "./path-safety.ts";
 import { RootDiscovery, type RootDiscoveryReason, type RootTopology } from "./root-discovery.ts";
 import { WorkspaceLock } from "./workspace-lock.ts";
+import { directoryNames, GC_RETENTION_MS, regularFile, StorageSweep } from "./storage-maintenance.ts";
 
 const SCHEMA_VERSION = 1;
 const COMPLETE_COVERAGE = "complete";
 const MANIFEST_SUFFIX = ".json";
 const GC_METADATA_FILE = "gc.json";
-const GC_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const IGNORE_POLICY = "git-check-ignore-v1";
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
 const MANIFEST_DIGEST_CACHE_LIMIT = 32;
@@ -70,28 +71,11 @@ const RACY_CLEAN_WINDOW_NS = 2_000_000_000n;
 const LEAF_CACHE_FILE = "leaf-cache.json";
 const VISIBLE_LEAF_CACHE_MAX_ENTRIES = 8_192;
 const VISIBLE_LEAF_CACHE_MAX_FILE_BYTES = 8 * 1024 * 1024;
-// 私有 ODB 的 loose object 达到阈值后合并为 pack；阈值取得足够大，避免把高频 capture
-// 变成高频 repack，同时让大改动后的 cat-file 查询尽快走 pack 索引。
-const COMPACT_MIN_LOOSE_OBJECTS = 4_096;
-const COMPACT_MIN_LOOSE_KIB = 256 * 1024;
-// 阈值达到后不立即打包：刚写入的大批对象正是下一次 undo 要校验的对象，
-// 立刻 repack 只会把成本提前，单次操作反而更慢。连续 5 分钟维持高压后才合并，
-// 让打包摊销到后续多次 plan/verify 上。
-const COMPACT_MIN_AGE_MS = 5 * 60 * 1_000;
-const COMPACT_PENDING_FILE = "pi-undo-compact.json";
-// `git count-objects -v` 在 2 万 loose object 的库上约 80-100 ms；不需要每次 settle 都付。
-const COMPACT_CHECK_INTERVAL_MS = 60_000;
-
 interface PinRecord {
 	readonly schemaVersion: 1;
 	readonly manifestId: ManifestId;
 	readonly reasons: readonly string[];
 	readonly updatedAt: string;
-}
-
-interface CompactPendingRecord {
-	readonly schemaVersion: 1;
-	readonly observedAt: number;
 }
 
 interface StoreGcRecord {
@@ -370,10 +354,8 @@ export class SnapshotStore {
 	private readonly clock: () => number;
 	private readonly nativeMetadata: NativeMetadataPort;
 	private readonly preferLocalSmallStat: boolean;
-	private readonly compactMinLooseObjects: number;
-	private readonly compactMinAgeMs: number;
+	private readonly compactor: GitObjectCompactor;
 	private readonly blobCacheMaxBytes: number;
-	private lastCompactCheckAt: number | undefined;
 	private readonly manifestLocations = new Map<ManifestId, string>();
 	private readonly validatedManifestDigests = new Map<ManifestId, ValidatedManifestDigest>();
 	private readonly validatedManifests = new WeakSet<SnapshotManifest>();
@@ -418,8 +400,8 @@ export class SnapshotStore {
 		this.clock = options.clock ?? Date.now;
 		this.nativeMetadata = options.nativeMetadata ?? new NativeMetadataInspector();
 		this.preferLocalSmallStat = process.platform === "darwin" && options.nativeMetadata === undefined;
-		this.compactMinLooseObjects = options.compactMinLooseObjects ?? COMPACT_MIN_LOOSE_OBJECTS;
-		this.compactMinAgeMs = options.compactMinAgeMs ?? COMPACT_MIN_AGE_MS;
+		this.compactor = new GitObjectCompactor(this.clock, this.runGit.bind(this), cleanGitEnvironment,
+			options.compactMinLooseObjects, options.compactMinAgeMs);
 		this.blobCacheMaxBytes = options.blobCacheMaxBytes ?? DEFAULT_BLOB_CACHE_MAX_BYTES;
 		if (!Number.isSafeInteger(this.blobCacheMaxBytes) || this.blobCacheMaxBytes < 0) {
 			throw new Error("blob 内存缓存预算必须是非负整数");
@@ -574,7 +556,7 @@ export class SnapshotStore {
 			checkOperation();
 			await this.persistLeafCache(this.storeDirectory(topology));
 			checkOperation();
-			await this.compactLooseObjectsLocked(topology);
+			await this.compactor.compact(this.storeDirectory(topology));
 		});
 	}
 
@@ -746,7 +728,7 @@ export class SnapshotStore {
 			// 完整捕获刚写入一批 loose object；结算路径已持有 store 与 workspace 锁，
 			// 是唯一可以在不打断恢复读取的情况下做维护的窗口。维护时长单独报告。
 			const compactStartedAt = performance.now();
-			if (options.deferMaintenance !== true) await this.compactLooseObjectsLocked(topology);
+			if (options.deferMaintenance !== true) await this.compactor.compact(this.storeDirectory(topology));
 			publishCaptureTiming(options.onTiming, "settled.compact", compactStartedAt);
 			return captured;
 		} catch (error) {
@@ -755,106 +737,6 @@ export class SnapshotStore {
 			}
 			throw new SnapshotStoreError("capture_failed", errorMessage(error), { cause: error });
 		}
-	}
-
-	/**
-	 * 把私有 ODB 的 loose object 合并为 pack。
-	 *
-	 * 私有仓库没有 refs，`git repack -a` 不会把 manifest 引用的对象视为可达，
-	 * 因此这里直接按磁盘上的 loose object 列表调用 pack-objects，再 prune-packed。
-	 * 维护失败不影响已经完成的 capture；取消/超时仍按操作契约向上传递。
-	 */
-	private async compactLooseObjectsLocked(topology: RootTopology): Promise<void> {
-		if (this.compactMinLooseObjects <= 0) return;
-		const now = this.clock();
-		if (this.lastCompactCheckAt !== undefined && now - this.lastCompactCheckAt < COMPACT_CHECK_INTERVAL_MS) return;
-		this.lastCompactCheckAt = now;
-		const storeDirectory = this.storeDirectory(topology);
-		let roots: string[];
-		try {
-			roots = await readdir(join(storeDirectory, "roots"));
-		} catch {
-			return;
-		}
-		for (const root of roots) {
-			try {
-				await this.compactGitDirectory(join(storeDirectory, "roots", root, "git"));
-			} catch (error) {
-				// 普通维护失败只影响后续性能；取消与未确认退出必须交给持锁的调用方。
-				rethrowOperationFailure(error);
-			}
-		}
-	}
-
-	private async compactGitDirectory(gitDirectory: string): Promise<void> {
-		const environment = cleanGitEnvironment();
-		const output = await this.runGit(
-			["--git-dir", gitDirectory, "count-objects", "-v"],
-			{ env: environment },
-		);
-		const looseCount = parseCountObjectsField(output, "count");
-		const looseKiB = parseCountObjectsField(output, "size");
-		const pendingPath = join(gitDirectory, COMPACT_PENDING_FILE);
-		if (looseCount < this.compactMinLooseObjects && looseKiB < COMPACT_MIN_LOOSE_KIB) {
-			// 已经低于阈值（例如 store 被清理）：撤销待合并状态。
-			await rm(pendingPath, { force: true }).catch(() => {});
-			return;
-		}
-		const pending = await readCompactPending(pendingPath);
-		const now = this.clock();
-		if (pending === undefined) {
-			if (this.compactMinAgeMs <= 0) {
-				// 测试或显式配置：立即合并。
-			} else {
-				// 只是延迟标记；不 fsync，丢失最多让合并再等一个窗口。
-				await writeFile(
-					pendingPath,
-					JSON.stringify({ schemaVersion: 1, observedAt: now } satisfies CompactPendingRecord),
-					{ mode: 0o600 },
-				).catch(() => {});
-				return;
-			}
-		} else if (now - pending.observedAt < this.compactMinAgeMs) {
-			return;
-		}
-		const objects = await this.listLooseObjectIds(gitDirectory);
-		if (objects.length === 0) {
-			await rm(pendingPath, { force: true }).catch(() => {});
-			return;
-		}
-		await this.runGit(
-			["--git-dir", gitDirectory, "pack-objects", "-q", join(gitDirectory, "objects", "pack", "pack")],
-			{ env: environment, stdin: `${objects.join("\n")}\n` },
-		);
-		await this.runGit(["--git-dir", gitDirectory, "prune-packed"], { env: environment });
-		await rm(pendingPath, { force: true }).catch(() => {});
-	}
-
-	private async listLooseObjectIds(gitDirectory: string): Promise<string[]> {
-		const objectsDirectory = join(gitDirectory, "objects");
-		const result: string[] = [];
-		let directories: string[];
-		try {
-			directories = await readdir(objectsDirectory);
-		} catch {
-			return result;
-		}
-		for (const directory of directories) {
-			if (!/^[0-9a-f]{2}$/.test(directory)) continue;
-			let files: string[];
-			try {
-				files = await readdir(join(objectsDirectory, directory));
-			} catch {
-				continue;
-			}
-			for (const file of files) {
-				// 兼容 SHA-1（40 字符）与 SHA-256（64 字符）对象目录。
-				if (/^[0-9a-f]{38}$/.test(file) || /^[0-9a-f]{62}$/.test(file)) {
-					result.push(`${directory}${file}`);
-				}
-			}
-		}
-		return result.sort();
 	}
 
 	private async isBaselineFresh(
@@ -1537,6 +1419,91 @@ export class SnapshotStore {
 			updatedAt: new Date(this.clock()).toISOString(),
 		});
 		await this.touchStore(dirname(dirname(manifestPath)));
+	}
+
+	/** 命令只清理由当前工作区全部清单证明无引用的对象。无 pin 并不能证明会话已删除。 */
+	async sweepObjects(workspace: string, execute: boolean, deadlineMs: number): Promise<string> {
+		const stores = await prospectiveCanonicalPath(this.storesRoot);
+		const sweep = new StorageSweep(this.clock());
+		if (isWithin(workspace, stores)) throw new Error("快照目录位于工作区内");
+		return this.lock.withLock("snapshot-store:" + stores, async () => {
+			const base = await realpath(this.storeRoot).catch((e) => {
+				if (hasErrorCode(e, "ENOENT")) return undefined;
+				throw e;
+			});
+			if (!base) return sweep.finish(execute);
+			if (join(base, "stores") !== stores) throw new Error("快照根目录已重定向");
+			const names = await directoryNames(stores).catch((e) => {
+				if (hasErrorCode(e, "ENOENT")) return [];
+				throw e;
+			});
+			for (const name of names) {
+				if (!/^[a-f0-9]{64}$/.test(name)) continue;
+				const directory = join(stores, name);
+				const files = await directoryNames(directory);
+				if (!files.includes("manifests")) continue;
+				const manifests = new Map<ManifestId, SnapshotManifest>();
+				for (const file of await directoryNames(join(directory, "manifests"))) {
+					checkOperation();
+					if (!/^[a-f0-9]{64}\.json$/.test(file)) throw new Error("存在未完成或未知快照清单");
+					const path = join(directory, "manifests", file);
+					await regularFile(path);
+					const id = file.slice(0, -5) as ManifestId;
+					const manifest = await this.loadManifestFromPath(id, path);
+					if (basename(this.storeDirectory(manifest)) !== name) throw new Error("快照清单与目录不匹配");
+					manifests.set(id, manifest);
+				}
+				if (!manifests.size || [...manifests.values()].some((m) => m.workspaceIdentity !== workspace)) continue;
+				if (files.includes("pins")) {
+					for (const file of await directoryNames(join(directory, "pins"))) {
+						const id = file.slice(0, -5) as ManifestId;
+						const path = join(directory, "pins", file);
+						await regularFile(path);
+						if (!file.endsWith(".json") || !manifests.has(id) || !await readPin(path, id)) throw new Error("快照引用无法核验");
+					}
+				}
+				await this.markOrphans(directory, [...manifests.values()], sweep);
+				if (files.includes(LEAF_CACHE_FILE)) await sweep.consider(join(directory, LEAF_CACHE_FILE));
+			}
+			return sweep.finish(execute);
+		}, { deadlineMs, label: "快照存储锁" });
+	}
+
+	/** 私有 Git 库没有 refs，全部已发布清单的根树都是保留起点。pack 始终原样保留。 */
+	protected async markOrphans(directory: string, manifests: SnapshotManifest[], sweep: StorageSweep) {
+		const trees = new Map<string, Set<string>>();
+		for (const manifest of manifests) for (const root of manifest.roots) {
+			if (root.state !== "active" || !root.treeId) continue;
+			const git = this.rootGitDirectory(directory, root);
+			const ids = trees.get(git) ?? new Set<string>();
+			ids.add(root.treeId);
+			trees.set(git, ids);
+		}
+		for (const [git, ids] of trees) {
+			const objects = join(git, "objects");
+			const shards = await directoryNames(objects);
+			const reachable = new Set(ids);
+			for (const id of ids) {
+				checkOperation();
+				const tree = await this.runPrivateGit(git, ["--no-replace-objects", "ls-tree", "-r", "-t", "-z", "--full-tree", id]);
+				if (tree && !tree.endsWith("\0")) throw new Error("私有 Git 树输出不完整");
+				for (const line of tree.split("\0")) {
+					if (!line) continue;
+					const match = /^[0-7]+ (?:blob|tree|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t/.exec(line);
+					if (!match) throw new Error("私有 Git 树无法核验");
+					reachable.add(match[1]!);
+				}
+			}
+			for (const shard of shards) {
+				if (!/^[0-9a-f]{2}$/.test(shard)) continue;
+				const dir = join(objects, shard);
+				for (const name of await directoryNames(dir)) {
+					if (/^(?:[0-9a-f]{38}|[0-9a-f]{62})$/.test(name) && !reachable.has(shard + name)) {
+						await sweep.consider(join(dir, name));
+					}
+				}
+			}
+		}
 	}
 
 	async collectGarbage(): Promise<number> {
@@ -3778,27 +3745,6 @@ function parseObjectIdLines(output: string, expectedCount: number): string[] {
 		throw new SnapshotStoreError("capture_failed", "git hash-object 批量输出无效");
 	}
 	return lines;
-}
-
-async function readCompactPending(path: string): Promise<CompactPendingRecord | undefined> {
-	try {
-		const value: unknown = JSON.parse(await readFile(path, "utf8"));
-		if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-		const record = value as Record<string, unknown>;
-		if (record.schemaVersion !== 1 || typeof record.observedAt !== "number" ||
-			!Number.isSafeInteger(record.observedAt)) return undefined;
-		return { schemaVersion: 1, observedAt: record.observedAt };
-	} catch {
-		return undefined;
-	}
-}
-
-/** 解析 `git count-objects -v` 的整数字段；缺失或非法值按 0 处理（维护是 best-effort）。 */
-function parseCountObjectsField(output: string, field: string): number {
-	const match = new RegExp(`^${field}: (\\d+)$`, "m").exec(output);
-	if (match === null) return 0;
-	const value = Number(match[1]);
-	return Number.isSafeInteger(value) ? value : 0;
 }
 
 function treeDirectoryPaths(entries: readonly CapturedTreeEntry[]): string[] {

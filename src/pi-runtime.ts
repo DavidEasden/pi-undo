@@ -23,14 +23,16 @@ import {
 	isCheckpointAfterPending,
 	type CaptureBaselineOptions,
 	type ControllerDependencies,
-	type ControllerInitialState,
 	type SettlementDiagnostic,
 } from "./controller.ts";
 import { finalizeDurablePack, hasDurablePack, loadDurablePack } from "./durable-pack.ts";
-import { assertCursor, canonicalJson, checksum, sameWorkspaceSnapshot } from "./encoding.ts";
-import { asFileRedo, preservesFileRedo, projectHistory } from "./history-projection.ts";
+import { canonicalJson, checksum, sameWorkspaceSnapshot } from "./encoding.ts";
+import {
+	applyResolvedAfter, entryParent, findLastIndex, findUserEntryAfter, historyView, isRecord, logicalLeafAt,
+	physicalBranch, rebuildControllerState, resolveTreeTarget, sameIdentity, sessionNavigationEntry, sessionStateFor, sourceFor,
+} from "./session-history.ts";
 import { JournalStore, finalizeCursorMarker, inspectCursorMarkers, type PendingJournal } from "./journal.ts";
-import type { CheckpointRecord, ManifestId, PathVersion, SessionFileIdentity, SnapshotManifest } from "./model.ts";
+import type { ManifestId, PathVersion, SessionFileIdentity, SnapshotManifest } from "./model.ts";
 import {
 	cleanupPackedMutations,
 	materializePackedMutationJournal,
@@ -43,9 +45,10 @@ import { QuarantineManager } from "./quarantine.ts";
 import { assertNoSymlinkParents, pathSetsOverlap } from "./path-safety.ts";
 import { RestoreEngine } from "./restore-engine.ts";
 import { emptyScopeTopology, RootDiscovery, type RootTopology } from "./root-discovery.ts";
-import { DurableCursorWriter, SessionState, type SessionEntrySource } from "./session-state.ts";
-import { SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
+import { DurableCursorWriter } from "./session-state.ts";
+import { prospectiveCanonicalPath, SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
+import { storageUsage, type StorageAction } from "./storage-maintenance.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites, type FileImage } from "./session-file-writes.ts";
@@ -825,6 +828,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (totalMs < 1_000 && (result.code === "ok" || result.code === "noop")) return;
 			await writeJsonAtomic(join(privateRoot, "diagnostics", `${manager.getSessionId()}-latest.json`), {
 				schemaVersion: 1, opId, code: result.code, totalMs, phases, restoreTimings,
+				backend, changedFiles: result.changedFiles, retainedFiles: result.retainedFiles ?? 0,
+				history: controller?.history(), historyPaused: controller?.isHistoryPaused(),
 				operationTimings: result.timings ?? [], settlement: result.settlement ?? null, processes: diagnostics,
 			});
 		},
@@ -843,7 +848,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (settlement.outcome === "ok" && settlement.fastPath !== "session_only") maintenance.schedule();
 			if (settlement.outcome === "ok" && settlement.durationMs < 1_000 && settlement.fastPath === undefined) return;
 			await writeJsonAtomic(join(privateRoot, "diagnostics", `${manager.getSessionId()}-settlement-diagnostic.json`), {
-				schemaVersion: 1,
+				schemaVersion: 1, backend,
 				settlement,
 			});
 		},
@@ -881,6 +886,28 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const activeController = controller;
 	return {
 		controller: activeController,
+		async storage(action: StorageAction): Promise<string> {
+			return withRecoveryBudget(async () => {
+				if (await realpath(privateRoot) !== originRoot) throw new Error("私有目录已变化");
+				if (action === "usage") return storageUsage(originRoot);
+				const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
+				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
+				const lease = await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
+				try {
+					await ownership.checkIdentity();
+					if (activeController.history().locked || (await journal.loadPending()).length) throw new Error("请先完成恢复事务");
+					if (activeController.isCheckpointPending() || !context.isIdle()) throw new Error("检查点仍在结算");
+					const expected = backend === "files" ? join(originRoot, "files-v1") : originRoot;
+					if (await realpath(privateRoot) !== originRoot || await prospectiveCanonicalPath(expected) !== expected) {
+						throw new Error("快照目录已变化");
+					}
+					return backend + " · " + await store.sweepObjects(ownership.workspace, action === "collect", deadline);
+				} finally {
+					if (operationHasUnconfirmedExit()) activeController.markRecoveryRequired("maintenance_process_exit_unconfirmed");
+					else await lease.release();
+				}
+			});
+		},
 		async reclaim(path: string): Promise<void> {
 			const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
 			await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
@@ -934,112 +961,6 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	};
 }
 
-function rebuildControllerState(
-	manager: ReadonlySessionManager,
-	identity: SessionFileIdentity,
-): ControllerInitialState {
-	const state = sessionStateFor(manager);
-	const branch = physicalBranch(manager, manager.getLeafId());
-	const checkpoints = checkpointFrontierAfterDetachedRun(
-		manager,
-		identity,
-		branch,
-		state.getCheckpoints(identity),
-	);
-	// 新一轮的 start 会遮住 getCursor()。仅从当前物理分支的最近游标延续；屏障、缺失检查点和
-	// 未结算输入都不能接回旧分支。保留有序投影，避免重启后把部分撤回扩大到整轮。
-	const current = state.getCursor(identity);
-	const previous = findLastIndex(branch, (e) => e.type === "custom" &&
-		(e.customType === "pi-undo:cursor" || e.customType === "pi-undo:barrier"));
-	const boundary = branch[previous];
-	const tail = current === null && boundary?.customType === "pi-undo:cursor" ? branch.slice(previous + 1) : [];
-	const byStart = new Map(checkpoints.map((cp) => [cp.startEntryId, cp]));
-	const next = tail.filter((e) => e.type === "custom" && e.customType === "pi-undo:start").map((e) => byStart.get(e.id as string));
-	const completed = next.filter((cp): cp is CheckpointRecord => cp !== undefined);
-	const cursor = current ?? (completed.length && completed.length === next.length ? sessionStateFor(manager, boundary!.id as string).getCursor(identity) : null);
-	const projections = new Map(cursor?.projections?.map((p) => [p.checkpointId, p]));
-	const loadStep = (id: string) => {
-		const checkpoint = findCheckpointById(manager, identity, id);
-		if (!checkpoint) throw new Error("cursor checkpoint 不可信");
-		const projection = projections.get(id);
-		return projection ? projectHistory(checkpoint, projection) : checkpoint;
-	};
-	let undoStack = [...checkpoints];
-	if (cursor !== null) {
-		const inherited = cursor.undoIds?.map(loadStep) ?? (cursor.undoHead === null ? [] : checkpointFrontierById(manager, identity, cursor.undoHead));
-		undoStack = [...inherited, ...completed];
-	}
-	const inheritRedo = cursor !== null && cursor.redoStack.length > 0 && completed.every(preservesFileRedo);
-	const sources = inheritRedo ? validCursors(manager, identity).reverse() : [];
-	const redoStack = !inheritRedo ? [] : cursor.redoStack.flatMap((checkpointId, index) => {
-		const step = loadStep(checkpointId);
-		const checkpoint = completed.length ? asFileRedo(step) : step;
-		if (!checkpoint) return [];
-		const prefix = cursor.redoStack.slice(0, index + 1);
-		const sourceCursor = sources.find((candidate) => candidate.action === "undo" &&
-			(checkpoint.filesOnly ? candidate.redoStack.at(-1) === checkpointId : sameStrings(candidate.redoStack, prefix)));
-		if (sourceCursor === undefined) throw new Error("cursor redo safety manifest 缺失");
-		return [{ checkpoint, targetManifestId: sourceCursor.rollbackManifestId }];
-	});
-	const lastBarrier = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:barrier");
-	const trustedIds = new Set(checkpoints.map((c) => c.checkpointId));
-	const lastCheckpoint = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:checkpoint" &&
-		isRecord(entry.data) && typeof entry.data.checkpointId === "string" && trustedIds.has(entry.data.checkpointId));
-	// 已接受的输入若未结算就退出（包括基线或版本索引仍在落盘），不能恢复成可撤回上一轮。
-	// 只检查最后可信边界之后的输入：redo 的 checkpoint 可能不在物理 branch 上，
-	// 后续成功 run 的 checkpoint 也已经重新建立了安全基线。
-	const lastCursor = cursor === null ? -1 : findLastIndex(branch, (entry) => entry.type === "custom" &&
-		entry.customType === "pi-undo:cursor" && isRecord(entry.data) && entry.data.opId === cursor.opId);
-	const lastBoundary = Math.max(lastCheckpoint, lastCursor);
-	const incompleteInput = branch.some((entry, index) => index > lastBoundary &&
-		entry.type === "custom" && entry.customType === "pi-undo:start" &&
-		isRecord(entry.data) && (entry.data.inputCapturePending === true || typeof entry.data.beforeManifestId === "string") &&
-		typeof entry.id === "string" &&
-		branch.some((child) => child.parentId === entry.id && child.type === "message" &&
-			isRecord(child.message) && child.message.role === "user"));
-	const historyPaused = lastBarrier > lastCheckpoint || incompleteInput;
-	return historyPaused ? { undoStack: [], redoStack: [], historyPaused } : { undoStack, redoStack };
-}
-
-/**
- * redo 或树导航后的新 run 会挂在 cursor 后面，使前一个 checkpoint 脱离当前物理 branch。
- * start entry 保存了 run 前的逻辑叶，利用它恢复可信的 checkpoint frontier，再接上当前 branch。
- */
-function checkpointFrontierAfterDetachedRun(
-	manager: ReadonlySessionManager,
-	identity: SessionFileIdentity,
-	branch: readonly Record<string, unknown>[],
-	current: readonly CheckpointRecord[],
-): CheckpointRecord[] {
-	const start = [...branch].reverse().find((entry) => entry.type === "custom" && entry.customType === "pi-undo:start");
-	if (start === undefined || !isRecord(start.data)) return [...current];
-	const sourceLogicalLeaf = start.data.sourceLogicalLeaf;
-	if (typeof sourceLogicalLeaf !== "string") return [...current];
-	const sourceCheckpoint = findCheckpointByEndLeaf(manager, identity, sourceLogicalLeaf);
-	if (sourceCheckpoint === undefined) return [...current];
-	const inherited = checkpointFrontierById(manager, identity, sourceCheckpoint.checkpointId);
-	return [
-		...inherited,
-		...current.filter((checkpoint) => !inherited.some((candidate) => candidate.checkpointId === checkpoint.checkpointId)),
-	].filter((checkpoint, index, all) => all.findIndex((candidate) => candidate.checkpointId === checkpoint.checkpointId) === index);
-}
-
-function checkpointFrontierById(
-	manager: ReadonlySessionManager,
-	identity: SessionFileIdentity,
-	checkpointId: string,
-	resolvedAfter?: ReadonlyMap<string, ManifestId>,
-): CheckpointRecord[] {
-	for (const entry of manager.getEntries() as unknown[]) {
-		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint" || typeof entry.id !== "string") continue;
-		const frontier = sessionStateFor(manager, entry.id).getCheckpoints(identity)
-			.map((checkpoint) => applyResolvedAfter(checkpoint, resolvedAfter));
-		const index = frontier.findIndex((checkpoint) => checkpoint.checkpointId === checkpointId);
-		if (index >= 0) return frontier.slice(0, index + 1);
-	}
-	throw new Error("cursor undoHead 不在可信 checkpoint branch");
-}
-
 async function appendControlEntry(
 	pi: ExtensionAPI,
 	manager: ReadonlySessionManager,
@@ -1053,288 +974,6 @@ async function appendControlEntry(
 	if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== customType) return null;
 	if (canonicalJson(entry.data) !== canonicalJson(data ?? null) && entry.data !== data) return null;
 	return leafId;
-}
-
-function sessionStateFor(manager: ReadonlySessionManager, leafId = manager.getLeafId()): SessionState {
-	return new SessionState(sourceFor(manager, leafId));
-}
-
-/** 保留现场之后只能使用新边界内的历史，避免旧 cursor 或 detached frontier 被重新接入。 */
-function historyView(manager: ReadonlySessionManager, identity: SessionFileIdentity, throughEntryId: string | null | undefined) {
-	const entries = manager.getEntries();
-	let boundaryIndex = -1;
-	if (throughEntryId != null) {
-		boundaryIndex = entries.findIndex((entry) => entry.id === throughEntryId);
-		if (boundaryIndex < 0) throw new Error("持久化恢复历史边界缺失");
-	}
-	// 屏障之前的 detached checkpoint/cursor 也不能在下一轮成功后从别的分支接回来。
-	const branch = physicalBranch(manager, manager.getLeafId());
-	const positions = new Map(entries.map((entry, i) => [entry.id, i]));
-	const barrier = branch[findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:barrier")];
-	// 已确认的补点仍使用告警轮原来的 start/user/end。撤销到 start 或重做到 end 后，
-	// barrier 和 checkpoint 都可能脱离物理分支；只对含该 start 的分支保留同一历史下界。
-	let branchIds: Set<unknown> | undefined;
-	let repairedBarrier = false;
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i]!;
-		if (entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint" || !isRecord(entry.data) ||
-			entry.data.writeScope !== "manual-files-v1") continue;
-		branchIds ??= new Set(branch.map((e) => e.id));
-		if (!branchIds.has(entry.data.startEntryId)) continue;
-		const checkpointId = entry.data.checkpointId;
-		const cp = sessionStateFor(manager, entry.id).getCheckpoints(identity).find((c) => c.checkpointId === checkpointId);
-		if (!cp || cp.writeScope !== "manual-files-v1") continue;
-		boundaryIndex = Math.max(boundaryIndex, positions.get(cp.startEntryId)! - 1);
-		repairedBarrier = entry.parentId === barrier?.id;
-		break;
-	}
-	if (barrier !== undefined && !repairedBarrier) boundaryIndex = Math.max(boundaryIndex, positions.get(barrier.id as string)! - 1);
-	// 兼容旧版本没写 barrier 的失败轮，以及成功基线后、检查点发布前退出的普通轮。
-	// 倒序跳过完整 run（含 steering 输入）和已提交 cursor，剩下的用户消息不能借用旧检查点。
-	const first = branch.findIndex((e) => positions.get(e.id as string)! > boundaryIndex && e.type === "custom" &&
-		(e.customType === "pi-undo:start" || e.customType === "pi-undo:checkpoint" || e.customType === "pi-undo:cursor" || e.customType === "pi-undo:barrier"));
-	let incomplete = false;
-	if (first >= 0) {
-		const starts = new Map(sessionStateFor(manager).getCheckpoints(identity).map((cp) => [cp.checkpointId, cp.startEntryId]));
-		const indexes = new Map(branch.map((e, i) => [e.id, i]));
-		let closed = false;
-		for (let i = branch.length - 1; i >= first; i--) {
-			const e = branch[i]!;
-			if (e.type === "custom" && e.customType === "pi-undo:cursor") {
-				try { if (sameIdentity(assertCursor(e.data).sessionIdentity, identity)) break; } catch { /* 不可信游标没有结算效力。 */ }
-			}
-			if (e.type === "custom" && e.customType === "pi-undo:checkpoint" && isRecord(e.data)) {
-				const start = starts.get(e.data.checkpointId as string);
-				if (start !== undefined) { i = indexes.get(start)!; closed = true; continue; }
-			}
-			if (e.type === "message" && isRecord(e.message) && e.message.role === "user") {
-				boundaryIndex = Math.max(boundaryIndex, positions.get(e.id as string)!);
-				incomplete = !closed;
-				break;
-			}
-		}
-	}
-	if (boundaryIndex < 0) return { source: manager, incomplete };
-	const retained = entries.map((entry, index) => index <= boundaryIndex && entry.type === "custom" &&
-		entry.customType.startsWith("pi-undo:") ? { ...entry, customType: "pi-undo:archived" } : entry);
-	const source = new Proxy(manager, {
-		get(target, property, receiver) {
-			if (property === "getEntries") return () => retained;
-			if (property === "getEntry") return (id: string) => retained.find((entry) => entry.id === id);
-			return Reflect.get(target, property, receiver);
-		},
-	});
-	return { source, incomplete };
-}
-
-function sourceFor(manager: ReadonlySessionManager, leafId?: string | null): SessionEntrySource {
-	return {
-		getEntries: () => manager.getEntries(),
-		getLeafId: () => leafId === undefined ? manager.getLeafId() : leafId,
-		getSessionFile: () => manager.getSessionFile(),
-	};
-}
-
-function findUserEntryAfter(manager: ReadonlySessionManager, startEntryId: string): string | null {
-	const entries = manager.getEntries() as unknown[];
-	for (const value of entries) {
-		if (!isRecord(value) || value.parentId !== startEntryId || value.type !== "message" || !isRecord(value.message)) continue;
-		if (value.message.role === "user" && typeof value.id === "string") return value.id;
-	}
-	return null;
-}
-
-function entryParent(manager: ReadonlySessionManager, entryId: string): string | null {
-	const entry = manager.getEntry(entryId) as unknown;
-	if (!isRecord(entry) || (entry.parentId !== null && typeof entry.parentId !== "string")) {
-		throw new Error("session target entry 无效");
-	}
-	return entry.parentId;
-}
-
-function logicalLeafAt(manager: ReadonlySessionManager, leafId: string | null): string | null {
-	return sessionStateFor(manager, leafId).getLogicalLeafId();
-}
-
-function sessionNavigationEntry(manager: ReadonlySessionManager, logicalLeafId: string | null): string | undefined {
-	if (logicalLeafId !== null) {
-		const entry = manager.getEntry(logicalLeafId) as unknown;
-		if (isRecord(entry) && entry.type !== "custom_message" &&
-			!(entry.type === "message" && isRecord(entry.message) && entry.message.role === "user")) return logicalLeafId;
-	}
-	// Pi 的公开导航 API 不接受 null；选择 parent 对应逻辑位置的用户消息。
-	for (const entry of manager.getEntries() as unknown[]) {
-		if (!isRecord(entry) || typeof entry.id !== "string" || entry.type !== "message" ||
-			!isRecord(entry.message) || entry.message.role !== "user") continue;
-		if (logicalLeafAt(manager, entryParent(manager, entry.id)) === logicalLeafId) return entry.id;
-	}
-	return undefined;
-}
-
-async function resolveTreeTarget(
-	manager: ReadonlySessionManager,
-	identity: SessionFileIdentity,
-	targetEntryId: string | null,
-	resolvedAfter?: ReadonlyMap<string, ManifestId>,
-): Promise<{ logicalLeafId: string | null; targetManifestId: ManifestId; undoStack: readonly CheckpointRecord[] }> {
-	if (targetEntryId === null) throw new Error("tree target 缺失");
-	const target = manager.getEntry(targetEntryId) as unknown;
-	if (!isRecord(target)) throw new Error("tree target 不存在");
-	const isUser = target.type === "message" && isRecord(target.message) && target.message.role === "user";
-	const physicalLeaf = isUser || target.type === "custom_message" ? entryParent(manager, targetEntryId) : targetEntryId;
-	const logicalLeafId = logicalLeafAt(manager, physicalLeaf);
-	if (isUser) {
-		const checkpoint = findCheckpointByUserEntry(manager, identity, targetEntryId);
-		if (checkpoint === undefined) throw new Error("tree target 缺少 before checkpoint");
-		return {
-			logicalLeafId,
-			targetManifestId: checkpoint.beforeManifestId,
-			undoStack: sessionStateFor(manager, physicalLeaf).getCheckpoints(identity),
-		};
-	}
-	const exact = findCheckpointByEndLeaf(manager, identity, logicalLeafId, resolvedAfter);
-	if (exact !== undefined && !isCheckpointAfterPending(exact)) {
-		return {
-			logicalLeafId,
-			targetManifestId: exact.afterManifestId,
-			undoStack: checkpointFrontierById(manager, identity, exact.checkpointId, resolvedAfter),
-		};
-	}
-	// cursor 可以证明 summary/撤回后逻辑边界对应的文件状态；不能退回任意旧栈顶。
-	const cursor = sessionStateFor(manager, physicalLeaf).getCursor(identity);
-	if (cursor !== null && cursor.toLogicalLeaf === logicalLeafId) {
-		return {
-			logicalLeafId,
-			targetManifestId: cursor.targetManifestId,
-			undoStack: cursor.undoHead === null ? [] : checkpointFrontierById(manager, identity, cursor.undoHead, resolvedAfter),
-		};
-	}
-	if (exact !== undefined) throw new Error("tree target after snapshot pending");
-	// 用户输入前的控制条目/根叶可由可信 before checkpoint 证明。
-	const boundaries = new Map<string, { checkpoint: CheckpointRecord; physicalLeaf: string | null }>();
-	for (const value of manager.getEntries() as unknown[]) {
-		if (!isRecord(value) || value.type !== "custom" || value.customType !== "pi-undo:checkpoint" || typeof value.id !== "string") continue;
-		for (const checkpoint of sessionStateFor(manager, value.id).getCheckpoints(identity)) {
-			const beforeLeaf = entryParent(manager, checkpoint.userEntryId);
-			if (logicalLeafAt(manager, beforeLeaf) === logicalLeafId) boundaries.set(checkpoint.checkpointId, { checkpoint, physicalLeaf: beforeLeaf });
-		}
-	}
-	const beforeStates = [...boundaries.values()];
-	if (beforeStates.length > 0 && new Set(beforeStates.map(({ checkpoint }) => checkpoint.beforeManifestId)).size === 1) {
-		const boundary = beforeStates[0]!;
-		return {
-			logicalLeafId,
-			targetManifestId: boundary.checkpoint.beforeManifestId,
-			undoStack: sessionStateFor(manager, boundary.physicalLeaf).getCheckpoints(identity),
-		};
-	}
-	throw new Error("tree target 缺少精确的 checkpoint 边界");
-}
-
-function applyResolvedAfter(
-	checkpoint: CheckpointRecord,
-	resolvedAfter?: ReadonlyMap<string, ManifestId>,
-): CheckpointRecord {
-	const materialized = resolvedAfter?.get(checkpoint.checkpointId);
-	if (materialized === undefined) return checkpoint;
-	const { checksum: _checksum, ...original } = checkpoint;
-	const content = { ...original, afterManifestId: materialized };
-	return { ...content, checksum: checksum(canonicalJson(content)) };
-}
-
-function findCheckpointByEndLeaf(
-	manager: ReadonlySessionManager,
-	identity: SessionFileIdentity,
-	endLeafId: string | null,
-	resolvedAfter?: ReadonlyMap<string, ManifestId>,
-): CheckpointRecord | undefined {
-	if (endLeafId === null) return undefined;
-	const matches: CheckpointRecord[] = [];
-	for (const entry of manager.getEntries() as unknown[]) {
-		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint" || typeof entry.id !== "string") continue;
-		const checkpoint = sessionStateFor(manager, entry.id).getCheckpoints(identity)
-			.find((candidate) => candidate.endLeafId === endLeafId);
-		if (checkpoint !== undefined) matches.push(applyResolvedAfter(checkpoint, resolvedAfter));
-	}
-	return matches.length === 1 ? matches[0] : undefined;
-}
-
-function findCheckpointByUserEntry(
-	manager: ReadonlySessionManager,
-	identity: SessionFileIdentity,
-	userEntryId: string,
-): CheckpointRecord | undefined {
-	for (const entry of manager.getEntries() as unknown[]) {
-		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint" || typeof entry.id !== "string") continue;
-		const checkpoint = sessionStateFor(manager, entry.id).getCheckpoints(identity)
-			.find((candidate) => candidate.userEntryId === userEntryId);
-		if (checkpoint !== undefined) return checkpoint;
-	}
-	return undefined;
-}
-
-function findCheckpointById(
-	manager: ReadonlySessionManager,
-	identity: SessionFileIdentity,
-	checkpointId: string,
-): CheckpointRecord | undefined {
-	for (const entry of manager.getEntries() as unknown[]) {
-		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint" || typeof entry.id !== "string" ||
-			!isRecord(entry.data) || entry.data.checkpointId !== checkpointId) continue;
-		const checkpoint = sessionStateFor(manager, entry.id).getCheckpoints(identity)
-			.find((candidate) => candidate.checkpointId === checkpointId);
-		if (checkpoint !== undefined) return checkpoint;
-	}
-	return undefined;
-}
-
-function validCursors(manager: ReadonlySessionManager, identity: SessionFileIdentity) {
-	const cursors = [];
-	for (const entry of manager.getEntries() as unknown[]) {
-		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "pi-undo:cursor") continue;
-		try {
-			const cursor = assertCursor(entry.data);
-			if (sameIdentity(cursor.sessionIdentity, identity)) cursors.push(cursor);
-		} catch {
-			// 旧分支中的损坏 cursor 不参与 frontier 重建。
-		}
-	}
-	return cursors;
-}
-
-function physicalBranch(manager: ReadonlySessionManager, leafId: string | null): Record<string, unknown>[] {
-	const entries = new Map<string, Record<string, unknown>>();
-	for (const entry of manager.getEntries() as unknown[]) {
-		if (isRecord(entry) && typeof entry.id === "string") entries.set(entry.id, entry);
-	}
-	const branch: Record<string, unknown>[] = [];
-	const visited = new Set<string>();
-	let current = leafId;
-	while (current !== null) {
-		if (visited.has(current)) throw new Error("session parent cycle");
-		visited.add(current);
-		const entry = entries.get(current);
-		if (entry === undefined) throw new Error("session parent 缺失");
-		branch.push(entry);
-		if (entry.parentId !== null && typeof entry.parentId !== "string") throw new Error("session parent 无效");
-		current = entry.parentId;
-	}
-	return branch.reverse();
-}
-
-function findLastIndex<T>(values: readonly T[], predicate: (value: T) => boolean): number {
-	for (let index = values.length - 1; index >= 0; index -= 1) {
-		if (predicate(values[index]!)) return index;
-	}
-	return -1;
-}
-
-function sameStrings(left: readonly string[], right: readonly string[]): boolean {
-	return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-function sameIdentity(left: SessionFileIdentity, right: SessionFileIdentity): boolean {
-	return resolve(left.path) === resolve(right.path) && left.headerChecksum === right.headerChecksum;
 }
 
 function volatileSessionIdentity(manager: ReadonlySessionManager, cwd: string): SessionFileIdentity {
@@ -1381,8 +1020,4 @@ async function waitForIdle(context: ExtensionCommandContext | undefined, deadlin
 		if (timeout !== undefined) clearTimeout(timeout);
 		if (onAbort !== undefined) operation?.signal.removeEventListener("abort", onAbort);
 	}
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }

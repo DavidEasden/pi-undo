@@ -21,7 +21,10 @@ import type { ManualDraft, ManualFile, ManualPreview } from "./manual-checkpoint
 import type { RunWrites } from "./session-file-writes.ts";
 import { WriteConflict } from "./write-checkpoint.ts";
 import { applyDecision, reviewDecision } from "./review.ts";
-import { asFileRedo, preservesFileRedo, projectedFrontier, projectHistory } from "./history-projection.ts";
+import { asFileRedo, preservesFileRedo, projectHistory } from "./history-projection.ts";
+import {
+	createCheckpoint, createCursor, createTreeCursor, InputRun, nearestFileBoundary, type RunCompletion, type StagedRun,
+} from "./checkpoint-run.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
 import type { MutationFence } from "./workspace-ownership.ts";
@@ -29,13 +32,6 @@ import type { RestorePlan, RestoreResult } from "./restore-engine.ts";
 import type { CaptureDiagnostic } from "./snapshot-store.ts";
 
 const EMPTY_SCOPE_COVERAGE = `paths:${checksum(canonicalJson([]))}`;
-
-function nearestFileBoundary(origin: readonly CheckpointRecord[], destination: readonly CheckpointRecord[]): ManifestId | undefined {
-	let common = 0;
-	while (common < origin.length && common < destination.length && origin[common]!.checkpointId === destination[common]!.checkpointId) common++;
-	return destination.slice(common).reverse().find((cp) => cp.changedPaths.length > 0)?.afterManifestId ??
-		origin.slice(common).find((cp) => cp.changedPaths.length > 0)?.beforeManifestId;
-}
 
 const INPUT_CAPTURE_RETRY_DELAY_MS = 250;
 /** 快速结算最多按路径捕获的文件数；超过后退回完整结算。 */
@@ -242,6 +238,7 @@ export type InputEventResult =
 
 export interface InputContext {
 	readonly streaming: boolean;
+	readonly hasImages?: boolean;
 }
 
 export interface SessionBeforeTreeEvent {
@@ -292,6 +289,7 @@ export interface UndoController {
 	markRecoveryRequired?(reason: string): void;
 	history(): HistoryState;
 	isHistoryPaused?(): boolean;
+	isCheckpointPending?(): boolean;
 	/** 按需生成 pending checkpoint 的 after manifest；不可用时返回 undefined。 */
 	materializeAfter?(checkpoint: CheckpointRecord): Promise<ManifestId | undefined>;
 	/** 当前 recovery lock 的原因；未锁定时返回 undefined。 */
@@ -302,26 +300,6 @@ export interface UndoController {
 	captureFailed(): boolean;
 	/** 最近一次输入前快照失败的原因（截断后的错误消息）；成功时为 undefined。 */
 	captureFailureReason(): string | undefined;
-}
-
-interface RunCompletion {
-	started: boolean;
-	/** 有工具回执时先固定对话边界；第一项可能写入的工具才消费此输入并取得文件基线。 */
-	deferredInput?: string;
-	/** 快照尚未发布就放行用户消息时固定的物理边界。 */
-	inputBoundary?: { readonly startEntryId: string; readonly sourceLogicalLeaf: string | null };
-	settlement?: SettlementDiagnostic;
-	readonly promise: Promise<void>;
-	readonly resolve: () => void;
-}
-
-interface StagedRun {
-	readonly rawPrompt: string;
-	readonly before: SnapshotManifest;
-	readonly sourceLogicalLeaf: string | null;
-	/** 输入基线对应的 native 变更游标；结算时据此判断是否完全无变化。 */
-	readonly changeCursor?: SettledChangeCursor;
-	startEntryId?: string | null;
 }
 
 export interface ControllerRedoEntry {
@@ -388,9 +366,9 @@ export class UndoControllerImpl implements UndoController {
 		readonly promise: Promise<void>;
 		readonly observed?: Promise<void>;
 	} | undefined;
-	private keepAliveTimer: ReturnType<typeof setInterval> | undefined;
+	private readonly inputRun: InputRun;
 	private deferAgentStartUntilMessageEnd = false;
-	private runCompletion: RunCompletion | undefined;
+	private get runCompletion() { return this.inputRun.active; }
 	private settling: Promise<void> | undefined;
 	private inputCommit: Promise<void> | undefined;
 	private treePreparation: Promise<SessionBeforeTreeResult | undefined> | undefined;
@@ -414,6 +392,7 @@ export class UndoControllerImpl implements UndoController {
 	private recoveryCompleted = false;
 
 	constructor(dependencies: ControllerDependencies, initialState: ControllerInitialState = {}) {
+		this.inputRun = new InputRun(dependencies);
 		this.dependencies = dependencies;
 		this.undoStack.push(...(initialState.undoStack ?? []));
 		this.redoStack.push(...(initialState.redoStack ?? []));
@@ -432,14 +411,14 @@ export class UndoControllerImpl implements UndoController {
 
 	async dispose(): Promise<void> {
 		this.disposed = true;
-		this.stopKeepAlive();
+		this.inputRun.stopKeepAlive();
 		this.cancelOperation();
 		for (const scope of this.backgroundScopes) scope.cancel();
 		await this.activeOperation;
 		await this.cancelTree();
 		await Promise.allSettled([...this.backgroundTasks, this.inputCommit, this.settling]);
 		this.staged = undefined;
-		this.finishRun(this.runCompletion);
+		this.inputRun.finish(this.runCompletion);
 		if (this.unsafeExit) throw new Error("process_exit_unconfirmed：旧任务未确认停止，不能重建 runtime");
 	}
 
@@ -491,6 +470,11 @@ export class UndoControllerImpl implements UndoController {
 	}
 
 	isHistoryPaused(): boolean { return this.historyPaused; }
+
+	/** Pi 可能已空闲，用户消息对应的结算仍未完成。预检失败且未启动的输入不阻止恢复。 */
+	isCheckpointPending(): boolean {
+		return this.runCompletion?.started === true || this.inputCommit !== undefined || this.settling !== undefined;
+	}
 
 	history(): HistoryState {
 		return { undoCount: this.undoStack.length, redoCount: this.redoStack.length, locked: this.locked };
@@ -563,10 +547,10 @@ export class UndoControllerImpl implements UndoController {
 		if (this.disposed || this.unsafeExit || this.promptDeferralInFlight) return { action: "defer" };
 		if (this.locked) return { action: "continue" };
 		if (this.operationInFlight) return { action: "defer" };
-		if (context.streaming || text.length === 0) return { action: "continue" };
+		if (context.streaming || (text.length === 0 && !context.hasImages)) return { action: "continue" };
 		if (this.disposed || this.runCompletion?.started || this.settling !== undefined) return { action: "defer" };
 		const run = this.beginRun();
-		this.startKeepAlive();
+		this.inputRun.startKeepAlive();
 		try {
 			const captured = await this.runBackground(() => this.captureInputBaseline());
 			if (this.runCompletion === run && !this.disposed) {
@@ -575,7 +559,7 @@ export class UndoControllerImpl implements UndoController {
 			return { action: "continue" };
 		} catch (error) {
 			// 无法证明输入前状态：放弃记录本次历史，但绝不吞掉用户输入。
-			this.stopKeepAlive();
+			this.inputRun.stopKeepAlive();
 			this.recordCaptureFailure(error);
 			return { action: "continue" };
 		}
@@ -585,7 +569,7 @@ export class UndoControllerImpl implements UndoController {
 		if (this.disposed || this.unsafeExit || this.promptDeferralInFlight) return { action: "defer" };
 		if (this.locked) return { action: "continue" };
 		if (this.operationInFlight) return { action: "defer" };
-		if (context.streaming || text.length === 0) return { action: "continue" };
+		if (context.streaming || (text.length === 0 && !context.hasImages)) return { action: "continue" };
 		if (this.disposed || this.runCompletion?.started || this.settling !== undefined) return { action: "defer" };
 		const run = this.beginRun();
 		this.staged = undefined;
@@ -622,7 +606,7 @@ export class UndoControllerImpl implements UndoController {
 	}
 
 	private startInputCapture(text: string): void {
-		this.startKeepAlive();
+		this.inputRun.startKeepAlive();
 		const token = Symbol("input-capture");
 		let notifyObserved: (() => void) | undefined;
 		const observed = this.dependencies.captureObservedInput && this.dependencies.requiresToolProof?.()
@@ -698,38 +682,7 @@ export class UndoControllerImpl implements UndoController {
 
 	private beginRun(): RunCompletion {
 		this.lastSettlementDiagnostic = undefined;
-		this.dependencies.beginToolWrites?.();
-		this.finishRun(this.runCompletion);
-		let resolve!: () => void;
-		const promise = new Promise<void>((done) => { resolve = done; });
-		const run = { started: false, promise, resolve };
-		this.runCompletion = run;
-		return run;
-	}
-
-	private finishRun(run: RunCompletion | undefined): void {
-		this.stopKeepAlive();
-		if (this.runCompletion === run) this.runCompletion = undefined;
-		run?.resolve();
-	}
-
-	private startKeepAlive(): void {
-		this.stopKeepAlive();
-		const keepAlive = this.dependencies.keepAlive;
-		if (keepAlive === undefined) return;
-		const timer = setInterval(() => {
-			try {
-				keepAlive();
-			} catch { /* 看门狗只是性能优化，不能影响 Agent run。 */ }
-		}, 5_000);
-		timer.unref();
-		this.keepAliveTimer = timer;
-	}
-
-	private stopKeepAlive(): void {
-		if (this.keepAliveTimer === undefined) return;
-		clearInterval(this.keepAliveTimer);
-		this.keepAliveTimer = undefined;
+		return this.inputRun.begin();
 	}
 
 	private async startAgentRun(): Promise<void> {
@@ -737,7 +690,7 @@ export class UndoControllerImpl implements UndoController {
 			if (!this.locked && !this.disposed && this.runCompletion !== undefined && this.lastCaptureFailed) {
 				await this.pauseHistory("input_capture_failed");
 			}
-			this.finishRun(this.runCompletion);
+			this.inputRun.finish(this.runCompletion);
 			return;
 		}
 		const staged = this.staged;
@@ -750,14 +703,14 @@ export class UndoControllerImpl implements UndoController {
 			});
 			if (this.staged.startEntryId === null) {
 				this.lock("start_entry_missing");
-				this.finishRun(this.runCompletion);
+				this.inputRun.finish(this.runCompletion);
 				this.staged = undefined;
 				await this.dependencies.appendControl("pi-undo:barrier", { reason: "start_entry_missing" }).catch(() => {});
 				return;
 			}
 		} catch {
 			this.lock("start_entry_append_failed");
-			this.finishRun(this.runCompletion);
+			this.inputRun.finish(this.runCompletion);
 			this.staged = undefined;
 			return;
 		}
@@ -828,7 +781,7 @@ export class UndoControllerImpl implements UndoController {
 		} catch (error) {
 			if (this.pendingInputCapture?.token !== token) return;
 			// 无法证明输入前状态：放弃记录本次历史，但绝不吞掉用户输入。
-			this.stopKeepAlive();
+			this.inputRun.stopKeepAlive();
 			this.recordCaptureFailure(error);
 		}
 	}
@@ -843,8 +796,8 @@ export class UndoControllerImpl implements UndoController {
 			sourceLogicalLeaf: this.dependencies.getLogicalLeafId(),
 			...(changeCursor === undefined ? {} : { changeCursor }),
 		};
-		if (changeCursor === undefined) this.stopKeepAlive();
-		else this.startKeepAlive();
+		if (changeCursor === undefined) this.inputRun.stopKeepAlive();
+		else this.inputRun.startKeepAlive();
 	}
 
 	private async pauseHistory(reason: string): Promise<void> {
@@ -876,7 +829,7 @@ export class UndoControllerImpl implements UndoController {
 		this.settling = settled.finally(() => {
 			this.settling = undefined;
 			// settleRun 成功或失败后都结束本轮等待凭据。
-			this.finishRun(run);
+			this.inputRun.finish(run);
 		});
 		return this.settling;
 	}
@@ -1060,7 +1013,7 @@ export class UndoControllerImpl implements UndoController {
 				const known = new Set([...changedPaths, ...(draft?.files.map((f) => f.path) ?? [])]);
 				for (const path of toolWrites.witnesses.keys()) if (!known.has(path)) unverified.add(path);
 			}
-			const checkpoint = this.createCheckpoint({ ...staged, before: checkpointBefore }, after, changedPaths, userEntryId,
+			const checkpoint = createCheckpoint(this.dependencies.sessionIdentity, { ...staged, before: checkpointBefore }, after, changedPaths, userEntryId,
 				endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)), draft, unverified.size);
 			failureStage = "settled.checkpoint";
 			const checkpointEntryId = await measure("settled.checkpoint", () =>
@@ -1342,7 +1295,7 @@ export class UndoControllerImpl implements UndoController {
 			checkOperation();
 			await this.dependencies.journal.setPhase(pending.descriptor.opId, "FILES_VERIFIED");
 			const cursorResult = await this.dependencies.appendCursor(
-				this.createTreeCursor(pending.descriptor, event.newLeafId, pending.undoStack),
+				createTreeCursor(pending.descriptor, event.newLeafId, pending.undoStack),
 			);
 			if (cursorResult.kind !== "durable") {
 				this.lock(cursorResult.kind === "recovery_required" ? cursorResult.reason : "cursor_recovery_required");
@@ -1628,7 +1581,7 @@ export class UndoControllerImpl implements UndoController {
 			}
 			// 恢复器依据 durable cursor 决定回滚或补完；cursor 发布前保留 APPLYING，
 			// 发布成功后将 FILES_VERIFIED 与 CURSOR_COMMITTED 合并为一次原子写入。
-			const cursor = this.createCursor(descriptor, action, effective);
+			const cursor = createCursor(this.undoStack, this.redoStack, descriptor, action, effective);
 			const cursorResult = await profile.measure("cursor", () => this.dependencies.appendCursor(cursor));
 			if (cursorResult.kind === "recovery_required") {
 				this.lock(cursorResult.reason);
@@ -1761,7 +1714,7 @@ export class UndoControllerImpl implements UndoController {
 			{ phase: "FILES_VERIFIED" },
 		]));
 		const cursorResult = await profile.measure("cursor", () =>
-			this.dependencies.appendCursor(this.createCursor(descriptor, action, checkpoint)));
+			this.dependencies.appendCursor(createCursor(this.undoStack, this.redoStack, descriptor, action, checkpoint)));
 		if (cursorResult.kind === "recovery_required") {
 			this.lock(cursorResult.reason);
 			await profile.measure("journal", () =>
@@ -1835,7 +1788,7 @@ export class UndoControllerImpl implements UndoController {
 			// 输入预检失败时没有 message_end/settled；候选快照不属于已启动的 run。
 			this.staged = undefined;
 			this.deferAgentStartUntilMessageEnd = false;
-			this.finishRun(run);
+			this.inputRun.finish(run);
 			return true;
 		});
 	}
@@ -2117,36 +2070,6 @@ export class UndoControllerImpl implements UndoController {
 		return this.recoveryResult(failure.verifiedPaths);
 	}
 
-	private createCheckpoint(
-		staged: StagedRun,
-		after: SnapshotManifest,
-		changedPaths: readonly string[],
-		userEntryId: string,
-		endLeafId: string,
-		writeVersions?: readonly PathVersion[],
-		draft?: ManualDraft,
-		unverifiedCount = 0,
-	): CheckpointRecord {
-		const payload = {
-			schemaVersion: 1 as const,
-			checkpointId: randomUUID(),
-			runId: randomUUID(),
-			sessionIdentity: this.dependencies.sessionIdentity,
-			startEntryId: staged.startEntryId ?? endLeafId,
-			userEntryId,
-			endLeafId,
-			rawPrompt: staged.rawPrompt,
-			...(writeVersions ? { writeScope: "tool-files-v1" as const, writeVersions } : {}),
-			...(draft ? { review: draft.files } : {}),
-			...(draft?.optional ? { reviewOptional: true as const } : {}),
-			...(unverifiedCount ? { unverifiedCount } : {}),
-			beforeManifestId: staged.before.manifestId,
-			afterManifestId: after.manifestId,
-			changedPaths: [...changedPaths].sort(),
-		};
-		return { ...payload, checksum: checksum(canonicalJson(payload)) };
-	}
-
 	private createDescriptor(
 		action: "undo" | "redo" | "tree",
 		rollback: SnapshotManifest,
@@ -2191,51 +2114,6 @@ export class UndoControllerImpl implements UndoController {
 		return { ...payload, checksum: checksum(canonicalJson(payload)) };
 	}
 
-	private createCursor(descriptor: OperationDescriptor, action: "undo" | "redo", checkpoint: CheckpointRecord): CursorState {
-		const redoStack = action === "undo"
-			? [...this.redoStack.map((entry) => entry.checkpoint.checkpointId), checkpoint.checkpointId]
-			: this.redoStack.slice(0, -1).map((entry) => entry.checkpoint.checkpointId);
-		const undoHead = action === "undo"
-			? this.undoStack.at(-2)?.checkpointId ?? null
-			: checkpoint.checkpointId;
-		const payload = {
-			schemaVersion: 1 as const,
-			opId: descriptor.opId,
-			action,
-			sessionIdentity: descriptor.sessionIdentity,
-			fromLogicalLeaf: descriptor.fromLogicalLeaf,
-			toLogicalLeaf: descriptor.toLogicalLeaf,
-			targetManifestId: descriptor.targetManifestId,
-			rollbackManifestId: descriptor.rollbackManifestId,
-			undoHead,
-			redoStack,
-			...projectedFrontier(action === "undo" ? this.undoStack.slice(0, -1) : [...this.undoStack, checkpoint],
-				action === "undo" ? [...this.redoStack.map((e) => e.checkpoint), checkpoint] : this.redoStack.slice(0, -1).map((e) => e.checkpoint)),
-			descriptorChecksum: descriptor.checksum,
-		};
-		return { ...payload, checksum: checksum(canonicalJson(payload)) };
-	}
-
-	private createTreeCursor(
-		descriptor: OperationDescriptor,
-		observedLogicalLeaf: string | null,
-		undoStack: readonly CheckpointRecord[],
-	): CursorState {
-		const payload = {
-			schemaVersion: 1 as const,
-			opId: descriptor.opId,
-			action: "tree" as const,
-			sessionIdentity: descriptor.sessionIdentity,
-			fromLogicalLeaf: descriptor.fromLogicalLeaf,
-			toLogicalLeaf: observedLogicalLeaf,
-			targetManifestId: descriptor.targetManifestId,
-			rollbackManifestId: descriptor.rollbackManifestId,
-			undoHead: undoStack.at(-1)?.checkpointId ?? null,
-			redoStack: [],
-			descriptorChecksum: descriptor.checksum,
-		};
-		return { ...payload, checksum: checksum(canonicalJson(payload)) };
-	}
 }
 
 function emptyRestorePlan(currentManifestId: ManifestId, targetManifestId: ManifestId): RestorePlan {

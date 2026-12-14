@@ -17,6 +17,7 @@ import { nativeExecutable } from "../src/native-restore.ts";
 import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
+import { SessionFileWrites } from "../src/session-file-writes.ts";
 import { WorkspaceLock } from "../src/workspace-lock.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
 import { createGitRepo } from "./fixtures.ts";
@@ -957,12 +958,25 @@ it("同文件交接后被外部换入同字节文件，不能由最后写入者�
 	} finally { await writeFile(done, "结束"); await active?.catch(() => {}); await t.dispose(); }
 });
 
-it("两个窗口同时提交单条重定向，以实际磁盘顺序建立两条相邻版本", async () => {
+it.each(["甲", "乙"])("两个窗口同时提交单条重定向，%s 先落盘，建立两条相邻版本", async (earlier) => {
 	const t = await setup("files");
 	try {
+		// 两个窗口均完成预检再放行。等待第一笔真实落盘，避免把调度抖动当作交接失败。
+		const launch = SessionFileWrites.prototype.launchBash;
+		const entered = new Set<string>();
+		vi.spyOn(SessionFileWrites.prototype, "launchBash").mockImplementation(async function (this: SessionFileWrites, id, input) {
+			const { command } = input as { command: string };
+			entered.add(command);
+			await vi.waitFor(() => expect(entered.size).toBe(2), { timeout: 5_000 });
+			if (command !== "printf " + earlier + " > A") {
+				await vi.waitFor(async () => expect(await t.disk("A")).toBe(earlier), { timeout: 5_000 });
+			}
+			await launch.call(this, id, input);
+		});
 		const a = await t.open(), b = await t.open();
 		await Promise.all([call(a, "bash", { command: "printf 甲 > A" }), call(b, "bash", { command: "printf 乙 > A" })]);
 		const final = await t.disk("A");
+		expect(final).toBe(earlier === "甲" ? "乙" : "甲");
 		const [first, last, middle] = final === "乙" ? [a, b, "甲"] as const : [b, a, "乙"] as const;
 		expect([paths(first), paths(last)], JSON.stringify([a.notices, b.notices])).toEqual([["A"], ["A"]]);
 		await last.session.prompt("/undo"); expect(await t.disk("A")).toBe(middle);

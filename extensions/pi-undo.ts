@@ -20,6 +20,7 @@ import { LocalToolDispatch } from "../src/local-tool-dispatch.ts";
 import { toolPolicy } from "../src/tool-policy.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "../src/workspace-lock.ts";
 import type { ToolScope } from "../src/workspace-ownership.ts";
+import type { StorageAction } from "../src/storage-maintenance.ts";
 
 export interface PiUndoRuntime {
 	readonly controller: UndoController;
@@ -35,6 +36,7 @@ export interface PiUndoRuntime {
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
 	readonly recoveryBackups?: readonly string[];
 	reclaim?(path: string): Promise<void>;
+	storage?(action: StorageAction): Promise<string>;
 	readonly preservedCurrent?: boolean;
 	setCommandContext?(context: ExtensionCommandContext | undefined): void;
 	isInternalNavigation?(): boolean;
@@ -77,7 +79,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		let replaying: DeferredPrompt | undefined;
 		let acceptedReplay: DeferredPrompt | undefined;
 		let activeCommands = new Set<symbol>();
-		let activeAction: "undo" | "redo" | "undo-checkpoint" | undefined;
+		let activeAction: "undo" | "redo" | "undo-checkpoint" | "storage" | undefined;
 		let captureFailureNotified = false;
 		let recoveryHintNotified = false;
 		let clearTreeWatch: (() => void) | undefined;
@@ -263,6 +265,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				context.ui.notify("pi-undo session unavailable", "warning");
 				return;
 			}
+			if (activeAction === "storage") { context.ui.notify("存储维护中，请稍后重试", "warning"); return; }
 			if (activeAction === "undo-checkpoint") { context.ui.notify("正在确认补点，请稍后重试", "warning"); return; }
 			const commandToken = Symbol(action);
 			const commandSet = activeCommands;
@@ -418,6 +421,41 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				}
 			},
 		});
+		const runStorage = async (action: StorageAction, context: ExtensionCommandContext) => {
+			const active = runtime;
+			if (!active?.storage || initializing || activeCommands.size || !context.isIdle() || active.controller.isCheckpointPending?.()) {
+				context.ui.notify("请在当前轮次和操作结束后检查存储。", "warning");
+				return;
+			}
+			const commandSet = activeCommands, token = Symbol("storage");
+			commandSet.add(token);
+			activeAction = "storage";
+			try {
+				const report = await active.storage(action);
+				if (runtime === active) context.ui.notify(report, "info");
+			} catch (error) {
+				if (runtime === active) context.ui.notify("存储操作停止，" + (error instanceof WorkspaceLockError ?
+					"busy，请稍后重试" : sanitizeDisplayText(errorMessage(error), 160)), "warning");
+			} finally {
+				commandSet.delete(token);
+				if (commandSet === activeCommands) activeAction = undefined;
+			}
+		};
+		pi.registerCommand("undo-storage", {
+			description: "统计当前会话目录中快照、缓存、事务和备份的大小",
+			handler: async (args, context) => {
+				if (args.trim()) { context.ui.notify("用法 /undo-storage", "warning"); return; }
+				await runStorage("usage", context);
+			},
+		});
+		pi.registerCommand("undo-gc", {
+			description: "清理过期的孤立对象和叶子缓存，--dry-run 只预估",
+			handler: async (args, context) => {
+				const option = args.trim();
+				if (option && option !== "--dry-run") { context.ui.notify("用法 /undo-gc [--dry-run]", "warning"); return; }
+				await runStorage(option ? "preview" : "collect", context);
+			},
+		});
 		pi.registerCommand("undo-reclaim", {
 			description: "收回已关闭的子工作区：/undo-reclaim <相对目录>",
 			handler: async (args: string, context: ExtensionCommandContext) => {
@@ -459,8 +497,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		pi.registerCommand("undo-recover", {
 			description: "Re-run pi-undo recovery and refresh undo history",
 			handler: async (_args: string, context: ExtensionCommandContext) => {
-				if (initializing || activeCommands.size > 0) {
-					context.ui.notify("pi-undo：请等待当前恢复或撤回操作结束", "warning");
+				if (initializing || activeCommands.size > 0 || !context.isIdle() || runtime?.controller.isCheckpointPending?.()) {
+					context.ui.notify("pi-undo：请等待当前轮次、检查点结算和操作结束后再恢复。", "warning");
 					return;
 				}
 				// 显式恢复还会接管不在执行中的其他会话遗留事务。
@@ -514,7 +552,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				return { action: "handled" as const };
 			}
 			if (active === undefined) return { action: "continue" as const };
-			const inputContext = { streaming: event.streamingBehavior !== undefined };
+			const inputContext = { streaming: event.streamingBehavior !== undefined, hasImages: !!event.images?.length };
 			const result = active.controller.beginInput !== undefined
 				? active.controller.beginInput(event.text, inputContext)
 				: await active.controller.prepareInput(event.text, inputContext);
@@ -551,7 +589,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 					}
 				}
 			}
-			if (result.action === "continue" && event.text.length > 0 && !inputContext.streaming) {
+			if (result.action === "continue" && (event.text.length > 0 || inputContext.hasImages) && !inputContext.streaming) {
 				captureFailureNotified = false;
 				if (active.controller.beginInput === undefined) notifyCaptureFailure(active, context);
 			}

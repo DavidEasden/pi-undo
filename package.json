@@ -36,6 +36,8 @@
 		"native/bin",
 		"README.md",
 		"docs/native-performance.md",
+		"docs/operations.md",
+		"docs/architecture.md",
 		"docs/pi-0.86.1-validation.md",
 		"docs/pi-1.2.0-validation.md",
 		"docs/pi-1.3.0-validation.md",
@@ -45,6 +47,8 @@
 	],
 	"scripts": {
 		"test": "vitest run",
+		"test:functional": "vitest run --exclude test/performance.test.ts --exclude test/diff-performance.test.ts --exclude test/large-workspace.test.ts --exclude \"test/*-benchmark.test.ts\"",
+		"test:performance": "vitest run test/performance.test.ts test/diff-performance.test.ts test/large-workspace.test.ts benchmark.test.ts",
 		"test:watch": "vitest",
 		"test:integration": "vitest run test/extension.integration.test.ts test/pi-runtime.test.ts test/pi-sdk.integration.test.ts",
 		"test:native": "cargo test --manifest-path native/pi-undo-fs/Cargo.toml && vitest run test/native-restore.test.ts test/native-directory-scan.test.ts test/root-discovery.test.ts test/durable-pack.test.ts test/packed-recovery.test.ts",

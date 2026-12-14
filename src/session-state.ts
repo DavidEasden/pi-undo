@@ -137,6 +137,14 @@ export class SessionState {
 		return null;
 	}
 
+	/** 一次导航只建一次父节点索引，仍逐条检查控制节点链。 */
+	*userEntriesAfter(logicalLeafId: string | null): Generator<SessionEntry> {
+		const entries = this.entryIndex();
+		for (const entry of entries.values()) {
+			if (isMessageRole(entry, "user") && logicalLeafFrom(entries, entry.parentId) === logicalLeafId) yield entry;
+		}
+	}
+
 	findUserEntry(checkpointId: string, sessionIdentity: SessionFileIdentity): string {
 		const checkpoint = this.getCheckpoints(sessionIdentity).find((candidate) => candidate.checkpointId === checkpointId);
 		if (checkpoint === undefined) throw new Error("checkpoint 不在 active branch");

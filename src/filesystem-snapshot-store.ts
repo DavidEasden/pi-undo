@@ -10,6 +10,7 @@ import { NativeSmallObjectPublisher } from "./native-small-objects.ts";
 import { allCompleted, checkOperation, currentOperationContext, type OperationContext } from "./operation-context.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import type { RootTopology } from "./root-discovery.ts";
+import { directoryNames, type StorageSweep } from "./storage-maintenance.ts";
 import {
 	captureCoverage, captureExclusions, isWithin, mapConcurrentOrdered, SnapshotStore, SnapshotStoreError,
 	type CaptureOptions, type SnapshotBlobRequest, type SnapshotMutationPath, type VisibleLeafOptions,
@@ -300,6 +301,21 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	}
 
 	override async maintain(): Promise<void> { checkOperation(); }
+
+	protected override async markOrphans(directory: string, manifests: SnapshotManifest[], sweep: StorageSweep) {
+		const trees = new Set<string>(), blobs = new Set<string>();
+		const treeDir = join(directory, "trees"), blobDir = join(directory, "blobs");
+		const names = await directoryNames(treeDir);
+		for (const manifest of manifests) {
+			const id = fileRoot(manifest).treeId;
+			if (trees.has(id)) continue;
+			const bytes = await readObject(join(treeDir, id), id);
+			for (const leaf of validateLeaves(JSON.parse(bytes.toString("utf8")), manifest.workspaceIdentity)) blobs.add(leaf.blobId);
+			trees.add(id);
+		}
+		for (const id of names) if (DIGEST.test(id) && !trees.has(id)) await sweep.consider(join(treeDir, id));
+		for (const id of await directoryNames(blobDir)) if (DIGEST.test(id) && !blobs.has(id)) await sweep.consider(join(blobDir, id));
+	}
 
 	override async listVisibleLeafPaths(topology: RootTopology, options: VisibleLeafOptions = {}): Promise<readonly string[]> {
 		await this.checkTopology(topology);

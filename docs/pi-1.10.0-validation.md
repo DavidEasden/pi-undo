@@ -1,6 +1,6 @@
 # Pi 1.10.0 兼容验证记录
 
-验证对象：`@davideasden/pi-undo` 当前工作树。
+以下为当时版本在 Pi 1.10.0 下的历史记录。表内的 6 个命令和测试数量仅对应当次验证。当前版本还注册 `undo-tree`、`undo-reclaim`、`undo-storage` 和 `undo-gc`，合计 10 个命令。当前用法见 [README](../README.md)。
 
 验证环境：Pi 1.10.0（`@earendil-works/pi-coding-agent@1.10.0`，npm 发布产物）、Node.js 23.11.1、macOS arm64。生命周期接口以 Pi 1.10.0 的 `dist/core/extensions/types.d.ts`、`runner.d.ts` 与 SDK 行为为准；测试使用离线 faux provider，不请求模型网络。
 

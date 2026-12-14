@@ -1,0 +1,242 @@
+# 实现与开发
+
+## 模块职责
+
+- `extensions/pi-undo.ts` 处理 Pi 事件及扩展命令，`src/pi-runtime.ts` 连接会话、工作区和存储。
+- `src/controller.ts` 协调撤销与重做，`src/checkpoint-run.ts` 管理输入轮次、检查点和游标，`src/session-history.ts` 重建会话历史并按 ID 筛选分支。每次重建或导航使用当前条目，候选仍需通过会话身份、分支和校验和核验。
+- `src/restore-plan.ts` 根据已校验的清单生成恢复计划，`src/restore-engine.ts` 负责应用、核验和补偿。
+- `src/snapshot-store.ts` 与 `src/filesystem-snapshot-store.ts` 分别处理 Git 和文件快照。`src/git-object-compactor.ts` 负责私有 Git 对象打包，`src/storage-maintenance.ts` 负责空间统计与清理。
+- `src/journal.ts`、`src/mutation-journal.ts`、`src/durable-pack.ts` 和 `src/recovery.ts` 负责事务阶段、逐文件日志、持久恢复包和崩溃恢复。
+
+## 工作原理
+
+扩展在 Pi 会话目录下保存私有状态。
+
+```text
+<sessionDir>/.pi-undo/
+```
+
+每个成功记录的轮次包含 Pi 会话树中的逻辑边界，以及描述工作区快照的清单。纯对话轮次只记录会话边界和空的文件范围。Pi 1.3 及以后版本中，`pi.sendMessage(..., { triggerTurn: true })` 触发的内部任务缺少用户输入边界，扩展会跳过这类任务。
+
+默认后端用私有 Git 对象库和临时 index；文件后端直接读写私有文件对象。两者都不碰仓库的正常历史、`HEAD`、reflog 或 stash。
+
+恢复按以下顺序执行。
+
+1. 验证当前会话、工作区拓扑和目标清单。
+2. 修改文件前，TypeScript 路径先持久化 JSON `INTENT` 记录。原生路径先写入完整的事务包并执行 `fsync`。
+3. 核验目标路径的窗口版本和现场内容。无法确认来源时停止。
+4. 把 Pi 会话游标移动到目标边界。
+5. 核对文件指纹和 inode，用不会覆盖同名文件的操作恢复工作区。
+6. 核验会话和工作区，提交日志并清理隔离文件。
+
+### 预写日志（WAL）
+
+每个文件的变更记录通过校验和串联，依次经历六个状态。
+
+```
+INTENT → SOURCE_QUARANTINED → SOURCE_VERIFIED → TARGET_INSTALLED → TARGET_VERIFIED → CLEANED
+```
+
+- **INTENT** 写入持久化的变更意图。
+- **SOURCE_QUARANTINED** 为原文件建立随机命名的隔离副本。
+- **SOURCE_VERIFIED** 移除原路径，核验隔离内容。
+- **TARGET_INSTALLED** 安装目标文件。发现外部创建的同名文件时停止。
+- **TARGET_VERIFIED** 确认工作区与目标一致。
+- **CLEANED** 清理源文件和目标文件的临时副本。
+
+日志只追加记录。批量接口 `beginMany` 和 `advanceBatch` 合并刷盘，每个文件仍保留独立的状态链。原生路径在写入前以持久化事务包为依据，在事务收尾或启动恢复时补全 WAL。到达 `TARGET_VERIFIED` 后，原生助手会在仍有归属标记时同步已安装的 inode，随后移除核验过的隔离文件并追加 `CLEANED`。
+
+### 文件隔离与外部写入
+
+普通文件和符号链接使用同目录、同文件系统的临时文件。
+
+- 建立源文件的硬链接时，`link(original, sourceArtifact)` 遇到已存在的名字会返回 `EEXIST`。
+- 安装目标文件时，`link(targetArtifact, original)` 会保留外部程序重新创建的同名文件。
+- 在状态转换前同时检查内容指纹和 `(dev, ino)`。内容相同但 inode 改变，仍视为外部替换。
+- 只清理日志中登记且路径、名称、指纹和归属均匹配的临时文件。
+- `restoreMutation` 按日志回滚。检测到外部替换时保留外部文件和未完成日志。
+
+### Rust 原生加速
+
+发布包内含六个预编译的 `pi-undo-fs` 助手。
+
+| 平台 | 架构 | 二进制文件 |
+|---|---|---|
+| macOS | arm64 | `pi-undo-fs-darwin-arm64` |
+| macOS | x64 | `pi-undo-fs-darwin-x64` |
+| Linux | arm64 | `pi-undo-fs-linux-arm64` |
+| Linux | x64 | `pi-undo-fs-linux-x64` |
+| Windows | arm64 | `pi-undo-fs-win32-arm64.exe` |
+| Windows | x64 | `pi-undo-fs-win32-x64.exe` |
+
+扩展自动选择匹配当前平台的助手。没有可用的二进制文件时使用 TypeScript 实现。
+
+### 从本地源码安装
+
+```bash
+pi install /path/to/pi-undo
+```
+
+### 开发时直接加载
+
+```bash
+pi -e /absolute/path/to/pi-undo/extensions/pi-undo.ts
+```
+
+## 开发
+
+### 安装依赖
+
+克隆项目后，按锁文件安装依赖。
+
+```bash
+git clone https://github.com/DavidEasden/pi-undo.git
+cd pi-undo
+npm ci
+```
+
+### 构建原生助手
+
+本地更新或构建助手需要 [Rust 工具链](https://rustup.rs/)。
+
+```bash
+npm run build:native
+```
+
+`npm run build:native` 会在当前构建平台的 `native/pi-undo-fs/target/release/` 下生成 `pi-undo-fs`。`Native binaries` 工作流会在 macOS、Linux 和 Windows runner 上构建 arm64 与 x64 版本，校验完整的六平台二进制矩阵，打包测试通过的结果，并在推送 `v*` 标签时发布该完全相同的 npm 包。
+
+本地开发时，将生成的文件复制到 `native/bin/` 并按平台命名。Windows 文件名需带 `.exe`。以下命令适用于 macOS arm64。
+
+```bash
+cp native/pi-undo-fs/target/release/pi-undo-fs native/bin/pi-undo-fs-darwin-arm64
+chmod +x native/bin/pi-undo-fs-darwin-arm64
+```
+
+发布工作流使用通过验证的构建产物，独立于仓库中已经提交的二进制文件。发布任务使用 GitHub Actions 的 `NPM_TOKEN` 认证，保留 `id-token: write` 以生成来源证明。
+
+### 测试
+
+```bash
+npm run typecheck
+npm test -- --maxWorkers=1
+npm run test:functional
+npm run test:performance
+npm run test:integration
+npm run test:native
+npm run pack:dry-run
+```
+
+常规 CI 对每个 PR 和 main 推送分别运行功能与性能测试，类型检查直接使用 TypeScript 的退出码。设置了环境开关的基准仍需显式启用，例如 `PI_UNDO_DIFF_BENCH=1 npm run test:performance`。原生发布工作流另行构建各平台产物并跑完整测试。
+
+### 性能说明
+
+**Linux 共享盘：** 可以直接在 Parallels 的 `/media/psf` 下使用默认配置，不需要搬动项目或设置 `PI_UNDO_DISABLE_NATIVE=1`。工作区根位于 FUSE 时，每次完整枚举目录，不依赖宿主机是否投递 inotify 事件。覆盖已有普通文件时，若其父目录位于 FUSE，整批在写入前选择现有的 TypeScript 事务日志路径；元数据检查仍可使用原生 helper。见[共享盘实测](native-performance.md#linux-共享盘)。
+
+普通文件恢复在持有写入锁时，先核验 changedPaths 的版本头和现场文件；若与 checkpoint source 一致，就直接复用 manifest，避免额外 scoped capture 和全目录扫描。现场版本不符时不覆盖；作用域安全捕获可用于确认哪些路径有冲突。成功路径保留 `restore-pre` 与 `restore-post` 两次 topology 检查，并继续执行 scope 内可见路径校验；锁内省略其后的重复 topology 扫描。Git 根发现仍识别忽略目录中的独立仓库，不跟随符号链接。完整文件快照可以只记录整体忽略的 `node_modules` 目录边界，不逐个校验包文件；这不是按目录名一律跳过，也不依赖 TTL。
+
+原生恢复可处理已有父目录中的普通文件删除、覆盖、创建及混合计划。`restore-files-v2` 覆盖子目录删除和混合 mutation；`restore-files-v3` 会把分散在大量父目录中的文件拆成多个批次，每批最多打开 128 个非根父目录句柄。旧 helper、缺少二进制、目录操作、类型替换及单条路径深度超过句柄预算时继续走 TypeScript 路径。durable pack、逐项内容校验、no-clobber 与恢复依据均保留。
+
+本机 macOS arm64 的三次 undo 中位数：3,000 包／1 文件从 1,976 ms 降至 924 ms，10,000 包／1 文件从 5,857 ms 降至 2,755 ms；100 文件的子目录撤销从 517 ms 降至 180 ms，混合撤销从 711 ms 降至 186 ms。测量方法和限制见 [原生性能验证记录](native-performance.md)。
+
+可通过真实 Pi SDK（版本见 `package-lock.json`）和离线 faux provider 运行大型工作区基准；它覆盖 3,000／10,000 个依赖包、修改 1／100 个文件，每组撤回三次并验证重做：
+
+```bash
+PI_UNDO_LARGE_WORKSPACE=1 npx vitest run test/large-workspace.test.ts
+```
+
+基准分别记录从普通输入、从 `/undo` 命令输入开始，到文件已恢复和后台事务收尾的时间；同时输出扫描次数、进程峰值 RSS 和事件循环延迟。见 [macOS 完整撤销周期实测](native-performance.md#macos-从输入到撤销完成)。常规测试使用调用次数与并发上限做回归断言，不依赖易受机器负载影响的墙钟阈值。
+
+以下是历史版本撤销 104 个文件时的实测日志。优化前的记录如下。
+
+```text
+ok files:104 total:8797ms apply:8591ms capture:89ms journal:64ms commit:27ms plan:11ms
+```
+
+启用批量 WAL、按路径保存安全快照、并行恢复、批量删除和预建事务包后，记录如下。
+
+```text
+ok files:104 total:~1050ms apply:~850ms capture:~90ms journal:~65ms
+```
+
+加入 Rust 原生助手、事务包缓存、并行收尾、批量读取和索引后，记录如下。
+
+```text
+ok files:104 total:~850ms apply:~650ms capture:~90ms journal:~65ms plan:~10ms
+```
+
+主要优化包括以下几项。
+
+- 每批最多 1,024 条 WAL 记录，按批写入和同步，删除操作共用这一机制。同一阶段的同一目录只刷盘一次。
+- 原生写入前持久化源版本、目标版本、指纹、权限、临时文件名和校验和。轮次完成后可预建双向恢复包并固定清单，减少命令执行时的快照读取。
+- 原生助手分批处理已核验的普通文件，保留同一 inode 的归属标记。缺少助手或不满足使用条件时，在变更前回退到 TypeScript。
+- 只为检查点 `changedPaths` 中需要恢复的路径建立安全快照。目标文件写入与同步、对象读取、现场检查和指纹计算支持最多 32 路并发。
+- 按序号索引 WAL 记录，使用集合查询 `exactExclusions` 并去重对象 ID。历史测试中，10,000 个不同对象的去重从约 101 ms 降到 2.2 ms。
+- 私有 Git 库的松散对象达到 4,096 个或 256 MiB，并持续超过阈值 5 分钟后再打包。20,000 个对象的打包约需 2.7 秒。打包后，10,000 个对象的完整性检查从约 331 ms 降至 49 ms，读取耗时从 443–966 ms 降至约 158 ms。
+- `MutationPathIndex` 避免逐项扫描全部删除和写入路径。10,000 × 10,000 项路径检查从约 962 ms 降至不足 1 ms。
+- 原生元数据检查按请求去重父目录后并行核验。10,000 条深路径的耗时从 111.7 ms 降至 71.0 ms。
+- **常驻目录缓存**：使用 `--serve` 时可从磁盘 v2 缓存启动，当前服务空闲约 10 秒后退出。Linux FUSE 工作区不使用此缓存。
+- 恢复后的两秒内跳过必然失败的 `isBaselineFresh` 探测，每次结算节省约 227–240 ms。
+- 事务包接收刚读取的对象，写入同时计算校验和。64 MiB 测试中，额外的 ArrayBuffer 占用从 64.0 MiB 降至 0.01 MiB，RSS 增加 2.3 MiB。
+
+**依赖目录的检查点**：Git 后端在能确认 `node_modules` 整目录被忽略、没有跟踪项且不跨子仓边界时，保存目录名而不是包内的叶子清单。之后即使忽略规则改变，撤回也不接管该子树。未忽略的依赖、强制加入索引的文件和嵌套仓库仍按原规则处理；分区预算、平台或路径语义不支持时退回精确枚举。已有检查点仍按写入时的格式读取。
+
+**其他大 ignored 目录的检查点**：上次完整枚举有至少 1,024 个忽略文件时，可批量扫描由 Git 确认整体忽略、且没有跟踪文件的顶层目录，并在同一 `RootDiscovery` 内复用已复核的目录项。每轮仍重新 `lstat` 并复核 `dev`/`ino`/`mtime`/`ctime`。首次捕获、局部快照或无法确认规则时仍使用原来的 Git 查询。是否走这条路径由运行时实测决定，不按平台写死：同是 Linux，本地 ext4 上 Git 精确查询约 25 ms（比分区快），Parallels FUSE 上却是 4,590 ms（比分区慢二十倍）。采样只在完整根上做，两类样本必须对应同一覆盖面。在 Parallels 共享盘的 3,000 包单文件修改用例中，检查点等待从 6.69 秒降到 3.30 秒；见[检查点实测](native-performance.md#ignored-present-证明路径按实测成本选择)。
+同一清单的事务包对象可以合并为一次批量读取和一次 Git 校验。
+
+## 历史性能基准
+
+以下合成测试的耗时包含夹具初始化、快照捕获、计划生成和恢复。回归测试检查 Git 调用数和 WAL 记录数，耗时仅作参考。
+
+| 场景 | Git 调用 | WAL 记录 | 耗时 |
+|---|---|---|---|
+| 写入恢复 104 个文件，批处理和并行 I/O | ≤12 | 624 | ~1.1s |
+| 删除恢复 100 个文件，批量删除 | ≤12 | 600 | ~0.6s |
+| 4,000 个文件的回滚快照，批量 Git 操作 | ≤24（4 次 `mktree`、4 次 `commit-tree`） | — | ~7s |
+
+104 个文件的独立应用测试包含 10 次预热和 10 次测量，优化后 TypeScript 路径用时约 3.9 秒，Rust 原生路径约 2.8 秒。
+
+### 主要优化结果
+
+以下数据来自历史性能分析，部分原先接近平方增长的操作已接近线性增长。测试覆盖故障注入和复杂差异计算。
+
+#### 实测耗时（n 个已变更文件和 n 个忽略文件）
+
+计划阶段包括推导撤销差异和检查工作区拓扑。
+
+| n | 优化前 | 优化后 | 提速 |
+|---|---|---|---|
+| 1,000 | ~178ms | ~131ms | 1.4× |
+| 2,000 | ~399ms | ~259ms | 1.5× |
+| 5,000 | ~2.5s | ~699ms | ~3.6× |
+
+轮次结算时预建双向持久化事务包。
+
+| n | 逐项处理 | 批量处理 | 提速 |
+|---|---|---|---|
+| 500 | ~949ms | ~249ms | 3.8× |
+| 1,000 | ~2,940ms | ~386ms | 7.6× |
+| 2,000 | ~10,512ms | ~677ms | 15.5× |
+
+实际恢复阶段对比两种执行路径。
+
+| n | TypeScript 回退 | Rust 原生助手 | 提速 |
+|---|---|---|---|
+| 500 | ~2,572ms | ~253ms | 10.2× |
+| 1,000 | ~5,726ms | ~374ms | 15.3× |
+| 2,000 | ~10,521ms | ~646ms | 16.3× |
+
+#### 算法微基准
+
+| 场景 | 优化前 | 优化后 | 提速 |
+|---|---|---|---|
+| 8,000 × 8,000 项路径重叠检查 | ~1,352ms | ~7ms | **193×** |
+| 4,000 个目录的忽略前缀扫描 | ~544ms | ~161ms | **3.4×** |
+| 5,000 × 5,000 项清单完整性校验 | ~610ms | ~7ms | **87×** |
+
+#### 实现细节
+
+- `SnapshotStore.readBlobs` 合并同一清单的读取和完整校验。2,000 个文件的事务包创建耗时从 10.5 秒降至 796 ms。
+- `BLOB_BATCH_MAX_ENTRIES` 从 256 调至 2,048，批次仍受 16 MiB 字节预算限制。5,000 个文件需要的 `cat-file --batch` 进程数从 40 降至 6。
+- `pathSetsOverlap` 对排序后的路径执行二分查找并枚举祖先，`IgnoredProofIndex` 用前缀索引检查忽略目录。
+- `mutation-journal.ts` 的 `loadOrdinal` 用连续序号直接访问数组，隔离与旧版恢复都使用这一索引。
+- 原生助手使用平台提供的硬链接操作，遇到同名文件返回 `EEXIST`。历史测试中每个文件约耗时 0.3 ms，TypeScript 路径约 5.3 ms。

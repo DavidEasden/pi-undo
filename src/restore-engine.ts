@@ -25,7 +25,12 @@ import { allCompleted, checkOperation, rethrowOperationFailure, isUnconfirmedExi
 import { allowsNativeMountFastPaths } from "./native-capabilities.ts";
 import { createNativeFileBatch, nativeRestoreCapability } from "./native-restore.ts";
 import { recoverPackedMutations } from "./packed-recovery.ts";
-import { FILES_IGNORE_POLICY, GIT_DEPENDENCY_IGNORE_POLICY, isDependencyBoundary, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
+import type { ManifestId, SnapshotManifest } from "./model.ts";
+import {
+	assertCompatibleManifests, buildRestorePlan, cloneRestorePlan, comparePaths, hasValidPlanDigest,
+	ignoredWorkspacePaths, opaqueWorkspacePaths, sameEntry, workspacePath, type OwnedPath, type RestorePlan,
+} from "./restore-plan.ts";
+export type { RestorePlan } from "./restore-plan.ts";
 import {
 	assertNoSymlinkEscape,
 	assertNoSymlinkParents,
@@ -34,8 +39,6 @@ import {
 	sortedHasPath,
 	sortedPathIsCovered,
 	sortedPathOverlaps,
-	sortDeletePaths,
-	sortWritePaths,
 } from "./path-safety.ts";
 import { RootDiscovery, type RootTopology } from "./root-discovery.ts";
 import {
@@ -60,16 +63,6 @@ const RESTORE_FILE_BATCH_MAX_ENTRIES = 1_024;
 const RESTORE_FILE_BATCH_MAX_BYTES = 64 * 1024 * 1024;
 const RESTORE_FILE_PREPARE_CONCURRENCY = 32;
 const RESTORE_FILE_VERIFY_CONCURRENCY = 32;
-
-export interface RestorePlan {
-	currentManifestId: ManifestId;
-	targetManifestId: ManifestId;
-	boundaryRoots: string[];
-	deletePaths: string[];
-	writePaths: string[];
-	scopePaths?: string[];
-	planDigest: string;
-}
 
 export interface RestoreResult {
 	code: "ok" | "restore_failed_safe" | "partial_restore" | "recovery_required";
@@ -109,12 +102,6 @@ export interface RestoreMutation {
 	readonly ordinal: number;
 	readonly kind: "delete" | "mkdir" | "write" | "symlink";
 	readonly path: string;
-}
-
-interface OwnedPath {
-	readonly absolutePath: string;
-	readonly entry: RestorePath;
-	readonly root: SnapshotRoot;
 }
 
 interface PathAttestation {
@@ -289,7 +276,6 @@ export class RestoreEngine {
 		canonicalScopePaths: readonly string[] | undefined,
 		options: DurablePackPreparationOptions = {},
 	): Promise<RestorePlan> {
-		const isScopedPath = (path: string): boolean => scope === undefined || scope.has(path);
 		const prepared = canonicalScopePaths === undefined
 			? undefined
 			: this.findPreparedPlan(current.manifestId, target.manifestId, canonicalScopePaths);
@@ -315,56 +301,7 @@ export class RestoreEngine {
 		]);
 		reportDurablePackTiming(options, "plan.paths", pathsStarted);
 		const diffStarted = performance.now();
-		const targetIgnoredProof = new IgnoredProofIndex(ignoredWorkspacePaths(target));
-		// 任一侧明确排除的子树留给用户。恢复规则本身不等于接管其中的内容。
-		const opaque = opaqueWorkspacePaths([current, target]);
-		const deleteByRoot = new Map<string, string[]>();
-		const writeByRoot = new Map<string, string[]>();
-
-		for (const [path, owned] of currentPaths) {
-			if (!isScopedPath(path) || (opaque.length > 0 && sortedPathOverlaps(opaque, path))) continue;
-			const targetOwned = targetPaths.get(path);
-			if (targetOwned !== undefined && !sameEntry(owned.entry, targetOwned.entry)) {
-				if (targetOwned.entry.kind !== owned.entry.kind || targetOwned.entry.kind === "symlink") {
-					appendPath(deleteByRoot, owned.root.relativeRoot, path);
-				}
-				continue;
-			}
-			if (targetOwned === undefined) {
-				if (targetIgnoredProof.isProtected(path, owned.entry.kind)) {
-					continue;
-				}
-				appendPath(deleteByRoot, owned.root.relativeRoot, path);
-			}
-		}
-
-		for (const [path, owned] of targetPaths) {
-			if (!isScopedPath(path) || (opaque.length > 0 && (owned.entry.kind === "directory"
-				? sortedPathIsCovered(opaque, path) : sortedPathOverlaps(opaque, path)))) continue;
-			const currentOwned = currentPaths.get(path);
-			if (currentOwned === undefined || !sameEntry(currentOwned.entry, owned.entry)) {
-				appendPath(writeByRoot, owned.root.relativeRoot, path);
-			}
-		}
-
-		const boundaryRoots = [...new Set([
-			...current.roots.map((root) => root.relativeRoot),
-			...target.roots.map((root) => root.relativeRoot),
-		])].sort(comparePaths);
-		const deletePaths = sortDeletePaths([...deleteByRoot.values()].flat());
-		const writePaths = orderedWritePaths(target.roots, writeByRoot, targetPaths);
-		const semanticPlan = {
-			currentManifestId: current.manifestId,
-			targetManifestId: target.manifestId,
-			boundaryRoots,
-			deletePaths,
-			writePaths,
-			...(scope === undefined ? {} : { scopePaths: [...scope] }),
-		};
-		const plan = {
-			...semanticPlan,
-			planDigest: checksum(canonicalJson(semanticPlan)),
-		};
+		const plan = buildRestorePlan(current, target, scope, currentPaths, targetPaths);
 		this.rememberPreparedPlan(plan, currentPaths, targetPaths);
 		reportDurablePackTiming(options, "plan.diff", diffStarted);
 		return plan;
@@ -2491,26 +2428,6 @@ function preparedPlanKey(plan: RestorePlan): string {
 	return `${plan.currentManifestId}\0${plan.targetManifestId}\0${plan.planDigest}`;
 }
 
-function cloneRestorePlan(plan: RestorePlan): RestorePlan {
-	return {
-		currentManifestId: plan.currentManifestId,
-		targetManifestId: plan.targetManifestId,
-		boundaryRoots: [...plan.boundaryRoots],
-		deletePaths: [...plan.deletePaths],
-		writePaths: [...plan.writePaths],
-		...(plan.scopePaths === undefined ? {} : { scopePaths: [...plan.scopePaths] }),
-		planDigest: plan.planDigest,
-	};
-}
-
-function sameEntry(left: RestorePath, right: RestorePath): boolean {
-	return left.kind === right.kind &&
-		left.mode === right.mode &&
-		left.blobId === right.blobId &&
-		left.size === right.size &&
-		left.linkText === right.linkText;
-}
-
 function entriesEquivalent(left: OwnedPath | undefined, right: OwnedPath): boolean {
 	return left !== undefined && sameEntry(left.entry, right.entry);
 }
@@ -2571,69 +2488,6 @@ function sameTopologyModuloIdentity(actual: RootTopology, expected: SnapshotMani
 	return true;
 }
 
-function assertCompatibleManifests(
-	current: SnapshotManifest,
-	target: SnapshotManifest,
-	scope?: ReadonlySet<string>,
-): void {
-	if (current.workspaceIdentity !== target.workspaceIdentity) {
-		throw new Error("restore manifest 不属于同一 workspace");
-	}
-	if (current.roots.some((root) => root.state === "broken") || target.roots.some((root) => root.state === "broken")) {
-		const brokenRoots = [...current.roots, ...target.roots]
-			.filter((root, index, all) => root.state === "broken" && all.findIndex((candidate) => candidate.relativeRoot === root.relativeRoot) === index)
-			.map((root) => root.relativeRoot);
-		throw new Error(`broken root 不能用于 restore: ${brokenRoots.join(", ")}`);
-	}
-	const scopedCoverage = scope === undefined
-		? undefined
-		: `paths:${checksum(canonicalJson([...scope]))}`;
-	if (current.coverage === target.coverage) {
-		if (
-			scopedCoverage !== undefined && current.coverage !== "complete" &&
-			current.coverage !== scopedCoverage
-		) {
-			throw new Error("restore manifest coverage 与 scope 不匹配");
-		}
-		return;
-	}
-	if (
-		scopedCoverage === undefined ||
-		![current.coverage, target.coverage].every(
-			(coverage) => coverage === "complete" || coverage === scopedCoverage,
-		)
-	) {
-		throw new Error("restore manifest coverage 不一致，不能推断缺失路径");
-	}
-}
-
-function orderedWritePaths(
-	roots: readonly SnapshotRoot[],
-	paths: ReadonlyMap<string, readonly string[]>,
-	targetPaths: ReadonlyMap<string, OwnedPath>,
-): string[] {
-	const directories = [...paths.values()].flat().filter(
-		(path) => targetPaths.get(path)?.entry.kind === "directory",
-	);
-	const result: string[] = [];
-	for (const root of roots) {
-		const leaves = (paths.get(root.relativeRoot) ?? []).filter(
-			(path) => targetPaths.get(path)?.entry.kind !== "directory",
-		);
-		result.push(...sortWritePaths(leaves));
-	}
-	return [...sortWritePaths(directories), ...result];
-}
-
-function appendPath(paths: Map<string, string[]>, root: string, path: string): void {
-	const owned = paths.get(root);
-	if (owned === undefined) {
-		paths.set(root, [path]);
-		return;
-	}
-	owned.push(path);
-}
-
 function rootRelativeScopePaths(
 	root: string,
 	scopePaths: readonly string[] | undefined,
@@ -2654,65 +2508,6 @@ function isStrictWorkspaceAncestor(parent: string, child: string): boolean {
 	return parent === "." ? child !== "." : child.startsWith(`${parent}/`);
 }
 
-function workspacePath(root: string, path: string): string {
-	return root === "." ? path : path === "." ? root : `${root}/${path}`;
-}
-
-function opaqueWorkspacePaths(manifests: readonly SnapshotManifest[]): string[] {
-	return manifests.flatMap((manifest) => manifest.roots.flatMap((root) => {
-		const boundaries = root.ignorePolicy === FILES_IGNORE_POLICY ? root.ignoredPresentPaths :
-			root.ignorePolicy === GIT_DEPENDENCY_IGNORE_POLICY ? root.ignoredPresentPaths.filter(isDependencyBoundary) : [];
-		return boundaries.map((path) => workspacePath(root.relativeRoot, path));
-	})).sort();
-}
-
-function ignoredWorkspacePaths(manifest: SnapshotManifest): Set<string> {
-	return new Set(manifest.roots.flatMap((root) =>
-		root.ignoredPresentPaths.map((path) => workspacePath(root.relativeRoot, path))
-	));
-}
-
-/**
- * ignored 证明的前缀索引。
- *
- * 目录判定需要回答"是否存在以 `${path}/` 开头的 ignored 路径"。逐次线性扫描
- * 整个 set 会让"目录数 × ignored 数"变成平方项，因此这里预排序一次，
- * 之后每次判定用二分下界定位第一个不小于前缀的元素。
- *
- * 语义与线性扫描完全一致：只回答存在性，不改变 fail-closed 行为，也不放宽
- * 任何 ignored 保护。非目录仍走精确 `has()`。
- */
-class IgnoredProofIndex {
-	private readonly exact: ReadonlySet<string>;
-	private sortedPaths: readonly string[] | undefined;
-
-	constructor(paths: ReadonlySet<string>) {
-		this.exact = paths;
-	}
-
-	isProtected(path: string, kind: RestorePath["kind"]): boolean {
-		if (kind !== "directory") {
-			return this.exact.has(path);
-		}
-		if (this.exact.size === 0) return false;
-		// 排序成本只在第一次目录判定时付出，纯文件计划完全不触发。
-		this.sortedPaths ??= [...this.exact].sort();
-		return sortedStartsWith(this.sortedPaths, `${path}/`);
-	}
-}
-
-/** 排序数组中第一个以 prefix 开头的项；相同逻辑供 ignored proof 与 mutation 索引复用。 */
-function sortedStartsWith(sorted: readonly string[], prefix: string): boolean {
-	let low = 0;
-	let high = sorted.length;
-	while (low < high) {
-		const middle = (low + high) >>> 1;
-		if (sorted[middle]! < prefix) low = middle + 1;
-		else high = middle;
-	}
-	return low < sorted.length && sorted[low]!.startsWith(prefix);
-}
-
 function rootBoundaryDirectories(root: string): string[] {
 	if (root === ".") {
 		return [];
@@ -2731,10 +2526,6 @@ function hasNonDirectoryAncestor(path: string, paths: ReadonlyMap<string, OwnedP
 		const owned = paths.get(ancestor);
 		return owned !== undefined && owned.entry.kind !== "directory";
 	});
-}
-
-function comparePaths(left: string, right: string): number {
-	return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function assertNotGitMetadata(path: string): void {
@@ -2769,34 +2560,6 @@ function postFingerprint(
 		topologyFingerprint: topology.fingerprint,
 		paths: pathFingerprints,
 	}));
-}
-
-function hasValidPlanDigest(plan: RestorePlan): boolean {
-	const keys = Object.keys(plan).sort();
-	const expectedKeys = [
-		"boundaryRoots",
-		"currentManifestId",
-		"deletePaths",
-		"planDigest",
-		...(plan.scopePaths === undefined ? [] : ["scopePaths"]),
-		"targetManifestId",
-		"writePaths",
-	].sort();
-	if (canonicalJson(keys) !== canonicalJson(expectedKeys)) {
-		return false;
-	}
-	try {
-		return checksum(canonicalJson({
-			currentManifestId: plan.currentManifestId,
-			targetManifestId: plan.targetManifestId,
-			boundaryRoots: plan.boundaryRoots,
-			deletePaths: plan.deletePaths,
-			writePaths: plan.writePaths,
-			...(plan.scopePaths === undefined ? {} : { scopePaths: plan.scopePaths }),
-		})) === plan.planDigest;
-	} catch {
-		return false;
-	}
 }
 
 async function mapConcurrentOrdered<T, R>(

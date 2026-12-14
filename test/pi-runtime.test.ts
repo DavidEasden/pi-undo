@@ -14,6 +14,7 @@ import { persistRecoveryBoundary } from "../src/preserved-recovery.ts";
 import { JournalRecovery } from "../src/recovery.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
+import { sessionNavigationEntry } from "../src/session-history.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
 
 const temporaryRoots: string[] = [];
@@ -36,6 +37,40 @@ afterEach(async () => {
 });
 
 describe("Pi runtime restart", () => {
+	it("400 轮历史只读取常数次条目，脱离分支的损坏记录不能覆盖可信检查点", async () => {
+		const { context, pi } = await runtimeFixture("checkpoint");
+		const manager = context.sessionManager;
+		const identity = sessionIdentity(manager.getSessionFile(), manager.getHeader());
+		const entries = manager.getEntries();
+		for (let i = 2; i <= 400; i++) {
+			const cp = checkpointRecord(identity, i);
+			entries.push(
+				{ type: "custom", id: cp.startEntryId, parentId: entries.at(-1).id, customType: "pi-undo:start",
+					data: { sourceLogicalLeaf: "assistant-" + (i - 1) } },
+				{ type: "message", id: cp.userEntryId, parentId: cp.startEntryId, message: { role: "user" } },
+				{ type: "message", id: cp.endLeafId, parentId: cp.userEntryId, message: { role: "assistant" } },
+				{ type: "custom", id: "cp-" + i, parentId: cp.endLeafId, customType: "pi-undo:checkpoint", data: cp },
+			);
+		}
+		entries.push({ ...entries.at(-1), id: "broken", data: { ...entries.at(-1).data, checksum: "0".repeat(64) } });
+		manager.getLeafId = () => "cp-400";
+		const reads = vi.spyOn(manager, "getEntries");
+		const runtime = await createPiUndoRuntime(context as any, pi as any, { deferRootDiscovery: true });
+		expect(runtime.controller.history().undoCount).toBe(400);
+		expect(reads.mock.calls.length).toBeLessThan(25);
+		reads.mockClear();
+		entries.push({ type: "message", id: "follow-up", parentId: "user-400", message: { role: "user" } });
+		expect(sessionNavigationEntry(manager as any, "user-400")).toBe("follow-up");
+		expect(reads).toHaveBeenCalledTimes(1);
+	});
+
+	it("游标不能通过重复的检查点编号恢复不明确的分支", async () => {
+		const { context, pi } = await runtimeFixture("cursor");
+		const entries = context.sessionManager.getEntries();
+		entries.push({ ...entries[3], id: "duplicate" });
+		await expect(createPiUndoRuntime(context as any, pi as any)).rejects.toThrow("cursor checkpoint 不可信");
+	});
+
 	it.each(["checkpoint", "two-cursors", "redo-cursor-then-run", "barrier", "pending-input"] as const)(
 		"保留现场的持久边界屏蔽旧 %s，重启不恢复旧历史或暂停状态", async (scenario) => {
 			const fixture = await runtimeFixture(scenario);
@@ -242,6 +277,7 @@ describe("Pi runtime cursor durability", () => {
 				".pi-undo", "diagnostics", "session-live-settlement-diagnostic.json");
 			await vi.waitFor(async () => {
 				const diagnostic = JSON.parse(await readFile(diagnosticPath, "utf8"));
+				expect(diagnostic.backend).toBe("git");
 				expect(diagnostic.settlement.fastPath).toBe("no_changes");
 				expect(diagnostic.settlement.timings).toEqual(expect.arrayContaining([
 					expect.objectContaining({ phase: "settled.changeProbe" }),

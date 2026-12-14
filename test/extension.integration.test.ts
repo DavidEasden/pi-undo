@@ -147,7 +147,7 @@ describe("pi-undo extension", () => {
 
 		extension(pi);
 
-		expect([...commandDescriptions.keys()].sort()).toEqual(["diff", "redo", "undo", "undo-cancel", "undo-checkpoint", "undo-reclaim", "undo-recover", "undo-tree"]);
+		expect([...commandDescriptions.keys()].sort()).toEqual(["diff", "redo", "undo", "undo-cancel", "undo-checkpoint", "undo-gc", "undo-reclaim", "undo-recover", "undo-storage", "undo-tree"]);
 		expect(commandDescriptions.get("undo")).toContain("last completed Agent run");
 		expect(commandDescriptions.get("diff")).toContain("Review files changed");
 		expect(commandDescriptions.get("undo-recover")).toContain("Re-run pi-undo recovery");
@@ -209,6 +209,7 @@ describe("pi-undo extension", () => {
 		bind(pi);
 		const context = {
 			mode: "tui" as const,
+			isIdle: () => true,
 			ui: {
 				setStatus: (_key: string, text: string | undefined) => {
 					if (text !== undefined) statuses.push(text);
@@ -409,6 +410,21 @@ describe("pi-undo extension", () => {
 
 		expect(await handlers.get("input")!({ text: "你好", source: "interactive" }, context))
 			.toEqual({ action: "continue" });
+	});
+
+	it("纯图片输入在撤回结束后只重放一次", async () => {
+		const f = deferredPromptHarness();
+		await f.handlers.get("session_start")!({}, f.context);
+		const undo = f.commands.get("undo")!("", f.context);
+		await f.started;
+		const image = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		await f.handlers.get("input")!({ text: "", images: [image], source: "interactive" }, f.context);
+		f.finish({ code: "ok", changedFiles: 0 });
+		await undo;
+		await f.flushReplay();
+		await f.handlers.get("agent_settled")!({}, f.context);
+		await f.flushReplay();
+		expect(f.sent).toEqual([[{ type: "text", text: "" }, image]]);
 	});
 
 	it("undo 期间暂存文本、文件引用与图片，并在完成后按 agent_settled 串行重放", async () => {
