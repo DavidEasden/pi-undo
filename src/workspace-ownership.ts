@@ -12,7 +12,7 @@ import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativ
 import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLock, WorkspaceLockError, workspaceLockPath, type WorkspaceLockLease, type WorkspaceLockWait } from "./workspace-lock.ts";
 
-/** 只有纯 Bash 使用共享租约；混合写入仍独占整根，未指定范围时全局互斥。 */
+/** 纯 Bash 与含 Bash 的混合批次使用共享或独立观察租约；未指定范围时使用独立观察租约。 */
 export type ToolScope = readonly string[] | { readonly workspacePaths: readonly string[]; readonly sibling?: string; readonly bashTargets?: readonly string[]; readonly redirects?: readonly string[] };
 
 interface Observation { mine: string[] | null; peers: string[] | null; concurrent: boolean; slots?: BashSlot[]; finished?: boolean }
@@ -30,6 +30,15 @@ export interface ToolFence extends WorkspaceLockLease {
 export type MutationFence = boolean | "workspace";
 
 const GLOBAL_SCOPE = "global-tool-v2";
+const OPAQUE_SCOPE = "\0opaque:";
+const BARRIER_SCOPE = "\0barrier";
+const opaqueScope = (root: string) => root + OPAQUE_SCOPE + randomUUID();
+const barrierScope = (root: string) => root + BARRIER_SCOPE;
+const isOpaqueScope = (id: string) => {
+	const split = id.indexOf("\0");
+	return split >= 0 && id.slice(split + 1).startsWith("opaque:");
+};
+const isBarrierScope = (id: string) => id.endsWith(BARRIER_SCOPE);
 const fold = (path: string) => path.normalize("NFC").toUpperCase().normalize("NFC");
 const covers = (parent: string, path: string) => parent === "." || parent === path || path.startsWith(`${parent}/`);
 interface Child { readonly path: string; readonly identity: string | null }
@@ -48,9 +57,10 @@ function scopeLockPath(dir: string, id: string): string {
 
 function conflicts(root: string, paths: readonly string[] | undefined, id: string): boolean {
 	if (id === GLOBAL_SCOPE) return true;
+	if (isOpaqueScope(id)) return false;
 	const split = id.indexOf("\0"), other = split < 0 ? id : id.slice(0, split);
 	if (!isAbsolute(other) || resolve(other) !== other || fold(other) !== other) throw new WorkspaceLockError("lock_compromised", "范围根无效");
-	if (!paths || other !== root || split < 0 || shellId(id) || id.endsWith(PUBLICATION)) return isWithin(root, other) || isWithin(other, root);
+	if (!paths || other !== root || split < 0 || shellId(id) || isBarrierScope(id) || id.endsWith(PUBLICATION)) return isWithin(root, other) || isWithin(other, root);
 	const targets: unknown = JSON.parse(id.slice(split + 1));
 	if (!Array.isArray(targets) || !targets.length || targets.some((p) => typeof p !== "string" || p === "." || fold(p) !== p)) {
 		throw new WorkspaceLockError("lock_compromised", "工具写入范围无效");
@@ -140,7 +150,7 @@ export class WorkspaceOwnership {
 		this.claimed = true;
 	}
 
-	/** 入口锁只保护扫描与发布。活动的全局工具也有独立租约，排队时不持有入口。 */
+	/** 入口锁只保护扫描与发布；工具租约在入口外独立持有，排队时不占入口。 */
 	async acquireToolFence(wait?: WorkspaceLockWait, scope?: ToolScope, checkout?: string): Promise<ToolFence> {
 		return this.acquireScope(wait, scope, false, undefined, checkout);
 	}
@@ -151,7 +161,7 @@ export class WorkspaceOwnership {
 	}
 
 	private async acquireScope(wait?: WorkspaceLockWait, scope?: ToolScope, publication = false, handoff?: () => number,
-		checkout = this.workspace): Promise<ToolFence> {
+		checkout = this.workspace, barrier = false): Promise<ToolFence> {
 		const root = fold(checkout);
 		const whole = scope !== undefined && "workspacePaths" in scope;
 		const paths = whole ? scope.workspacePaths : scope;
@@ -176,12 +186,31 @@ export class WorkspaceOwnership {
 				// 发布可能已持共享租约，绝不可退回全局等待自己。
 				if (publication && !local) throw new WorkspaceLockError("lock_compromised", "无法核验版本发布目录");
 				const peers = new Set<string>();
+				const opaque = !local && !publication && !barrier;
+				const mixed = whole && !!local && !shared && !publication && !barrier;
 				blocking = active.find((other) => {
-					if (!local) return true;
-					if (!conflicts(root, targets, other) && !(sibling && conflicts(sibling, undefined, other))) return false;
-					const peer = shellId(other);
-					if (peer && (shared || publication)) { peers.add(peer); return false; }
-					return !(shared && other.endsWith(PUBLICATION));
+					if (other === GLOBAL_SCOPE) return false;
+					if (isOpaqueScope(other)) return false;
+					if (barrier) {
+						if (shellId(other)) return false;
+						return conflicts(root, undefined, other);
+					}
+					if (opaque) return false;
+					if (mixed) return false;
+					if (publication) {
+						if (shellId(other)) return false;
+						return conflicts(root, undefined, other) || (sibling !== undefined && conflicts(sibling, undefined, other));
+					}
+					if (shared) {
+						const peer = shellId(other);
+						if (peer) {
+							if (conflicts(root, undefined, other) || (sibling !== undefined && conflicts(sibling, undefined, other))) peers.add(peer);
+							return false;
+						}
+						return false;
+					}
+					if (shellId(other)) return false;
+					return conflicts(root, targets, other) || (sibling !== undefined && conflicts(sibling, undefined, other));
 				});
 				if (blocking && targets && handoff && blocking.startsWith(root + "\0[")) {
 					// 两份已经校验的精确范围相撞：给正在写入或同步 WAL 的前驱一次交接，不随续租累加。
@@ -189,44 +218,60 @@ export class WorkspaceOwnership {
 					handoff = undefined;
 				}
 				if (!blocking) {
-					if (whole && local) {
-						// 主根和旁置根共享一份观察记录。新窗口在入口内与所有交叠租约双向交换输出范围。
-						const token = shared ? randomUUID() : undefined;
-						const suffix = token ? "\0bash:" + token : publication ? PUBLICATION : "";
-						const main = await this.scopes.acquire(root + suffix, budget);
-						const held = sibling && sibling !== root ? await couple(main, () => this.scopes.acquire(sibling + suffix, budget)) : main;
-						if (token) {
+					if (barrier) {
+						lease = await this.scopes.acquire(barrierScope(root), budget);
+					} else if (whole && local) {
+						if (shared) {
+							// 主根和旁置根共享一份观察记录。新窗口在入口内与所有交叠租约双向交换输出范围。
+							const token = randomUUID();
+							const suffix = "\0bash:" + token;
+							const main = await this.scopes.acquire(root + suffix, budget);
+							const held = sibling && sibling !== root ? await couple(main, () => this.scopes.acquire(sibling + suffix, budget)) : main;
 							try { await this.startObservation(token, declared, peers, redirects); }
 							catch (error) { await held.release(); throw error; }
+							let finished = false;
+							lease = {
+								workspaceWide: true,
+								launchBash: redirects.length ? async (writes, resample) => {
+									const prior = await this.locks.withLock("tool-writes-v1", () => this.launchOutputs(token, writes, resample));
+									if (!prior) return false;
+									await this.versions.publishBash(prior);
+									return true;
+								} : undefined,
+								finishObservation: async (classify, verified) => {
+									if (finished) return false;
+									finished = true;
+									const { record, proofs } = await this.locks.withLock("tool-writes-v1", () => this.finishOutputs(token, verified));
+									classify?.((path) => {
+										const key = shellKey(this.workspace, path);
+										const mine = !record.mine || sortedPathOverlaps(record.mine, key);
+										if (record.concurrent) {
+											if (!mine) return "foreign";
+											return !record.peers || sortedPathOverlaps(record.peers, key) ? "ambiguous" : "local";
+										}
+										return record.mine && !mine ? "foreign" : "local";
+									}, proofs);
+									return !record.concurrent;
+								},
+								release: () => this.locks.withLock("tool-writes-v1", async () => {
+									try { await held.release(); } finally { await this.clearObservation(token); }
+								}),
+							};
+						} else if (publication) {
+							const main = await this.scopes.acquire(root + PUBLICATION, budget);
+							const held = sibling && sibling !== root ? await couple(main, () => this.scopes.acquire(sibling + PUBLICATION, budget)) : main;
+							lease = { release: held.release, workspaceWide: true };
+						} else {
+							// 混合批次含 Bash，不再独占整根；用独立观察租约与其它窗口并行。
+							const suffix = OPAQUE_SCOPE + randomUUID();
+							const main = await this.scopes.acquire(root + suffix, budget);
+							const held = sibling && sibling !== root ? await couple(main, () => this.scopes.acquire(sibling + suffix, budget)) : main;
+							lease = { release: held.release, workspaceWide: true };
 						}
-						let finished = false;
-						lease = token ? {
-							workspaceWide: true,
-							launchBash: redirects.length ? async (writes, resample) => {
-								const prior = await this.locks.withLock("tool-writes-v1", () => this.launchOutputs(token, writes, resample));
-								if (!prior) return false;
-								await this.versions.publishBash(prior);
-								return true;
-							} : undefined,
-							finishObservation: async (classify, verified) => {
-								if (finished) return false;
-								finished = true;
-								const { record, proofs } = await this.locks.withLock("tool-writes-v1", () => this.finishOutputs(token, verified));
-								if (!record.concurrent) return true;
-								classify?.((path) => {
-									const key = shellKey(this.workspace, path);
-									const mine = !record.mine || sortedPathOverlaps(record.mine, key);
-									if (!mine) return "foreign";
-									return !record.peers || sortedPathOverlaps(record.peers, key) ? "ambiguous" : "local";
-								}, proofs);
-								return false;
-							},
-							release: () => this.locks.withLock("tool-writes-v1", async () => {
-								try { await held.release(); } finally { await this.clearObservation(token); }
-							}),
-						} : { release: held.release, workspaceWide: true };
+					} else if (opaque) {
+						lease = await this.scopes.acquire(opaqueScope(root), budget);
 					} else {
-						const key = targets ? root + "\0" + JSON.stringify(targets) : GLOBAL_SCOPE;
+						const key = targets ? root + "\0" + JSON.stringify(targets) : opaqueScope(root);
 						const held = await this.scopes.acquire(key, budget);
 						lease = local ? { release: held.release, localPaths: local } : held;
 					}
@@ -409,7 +454,7 @@ export class WorkspaceOwnership {
 			if (checkout !== this.workspace && (dirname(checkout) !== dirname(this.workspace) || await realpath(checkout) !== checkout)) return;
 			const local = paths.map((p) => isAbsolute(p) && resolve(p) === p &&
 				!/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(p) ? relative(checkout, p).split(sep).join("/") : p);
-			// 特殊空格、别名和非常规路径都退回全局保护。
+			// 特殊空格、别名和非常规路径都退回独立观察租约。
 			if (local.some((p) => p === "." || !/^[\p{L}\p{N}\p{M}_./ -]+$/u.test(p) ||
 				p.split("/").some((part) => part.toLowerCase() === ".git" || (process.platform === "win32" && /[. ]$/.test(part))))) return;
 			await assertNoSymlinkParents(checkout, local);
@@ -418,14 +463,14 @@ export class WorkspaceOwnership {
 					if (error.code !== "ENOENT") throw error;
 					return undefined;
 				});
-				if (file && (!file.isFile() || file.nlink !== 1)) return;
+				if (file && !file.isFile()) return;
 			}
 			return local;
 		} catch { return; }
 	}
 
 	async withToolFence<T>(operation: () => Promise<T>): Promise<T> {
-		const lease = await this.acquireToolFence();
+		const lease = await this.acquireScope(undefined, undefined, false, undefined, this.workspace, true);
 		try { return await operation(); } finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
 	}
 
@@ -435,6 +480,7 @@ export class WorkspaceOwnership {
 		const limit = (label: string) => deadlineMs === undefined ? undefined : { deadlineMs, label, startedAt };
 		const ownership = () => this.locks.acquireGroup(fold(this.workspace), () => [randomUUID()], limit("工作区归属锁"));
 		if (paths?.length === 0) return ownership();
+		if (paths === undefined) return this.acquireScope(limit("工具写入锁"), undefined, false, undefined, this.workspace, true);
 		const handoff = handoffDeadlineMs === undefined ? undefined : () => {
 			deadlineMs = handoffDeadlineMs;
 			return handoffDeadlineMs;
@@ -447,7 +493,8 @@ export class WorkspaceOwnership {
 		const limit = (label: string) => deadlineMs === undefined ? undefined : { deadlineMs, label, startedAt };
 		const ownership = () => this.locks.acquireGroup(fold(this.workspace), undefined, limit("工作区归属锁"));
 		if (!changesFiles) return ownership();
-		const fence = changesFiles === "workspace" ? this.acquirePublication(limit("版本发布锁")) : this.acquireToolFence(limit("工具写入锁"));
+		const fence = changesFiles === "workspace" ? this.acquirePublication(limit("版本发布锁"))
+			: this.acquireScope(limit("工具写入锁"), undefined, false, undefined, this.workspace, true);
 		return couple(await fence, ownership);
 	}
 

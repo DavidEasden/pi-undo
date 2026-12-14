@@ -423,7 +423,18 @@ export class SessionFileWrites {
 			}
 			if (call.aliased) { run.aliasedWrite = true; throw new WriteProofError("hardlinked_file", [path]); }
 			const previous = run.files.get(path);
-			if (previous && !sameImage(previous.after, before)) throw new WriteProofError("interleaved_writes", [path]);
+			if (previous && !sameImage(previous.after, before)) {
+				const witness = run.witnesses?.get(path), version = run.versions.get(path);
+				// 中间版本来自本轮无法逐文件核验的 Bash/未知工具时，路径已由不透明观察登记。
+				// 不能自动认领它的连续版本，但也不能借更早的工具回执把整轮判成失败；
+				// 丢弃这条已断开的工具链，让结算把它保留为未确认来源。
+				if (witness && version && witness.preceding === version.after && !witness.interrupted) {
+					run.files.delete(path);
+					run.versions.delete(path);
+					return;
+				}
+				throw new WriteProofError("interleaved_writes", [path]);
+			}
 			run.files.set(path, { before: previous ? previous.before : before, after });
 			if (call.lease) await this.recordDistinctPaths([{ path, run, before, after }]);
 			else this.batch.push({ path, run, before, after });

@@ -1,55 +1,101 @@
 # pi-undo
 
-给 [Pi](https://github.com/badlogic/pi-mono) 增加按轮次撤销和重做的能力。它记录对话边界和可核验的文件写入，重启后可以继续使用历史。无需提交代码，也不会回退 Git 提交。
+Persistent, turn-by-turn undo and redo for [Pi](https://github.com/badlogic/pi-mono). Each round records the conversation boundary together with the file changes it can prove. History survives restarts, works without committing anything, and never rolls back Git commits.
 
-## 安装
+English | [Chinese](README_zh.md)
 
-需要 Pi 1.2.0 或更高版本、Node.js 22.19.0 或更高版本，以及可在 PATH 中找到的 Git。无 Git 环境可以在新会话中使用文件后端。
+## Highlights
+
+- Undo or redo an entire Agent round: conversation plus the workspace changes that have verifiable write receipts.
+- Persistent history in the session directory, so `/undo` and `/redo` still work after restarting Pi.
+- Parallel use across windows, sibling subdirectories and independent projects. Built-in `write`, `edit` and `bash` calls coordinate at file or batch scope instead of blocking unrelated work.
+- Never touches repository `HEAD`, reflog, stash or commit history. Snapshots live in a private store.
+- Two snapshot backends: a private Git object store (default) and a plain filesystem store for workspaces without Git.
+- Bundled Rust native helpers for macOS, Linux and Windows (arm64 and x64), with a TypeScript fallback when no binary matches.
+
+## Requirements
+
+- Pi 1.2.0 or newer
+- Node.js 22.19.0 or newer
+- Git on `PATH` for the default backend (or use the filesystem backend in a new session)
+
+## Installation
 
 ```bash
 pi install npm:@davideasden/pi-undo
 ```
 
-安装后重启 Pi。使用多个窗口时，请先结束正在进行的写入，然后一起重启。发布包包含 macOS、Linux 和 Windows 的 arm64 与 x64 原生助手，也支持 TypeScript 回退。
+Restart Pi after installing. If several Pi windows are open, finish any in-flight writes and restart all of them together so they share the same lock protocol.
 
-在没有 Git 的工作区启动新会话可用 `PI_UNDO_SNAPSHOT_BACKEND=files pi`。后端随会话固定。文件后端只读工作区内的 `.gitignore`，请先检查敏感文件的忽略规则。[两种后端的范围与权限](docs/operations.md#不使用-git-的文件快照)
+To try a workspace without Git, start a new session with the filesystem backend:
 
-## 常用操作
+```bash
+PI_UNDO_SNAPSHOT_BACKEND=files pi
+```
 
-完成一轮修改后，用 `/diff` 查看变化，`/undo` 撤回该轮，`/redo` 重做。纯聊天、只读请求和只发图片的请求各算一轮。纯图片输入同样会跟踪工具写入。撤销后的编辑器回填只支持文字。
+The backend is fixed per session. The filesystem backend only reads `.gitignore` files inside the workspace, so check your ignore rules before exposing sensitive files. See [Operations](docs/operations.md) for the scope and limitations of both backends.
 
-| 命令 | 行为 |
+## Quick start
+
+Use `/diff` to inspect the latest round, `/undo` to revert it and `/redo` to bring it back. Chat-only rounds, read-only requests and image-only requests each count as a round; image-only input still tracks tool writes. Only text input is restored to the editor when undoing.
+
+| Command | Description |
 | --- | --- |
-| `/undo` | 撤回最近一轮的对话和已核验改动。Agent 运行中会请求中止并等待结算 |
-| `/redo` | 重做最近一次撤销。中间只有聊天或只读请求时，可以只恢复文件 |
-| `/diff`、`/diff N` | 查看最近一轮或倒数第 N 轮的已保存差异 |
-| `/undo-checkpoint` | 查看和确认工具执行期间需要补记的文件 |
-| `/undo-cancel` | 请求安全停止正在进行的撤销或重做 |
-| `/undo-tree <节点 ID>` | 切换对话并保留文件，随后建立新的历史边界 |
-| `/undo-reclaim <目录>` | 收回已正常关闭的子工作区 |
-| `/undo-recover` | 当前轮次和检查点结算结束后，重新核验未完成事务并重建历史 |
-| `/undo-storage` | 统计当前会话目录中两种后端的存储用量 |
-| `/undo-gc --dry-run`、`/undo-gc` | 预估或清理当前工作区和后端的孤立对象及叶子缓存 |
+| `/undo` | Undo the latest round's conversation and verified file changes. Requests an abort and waits for settlement if the Agent is running. |
+| `/undo partial` | Undo only the files that can be handled safely; keep conflicting files and move the conversation. |
+| `/redo` | Redo the latest undone round. Restores files when only chat or read-only requests happened in between. |
+| `/diff`, `/diff N` | Show the saved diff for the latest round or the Nth round back. |
+| `/undo-checkpoint` | Review and confirm files that need manual attribution from a round. |
+| `/undo-cancel` | Request a safe stop of an in-flight undo or redo. |
+| `/undo-tree <node id>` | Switch the conversation only, keep current files, then establish a new history boundary. |
+| `/undo-reclaim <relative dir>` | Reclaim a child workspace after its window has closed normally. |
+| `/undo-recover` | Re-verify unfinished transactions and rebuild history after the current round settles. |
+| `/undo-storage` | Report storage usage for both backends in the current session directory. |
+| `/undo-gc --dry-run`, `/undo-gc` | Estimate or remove unreferenced objects and leaf caches for the current workspace and backend. |
 
-Pi 原生 `/tree` 仍可使用。多窗口各自记录有写入凭据的文件。如果出现 `write_conflict`，默认保留文件和对话。愿意保留冲突文件、只撤销其余可核验文件时可以用 `/undo partial`。
+Pi's native `/tree` still works. Each window records only the files it has receipts for. When a merge cannot be proven, the default `write_conflict` result leaves files and conversation untouched.
 
-操作期间的输入在完整成功后按顺序发送。操作取消、冲突或部分完成时，文字会放回编辑器，图片需要重新添加。关闭会话前请先处理仍在排队的输入。
+Input sent during an operation is queued and submitted in order only after full success. On cancellation, conflict or partial completion, text goes back to the editor while image attachments must be re-added.
 
-## 存储与恢复
+## How it works
 
-历史保存在会话目录的 `.pi-undo/`。请使用持久会话。Pi 1.10.0 使用 `--no-session` 时，扩展无法确认私有存储位于工作区之外，实测会进入 `recovery required`，无法记录撤销历史。
+- **Conversation boundaries:** each successful round stores a logical boundary in the Pi session tree and a manifest describing the workspace snapshot. Chat-only rounds record only the boundary and an empty file scope.
+- **Verifiable writes:** built-in `write`, `edit` and simple Bash redirects are recorded as continuous per-file versions. Simple assignments, finite loops, `printf`/`echo`/`rm` and similar commands can be verified byte-for-byte without re-running them. Commands that are not verifiable (dynamic scripts, generators, custom tools) are not auto-claimed; their changed paths become candidates for `/undo-checkpoint`, while already verified files in the same round still settle normally.
+- **Crash safety:** restores use a write-ahead log and no-clobber file installation, verify content fingerprints and inodes, and leave external replacements untouched. Pending transactions can be replayed with `/undo-recover`.
+- **Parallel windows:** file tools acquire per-target leases and release them after the write; built-in Bash batches coordinate through shared observations and version handoffs. Unrecognized tools and out-of-workspace paths use non-blocking independent observation leases. When two writers touch the same bytes, conflicts are preserved or merged from proven version sources rather than overwritten.
+- **Sub-workspaces and worktrees:** a parent session does not claim files owned by a child workspace or a separate Git worktree it has observed. Verified fast-forward merges from a side worktree can be attributed to the parent round.
 
-- `review_required` 表示有待确认文件，运行 `/undo-checkpoint` 查看。
-- `history_paused` 表示历史边界已中断。下一轮成功后从新起点记录。
-- `recovery_required` 表示事务需要核验。请保留工作区和会话备份，等当前轮次结束后运行 `/undo-recover`。直接删除 `.pi-undo` 可能丢失唯一的恢复副本。
+## Storage and recovery
 
-历史存储不设容量上限。手动清理无需等待，建议先运行 `/undo-gc --dry-run`。清理保留全部已发布清单及其引用、事务、恢复备份和 Git pack。历史很长时可回收量可能较小。[存储范围与故障处理](docs/operations.md)
+History lives in `<sessionDir>/.pi-undo/`. Use persistent sessions: with `--no-session`, Pi 1.10.0 cannot prove that private storage is outside the workspace and enters `recovery_required`, so undo history is unavailable.
 
-## 更多资料
+- `review_required` means some files are waiting for confirmation; run `/undo-checkpoint` to review them.
+- `history_paused` means the history boundary was interrupted; the next successful round starts a fresh boundary.
+- `recovery_required` means a transaction must be verified. Keep workspace and session backups, wait for the current round to finish, then run `/undo-recover`. Deleting `.pi-undo` can destroy the only recovery copy.
 
-- [多窗口、Bash、手动补记、超时和恢复](docs/operations.md)
-- [实现原理、源码安装、测试与性能基准](docs/architecture.md)
-- [原生助手性能记录](docs/native-performance.md)
-- [Pi 1.10.0 兼容验证记录](docs/pi-1.10.0-validation.md)
+History has no size cap. Manual cleanup is optional; run `/undo-gc --dry-run` first. Cleanup keeps all published manifests and their references, transactions, recovery backups and Git packs, so a long history may have little reclaimable space.
+
+## Configuration
+
+Set these before starting Pi. See [Operations](docs/operations.md) for the complete list and behavior.
+
+| Variable | Purpose |
+| --- | --- |
+| `PI_UNDO_SNAPSHOT_BACKEND=files` | Use the filesystem snapshot backend for new sessions. |
+| `PI_UNDO_BASH_REVIEW=1` | Prompt for confirmation on Bash changes instead of auto-confirming verifiable outputs. |
+| `PI_UNDO_TOOL_WAIT_MS` | Maximum wait for a tool write lock (default 60 seconds). |
+| `PI_UNDO_GIT_TIMEOUT_MS` | Per-Git-invocation timeout. |
+| `PI_UNDO_OPERATION_TIMEOUT_MS` | Capture, undo and redo operation timeout (default 300 seconds). |
+| `PI_UNDO_TRUSTED_READ_ONLY_TOOLS` | Comma-separated names of verified read-only custom tools that need no write lock. |
+| `PI_UNDO_DELEGATE_TOOLS` | Comma-separated names of custom tools that only dispatch independent pi-undo SDK sessions. |
+
+## Documentation
+
+- [Operations and troubleshooting](docs/operations.md): multiple windows, Bash attribution, manual checkpoints, timeouts, recovery and storage.
+- [Architecture and development](docs/architecture.md): implementation, source installation, tests and benchmarks.
+- [Native helper performance](docs/native-performance.md)
+- [Pi 1.10.0 validation](docs/pi-1.10.0-validation.md)
+
+## License
 
 [MIT](LICENSE)

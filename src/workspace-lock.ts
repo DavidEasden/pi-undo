@@ -115,7 +115,8 @@ export class WorkspaceLock {
 			throw new WorkspaceLockError("lock_compromised", "workspace identity 不能为空");
 		}
 		const budget = limit ?? { deadlineMs: this.clock() + this.acquireTimeoutMs, label: "工作区锁" };
-		return enqueue(workspaceIdentity, budget, this.clock, async () => {
+		const lockDirectory = this.pathFor(this.lockRoot, workspaceIdentity);
+		return enqueue(lockDirectory, budget, this.clock, async () => {
 			const lease = exclusive ? await this.acquireGroup(workspaceIdentity, undefined, budget)
 				: await this.acquire(workspaceIdentity, budget);
 			try {
@@ -400,13 +401,13 @@ export function workspaceLockPath(lockRoot: string, workspaceIdentity: string): 
 	return join(lockRoot, `${digest}.lock`);
 }
 
-async function enqueue<T>(identity: string, limit: LockDeadline, clock: () => number, fn: () => Promise<T>): Promise<T> {
-	const previous = inProcessQueues.get(identity);
+async function enqueue<T>(queueKey: string, limit: LockDeadline, clock: () => number, fn: () => Promise<T>): Promise<T> {
+	const previous = inProcessQueues.get(queueKey);
 	let finish!: () => void;
 	const done = new Promise<void>((resolve) => { finish = resolve; });
 	// 即使本项取消，其后继也必须等前驱完成，不能让超时的排队者执行迟到的 fn。
 	const current = previous ? previous.then(() => done) : done;
-	inProcessQueues.set(identity, current);
+	inProcessQueues.set(queueKey, current);
 	try {
 		if (previous) {
 			const signal = currentOperationContext()?.signal;
@@ -422,7 +423,7 @@ async function enqueue<T>(identity: string, limit: LockDeadline, clock: () => nu
 		return await fn();
 	} finally {
 		finish();
-		void current.then(() => { if (inProcessQueues.get(identity) === current) inProcessQueues.delete(identity); });
+		void current.then(() => { if (inProcessQueues.get(queueKey) === current) inProcessQueues.delete(queueKey); });
 	}
 }
 

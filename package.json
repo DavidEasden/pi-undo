@@ -35,6 +35,7 @@
 		"src",
 		"native/bin",
 		"README.md",
+		"README_zh.md",
 		"docs/native-performance.md",
 		"docs/operations.md",
 		"docs/architecture.md",

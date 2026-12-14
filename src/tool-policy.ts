@@ -6,12 +6,21 @@ type Call = { id: string; name: string; arguments: Record<string, unknown> };
 type Kind = "read" | "local" | "shell" | "delegate" | "sandbox" | "unknown";
 
 const readers = new Set(["read", "ls", "grep", "find"]);
+/** 这些工具只操作会话、网络或诊断状态，不会修改当前工作区。 */
+const nonWorkspaceTools = new Set([
+	"todo", "tool_search", "lsp_diagnostics",
+	"web_search", "source_check", "fetch_content", "get_search_content",
+	"pi_memory_search", "pi_memory_read", "pi_memory_propose", "pi_memory_update",
+	"pi_compact_recall", "pi_compact_new_context",
+]);
 // 兼容只提供来源的宿主；若同时给出注册路径，不能把其他内置扩展的工具当作本地文件工具。
 const builtin = (tool?: Tool) => tool?.sourceInfo?.source === "builtin" &&
 	(tool.sourceInfo.path === undefined || tool.sourceInfo.path === "builtin:" + tool.name);
 const trusted = (key: string, name: string) => process.env[key]?.split(",").some((entry) => entry.trim() === name);
 
-function kind(tool?: Tool): Kind {
+function kind(tool?: Tool, fallbackName?: string): Kind {
+	const candidateName = tool?.name ?? fallbackName;
+	if (candidateName !== undefined && nonWorkspaceTools.has(candidateName) && tool?.reachesTools === undefined) return "read";
 	if (!tool) return "unknown";
 	const { name, sourceInfo, annotations } = tool;
 	if (builtin(tool) && readers.has(name)) return "read";
@@ -32,12 +41,14 @@ function kind(tool?: Tool): Kind {
 
 export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: readonly Call[], observeBash = false) {
 	const registry = new Map(tools.map((tool) => [tool.name, tool]));
-	const tool = registry.get(event.toolName), role = kind(tool);
+	const tool = registry.get(event.toolName);
+	const role = kind(tool, event.toolName);
 	if (role === "read") return { skip: true } as const;
+	const roleOf = (name: string) => kind(registry.get(name), name);
 	const call = batch.find((c) => c.id === event.toolCallId && c.name === event.toolName);
-	const writers = batch.filter((c) => kind(registry.get(c.name)) !== "read");
+	const writers = batch.filter((c) => roleOf(c.name) !== "read");
 	if (role === "delegate" || role === "sandbox") {
-		if (!event.parentToolCallId && call && writers.every((c) => kind(registry.get(c.name)) === role)) {
+		if (!event.parentToolCallId && call && writers.every((c) => roleOf(c.name) === role)) {
 			return { skip: true } as const;
 		}
 		if (role === "delegate") return { block: true, reason: "pi-undo：独立 Agent 调度请与写入工具分批调用。" } as const;
@@ -55,7 +66,7 @@ export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: 
 		const paths: string[] = [];
 		let shell = false;
 		for (const writer of writers) {
-			const entry = kind(registry.get(writer.name));
+			const entry = roleOf(writer.name);
 			if (entry === "shell") shell = true;
 			else if (entry === "local" && typeof writer.arguments.path === "string") paths.push(writer.arguments.path);
 			else return { builtin: true, scope: undefined };

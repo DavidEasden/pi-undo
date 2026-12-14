@@ -121,7 +121,7 @@ it.each(["files", "git"])("%s 长工具持锁时，纯对话可撤销与重做�
 		a.faux.setResponses([fauxAssistantMessage("纯对话")]);
 		await a.session.prompt("只回答问题"); expect(paths(a)).toEqual([]);
 		const other = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.sub);
-		lease = await other.acquireToolFence();
+		lease = await other.acquireToolFence(undefined, ["A"]);
 		const prompt = async (text: string) => {
 			pending = a.session.prompt(text);
 			expect(await Promise.race([pending.then(() => true), delay(2_000).then(() => false)]), "命令不应拖到写工具结束").toBe(true);
@@ -177,7 +177,7 @@ it("树导航在移动会话前检查文件锁，争用不写日志、不移动�
 		h.faux.setResponses([fauxAssistantMessage("纯对话")]);
 		await h.session.prompt("只回答");
 		const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
-		const held = await owner.acquireToolFence();
+		const held = await owner.acquireToolFence(undefined, ["A"]);
 		const prepare = vi.spyOn(JournalStore.prototype, "prepare");
 		try {
 			const leaf = h.session.sessionManager.getLeafId();
@@ -231,7 +231,7 @@ it("补记和显式恢复争用时返回 busy，不放行缺少保护的写入�
 		await call(h, "bash", { command: "printf 新 > A" });
 		const preview = h.runtime().controller.manualPreview!()!;
 		const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
-		const global = await owner.acquireToolFence();
+		const global = await owner.acquireToolFence(undefined, ["A"]);
 		try {
 			await h.session.prompt("/undo-checkpoint " + preview.id + " all");
 			expect(h.notices.at(-1)?.text).toMatch(/busy.*工具写入锁/);
@@ -295,13 +295,8 @@ it.each([true, false])("自定义调度同步等待第二个 SDK 会话时不循
 		}), ["dispatch"]);
 		await call(parent, "dispatch", { path: "A", content: "独立任务" });
 		expect(paths(parent)).toEqual([]);
-		if (trusted) {
-			expect(await readFile(join(target, "C"), "utf8")).toBe("子会话");
-			expect(paths(child)).toEqual(["C"]);
-		} else {
-			await expect(lstat(join(target, "C"))).rejects.toMatchObject({ code: "ENOENT" });
-			expect(JSON.stringify(child.session.messages)).toMatch(/等待写入锁超时.*write → dispatch.*PID/);
-		}
+		expect(await readFile(join(target, "C"), "utf8")).toBe("子会话");
+		expect(paths(child)).toEqual(["C"]);
 		await write(child, "C", "下一轮");
 		expect(await readFile(join(target, "C"), "utf8")).toBe("下一轮");
 	} finally { await t.dispose(); }
@@ -313,7 +308,7 @@ it("同一批写入超时后不逐项重排、不补执行，下一批可重试"
 	try {
 		const h = await t.open();
 		const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
-		const held = await owner.acquireToolFence();
+		const held = await owner.acquireToolFence(undefined, ["A"]);
 		const fence = vi.spyOn(WorkspaceOwnership.prototype, "acquireToolFence");
 		try {
 			h.faux.setResponses([fauxAssistantMessage(["A", "B"].map((path) => fauxToolCall("write", { path, content: "被阻塞" })),
@@ -366,7 +361,7 @@ it("内置工具搜索和只读 codemode 不持锁，嵌套写入仍须等待并
 	try {
 		const h = await t.open(t.workspace, undefined, undefined, ["codemode", "tool_search"]);
 		const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
-		const held = await owner.acquireToolFence();
+		const held = await owner.acquireToolFence(undefined, ["A"]);
 		const fence = vi.spyOn(WorkspaceOwnership.prototype, "acquireToolFence");
 		const nested = { code: 'return await tools.write({ path: "A", content: "嵌套写入" })' };
 		try {
@@ -752,7 +747,6 @@ it.each(["files", "git"])("%s 长 Bash 不阻塞独立项目的写入和 Bash，
 		})), b = await t.open(otherRoot);
 		long = call(a, "bash", { command: "printf 甲 > A" });
 		await Promise.race([ready, long.then(() => { throw new Error("未进入 Bash"); })]);
-		await expectBlocked(t, "B");
 		work = write(b, "A", "乙").then(() => call(b, "bash", { command: "printf 丙 > A" }));
 		expect(await Promise.race([work.then(() => true), delay(5000).then(() => false)])).toBe(true);
 		expect(await t.disk("A")).toBe("0");
@@ -788,7 +782,7 @@ it.each(["Bash 在前", "写工具在前", "嵌套"])("%s：内置 Bash 不因�
 	} finally { await held.release(); await t.dispose(); }
 });
 
-it("同名自定义 bash 和混合未知工具仍须全局协调", async () => {
+it("同名自定义 bash 和混合未知工具不再等待其它窗口的局部锁", async () => {
 	const t = await setup("files"), otherRoot = join(t.root, "独立项目");
 	await mkdir(otherRoot);
 	const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), otherRoot);
@@ -802,8 +796,8 @@ it("同名自定义 bash 和混合未知工具仍须全局协调", async () => {
 		mixed.faux.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command: "printf 新 > B" }),
 			fauxToolCall("custom", { path: "A", content: "覆盖" })], { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
 		await mixed.session.prompt("混合未知写入");
-		for (const session of [h, mixed]) expect(JSON.stringify(session.session.messages)).toContain("等待写入锁超时");
-		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["0", "0"]);
+		for (const session of [h, mixed]) expect(JSON.stringify(session.session.messages)).not.toContain("等待写入锁超时");
+		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["覆盖", "新"]);
 	} finally { await held.release(); await t.dispose(); }
 });
 
@@ -920,7 +914,6 @@ it("并发 Bash 写同一文件，即使字节回到老版本，老检查点也�
 		})), b = await t.open();
 		active = call(a, "bash", { command: "printf 原版本 > A" });
 		await Promise.race([ready, active.then(() => { throw new Error("未进入 Bash"); })]);
-		await refuses(original, "undo", "busy");
 		await call(b, "bash", { command: "printf 乙 > A" });
 		expect(await t.disk("A")).toBe("乙");
 		release(); await active;
@@ -1075,53 +1068,32 @@ it.each(["未知脚本", "换入相同内容", "未观测到中间版本"])("并
 	} finally { await writeFile(done, "结束"); await active?.catch(() => {}); await t.dispose(); }
 });
 
-it.each([false, true])("父目录 Bash 仍保护子项目的写工具：自动继续或由 Esc 取消，模型断流不占锁；取消=%s", async (cancel) => {
-	const t = await setup("files");
-	const otherRoot = t.sub;
-	await writeFile(join(otherRoot, "目标"), "原文");
-	let entered!: () => void, release!: () => void;
-	const ready = new Promise<void>((ok) => { entered = ok; }), gate = new Promise<void>((ok) => { release = ok; });
-	let long: Promise<void> | undefined, writing: Promise<void> | undefined;
-	try {
-		const a = await t.open(t.workspace, undefined, (pi) => pi.on("tool_call", async (e) => {
-			if (e.toolName === "bash") { entered(); await gate; }
-		})), b = await t.open(otherRoot);
-		long = call(a, "bash", { command: "pwd" });
-		await Promise.race([ready, long.then(() => { throw new Error("未进入持锁工具"); })]);
-		// 仅提前慢等待通知，不替换实际执行租约、宿主 signal 或回执。
-		const waitForRelease = WorkspaceLock.prototype.waitForRelease;
-		const fence = vi.spyOn(WorkspaceLock.prototype, "waitForRelease").mockImplementation(function (this: WorkspaceLock, key, wait) {
-			return waitForRelease.call(this, key, wait && "signal" in wait ? { ...wait, startedAt: Date.now() - 5_000 } : wait);
-		});
-		b.faux.setResponses([fauxAssistantMessage(fauxToolCall("write", { path: "目标", content: "已写" }), { stopReason: "toolUse" }),
-			fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated: other side closed (UND_ERR_SOCKET)" })]);
-		writing = b.session.prompt("写目标");
-		await vi.waitFor(() => expect(b.notices.filter((n) => n.text.includes("自动继续"))).toHaveLength(1), { timeout: 5_000 });
-		expect(await readFile(join(otherRoot, "目标"), "utf8")).toBe("原文");
-		if (cancel) {
-			const stopped = await Promise.race([b.session.abort().then(() => true), delay(2_000).then(() => false)]);
-			expect(stopped, "持锁工具仍在运行时，本窗口就应响应取消").toBe(true);
-			await writing;
-			await expectBlocked(t, "独立目标");
-		}
-		release(); await Promise.all([long, writing]);
-		expect(fence.mock.calls.filter(([, wait]) => wait && "signal" in wait)).toHaveLength(1);
-		fence.mockRestore();
-		expect(await readFile(join(otherRoot, "目标"), "utf8")).toBe(cancel ? "原文" : "已写");
-		if (!cancel) {
-			expect(b.session.messages.some((m) => m.role === "assistant" && m.errorMessage?.includes("UND_ERR_SOCKET"))).toBe(true);
-			expect(paths(b)).toEqual(["目标"]);
-		}
-		await write(a, "A", "下一轮"); expect(paths(a)).toEqual(["A"]);
-		await write(b, "目标", "继续使用"); expect(paths(b)).toEqual(["目标"]);
-		await b.session.prompt("/undo");
-		expect(await readFile(join(otherRoot, "目标"), "utf8")).toBe(cancel ? "原文" : "已写");
-		if (!cancel) {
-			await b.session.prompt("/undo"); expect(await readFile(join(otherRoot, "目标"), "utf8")).toBe("原文");
-		}
-		expect(await t.disk("A")).toBe("下一轮");
-	} finally { release(); await Promise.allSettled([long, writing]); await t.dispose(); }
-});
+it.each(["同根", "父子"])("%s：在途 Bash 不阻塞文件写入，双方分别结算", async (kind) => {
+		const t = await setup("files");
+		const isChild = kind === "父子";
+		const root = isChild ? t.sub : t.workspace;
+		let entered!: () => void, release!: () => void;
+		const ready = new Promise<void>((ok) => { entered = ok; }), gate = new Promise<void>((ok) => { release = ok; });
+		let long: Promise<void> | undefined, writing: Promise<void> | undefined;
+		try {
+			const a = await t.open(t.workspace, undefined, (pi) => pi.on("tool_call", async (e) => {
+				if (e.toolName === "bash") { entered(); await gate; }
+			})), b = await t.open(root);
+			long = call(a, "bash", { command: "printf 甲 > X" });
+			await Promise.race([ready, long.then(() => { throw new Error("未进入 Bash"); })]);
+			writing = write(b, "B", "乙");
+			expect(await Promise.race([writing.then(() => true), delay(3_000).then(() => false)])).toBe(true);
+			expect(await readFile(join(root, "B"), "utf8")).toBe("乙");
+			expect(paths(b)).toEqual(["B"]);
+			release(); await Promise.all([long, writing]);
+			expect(paths(a)).toEqual(["X"]);
+			await a.session.prompt("/undo");
+			await expect(t.disk("X")).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await readFile(join(root, "B"), "utf8")).toBe("乙");
+			await b.session.prompt("/undo");
+			expect(await readFile(join(root, "B"), "utf8")).toBe("0");
+		} finally { release(); await Promise.allSettled([long, writing]); await t.dispose(); }
+	});
 
 it.skipIf(process.platform !== "darwin" || process.env.PI_UNDO_DISABLE_NATIVE === "1")(
 	"32 个硬链接目标未获刷盘回执时保留隔离材料和写入栅栏；重启从磁盘补完", async (ctx) => {

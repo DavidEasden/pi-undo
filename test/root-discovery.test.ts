@@ -672,7 +672,7 @@ describe("WorkspaceLock", () => {
 		expect(maximum).toBe(1);
 	});
 
-	it("不同 WorkspaceLock 实例与 lock root 仍共享进程内 identity mutex", async () => {
+	it("不同 WorkspaceLock 实例与 lock root 不共享进程内 identity mutex", async () => {
 		const root = await temporaryRoot();
 		const firstLock = new WorkspaceLock({ lockRoot: join(root, "locks-a"), retryMs: 5 });
 		const secondLock = new WorkspaceLock({ lockRoot: join(root, "locks-b"), retryMs: 5 });
@@ -686,7 +686,7 @@ describe("WorkspaceLock", () => {
 			active -= 1;
 		})));
 
-		expect(maximum).toBe(1);
+		expect(maximum).toBe(2);
 	});
 
 	it("双 stale reclaimer 不会删除新 owner 或同时进入临界区", async () => {

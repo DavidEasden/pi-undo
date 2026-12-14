@@ -674,6 +674,31 @@ describe.each(["files", "git"])("Bash 默认静默结算 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
+	it("同轮文件工具写入之间夹入未知脚本，不暂停历史，其他文件照常记点", async () => {
+		const t = await setup(backend);
+		try {
+			await writeFile(join(t.workspace, "A"), "原值\n");
+			const h = await t.open(undefined, t.workspace, { tools: ["write", "edit", "bash"] });
+			const script = `python3 - <<'PY'\nfrom pathlib import Path\np=Path('A')\np.write_text(p.read_text().replace('一稿','中间'))\nPY`;
+			h.faux.setResponses([
+				fauxToolCall("write", { path: "A", content: "一稿\n" }),
+				fauxToolCall("write", { path: "B", content: "乙\n" }),
+				fauxToolCall("bash", { command: script }),
+				fauxToolCall("edit", { path: "A", edits: [{ oldText: "中间", newText: "终稿" }] }),
+				fauxToolCall("write", { path: "C", content: "丙\n" }),
+			].map((c) => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+			await h.session.prompt("夹入未知脚本");
+			expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属"))).toBe(false);
+			expect(h.runtime().controller.isHistoryPaused!()).toBe(false);
+			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["B", "C"]);
+			await h.session.prompt("/undo");
+			expect(await t.disk("A")).toBe("终稿\n");
+			await expect(t.disk("B")).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(t.disk("C")).rejects.toMatchObject({ code: "ENOENT" });
+			expect(h.notices.at(-1)?.text).toContain("1 项来源未确认");
+		} finally { await t.dispose(); }
+	});
+
 	it("未声明输出的脚本执行期间手改和新建的文件都不属于本轮", async () => {
 		const t = await setup(backend);
 		try {

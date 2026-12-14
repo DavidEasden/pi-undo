@@ -96,7 +96,24 @@ describe("持久工作区归属边界", () => {
 		}
 	});
 
-	it("父子范围、硬链接和全局恢复都与在途局部工具互斥", async () => {
+	it("工具入口门控短暂占用时继续等待总预算，不提前失败", async () => {
+		const owner = await WorkspaceOwnership.open(registry, workspace);
+		const gate = await new WorkspaceLock({ lockRoot: join(registry, "locks") }).acquire("tool-writes-v1");
+		const waiting = owner.acquireToolFence({ deadlineMs: Date.now() + 1500, label: "等待入口" }, ["A"]);
+		waiting.catch(() => {});
+		let released = false;
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			await gate.release();
+			released = true;
+			await (await waiting).release();
+		} finally {
+			if (!released) await gate.release().catch(() => {});
+			await waiting.catch(() => {});
+		}
+	});
+
+	it("父子文件仍互斥；硬链接与未知范围不再等待无关或局部租约", async () => {
 		const sub = join(workspace, "sub"), other = join(temp, "other");
 		await mkdir(sub); await mkdir(other);
 		await writeFile(join(sub, "A"), "子");
@@ -108,8 +125,8 @@ describe("持久工作区归属边界", () => {
 		const limit = () => ({ deadlineMs: Date.now() + 80, label: "测试" });
 		try {
 			await expect(parent.acquireToolFence(limit(), ["C"])).rejects.toMatchObject({ code: "lock_timeout" });
-			await expect(sibling.acquireToolFence(limit(), ["alias"])).rejects.toMatchObject({ code: "lock_timeout" });
-			await expect(sibling.acquireToolFence(limit())).rejects.toMatchObject({ code: "lock_timeout" });
+			await (await sibling.acquireToolFence(limit(), ["alias"])).release();
+			await (await sibling.acquireToolFence(limit())).release();
 			await (await sibling.acquireToolFence(undefined, ["C"])).release();
 		} finally { await active.release(); }
 		await (await parent.acquireToolFence()).release();
@@ -143,8 +160,8 @@ describe("持久工作区归属边界", () => {
 				await (await parent.acquireToolFence(limit(), shell)).release();
 				await expect(parent.acquirePublication(limit())).rejects.toMatchObject({ code: "lock_timeout" });
 			} finally { await publish.release(); }
-			await expect(sub.acquireToolFence(limit(), ["A"])).rejects.toMatchObject({ code: "lock_timeout" });
-			await expect(parent.acquireTreeFence(true, Date.now() + 150)).rejects.toMatchObject({ code: "lock_timeout" });
+			await (await sub.acquireToolFence(limit(), ["A"])).release();
+			await (await parent.acquireTreeFence(true, Date.now() + 150)).release();
 		} finally { await first.release(); }
 		const next = await sub.acquireToolFence(limit(), shell);
 		try { expect(await next.finishObservation!()).toBe(true); }
@@ -251,7 +268,7 @@ describe("持久工作区归属边界", () => {
 		expect(await readdir(dir)).toEqual([]);
 	});
 
-	it("Bash 混合写入保护同根、父子及已知旁置工作树，不影响无关项目；越界混合目标不能降级", async () => {
+	it("Bash 混合写入、越界目标与未知范围不再独占整根", async () => {
 		const parent = await WorkspaceOwnership.open(registry, workspace);
 		const create = async (root: string) => {
 			await mkdir(root);
@@ -265,35 +282,35 @@ describe("持久工作区归属边界", () => {
 		const lease = await parent.acquireToolFence(undefined, scope);
 		try {
 			expect(lease.workspaceWide).toBe(true);
-			await expect(parent.acquireToolFence(limit(), { workspacePaths: [] })).rejects.toMatchObject({ code: "lock_timeout" });
-			await expect(child.acquireToolFence(limit(), ["B"])).rejects.toMatchObject({ code: "lock_timeout" });
-			await expect(side.acquireToolFence(limit(), ["B"])).rejects.toMatchObject({ code: "lock_timeout" });
-			await expect(other.acquireToolFence(limit(), { workspacePaths: ["../side/B"] })).rejects.toMatchObject({ code: "lock_timeout" });
-			await expect(other.acquireToolFence(limit())).rejects.toMatchObject({ code: "lock_timeout" });
+			await (await parent.acquireToolFence(limit(), { workspacePaths: [] })).release();
+			await (await child.acquireToolFence(limit(), ["B"])).release();
+			await (await side.acquireToolFence(limit(), ["B"])).release();
+			await (await other.acquireToolFence(limit(), { workspacePaths: ["../side/B"] })).release();
+			await (await other.acquireToolFence(limit())).release();
 			await (await other.acquireToolFence(undefined, { workspacePaths: [] })).release();
 		} finally { await lease.release(); }
 		const occupied = await side.acquireToolFence(undefined, ["B"]);
 		try {
-			await expect(parent.acquireToolFence(limit(), scope)).rejects.toMatchObject({ code: "lock_timeout" });
+			await (await parent.acquireToolFence(limit(), scope)).release();
 			await (await parent.acquireToolFence(undefined, ["A"])).release();
 		} finally { await occupied.release(); }
 	});
 
-	it("全局工具排队不能占住入口，其他工作区仍能发布独立批次", async () => {
+	it("未知范围工具不再等待其他工作区或局部工具", async () => {
 		const other = join(temp, "other");
 		await mkdir(other);
 		const a = await WorkspaceOwnership.open(registry, workspace);
 		const b = await WorkspaceOwnership.open(registry, other);
 		const first = await a.acquireToolFence(undefined, ["A"]);
 		const waiting = vi.spyOn(WorkspaceLock.prototype, "waitForRelease");
-		const global = b.acquireToolFence({ deadlineMs: Date.now() + 3000, label: "全局" });
 		try {
-			await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+			const global = await b.acquireToolFence({ deadlineMs: Date.now() + 500, label: "未知" });
 			await (await b.acquireToolFence({ deadlineMs: Date.now() + 500, label: "独立" }, ["B"])).release();
+			expect(waiting).not.toHaveBeenCalled();
+			await global.release();
 		} finally {
 			waiting.mockRestore();
 			await first.release();
-			await (await global).release();
 		}
 	});
 
@@ -335,7 +352,7 @@ describe("持久工作区归属边界", () => {
 		const b = await WorkspaceOwnership.open(registry, sub);
 		const lock = new WorkspaceLock({ lockRoot: join(temp, "transactions") });
 		const held = await b.acquireMutationLock(lock, true);
-		const wait = vi.spyOn(a, "acquireToolFence");
+		const wait = vi.spyOn(WorkspaceLock.prototype, "waitForRelease");
 		const pending = a.acquireMutationLock(lock, true, Date.now() + 2000).then((lease) => lease.release());
 		try {
 			await vi.waitFor(() => expect(wait).toHaveBeenCalled());
@@ -350,7 +367,7 @@ describe("持久工作区归属边界", () => {
 
 	it("实际进程共用工具批次锁和版本头：另一进程不能穿过本次写入或冒领其版本", async () => {
 		const owner = await WorkspaceOwnership.open(registry, workspace);
-		const first = await owner.acquireToolFence();
+		const first = await owner.acquireFileFence(undefined);
 		const img = (value: string) => ({ bytes: Buffer.from(value), mode: 0o100644 });
 		const v = (await owner.versions.record([{ path: "A", before: img("0"), after: img("1") }])).get("A")!;
 		const script = `
@@ -388,7 +405,7 @@ describe("持久工作区归属边界", () => {
 	it("纯对话事务保留与恢复共用的两层锁；文件命令可接过短暂的工具锁，不给下一层重置预算", async () => {
 		const owner = await WorkspaceOwnership.open(registry, workspace);
 		const local = join(temp, "workspace-locks"), lock = new WorkspaceLock({ lockRoot: local });
-		const tool = await owner.acquireToolFence();
+		const tool = await owner.acquireFileFence(undefined);
 		let held = true;
 		const deadline = Date.now() + 2_000;
 		try {
