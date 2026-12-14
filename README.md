@@ -29,7 +29,7 @@ pi install npm:@davideasden/pi-undo
 | `/undo-reclaim <目录>` | 收回已正常关闭的子工作区 |
 | `/undo-recover` | 当前轮次和检查点结算结束后，重新核验未完成事务并重建历史 |
 | `/undo-storage` | 统计当前会话目录中两种后端的存储用量 |
-| `/undo-gc --dry-run`、`/undo-gc` | 预估或清理当前工作区和后端的过期孤立对象及叶子缓存 |
+| `/undo-gc --dry-run`、`/undo-gc` | 预估或清理当前工作区和后端的孤立对象及叶子缓存 |
 
 Pi 原生 `/tree` 仍可使用。多窗口各自记录有写入凭据的文件。如果出现 `write_conflict`，默认保留文件和对话。愿意保留冲突文件、只撤销其余可核验文件时可以用 `/undo partial`。
 
@@ -43,7 +43,7 @@ Pi 原生 `/tree` 仍可使用。多窗口各自记录有写入凭据的文件�
 - `history_paused` 表示历史边界已中断。下一轮成功后从新起点记录。
 - `recovery_required` 表示事务需要核验。请保留工作区和会话备份，等当前轮次结束后运行 `/undo-recover`。直接删除 `.pi-undo` 可能丢失唯一的恢复副本。
 
-手动清理时建议先运行 `/undo-gc --dry-run`。默认保留期为七天，可以设置 `PI_UNDO_GC_MIN_AGE_DAYS`。设置 `PI_UNDO_STORAGE_BUDGET_MIB` 后，`/undo-storage` 会显示预算和超额量。清理保留全部已发布清单及其引用、事务、恢复备份和 Git pack。历史很长时可回收量可能较小。[存储范围与故障处理](docs/operations.md)
+历史存储不设容量上限。手动清理无需等待，建议先运行 `/undo-gc --dry-run`。清理保留全部已发布清单及其引用、事务、恢复备份和 Git pack。历史很长时可回收量可能较小。[存储范围与故障处理](docs/operations.md)
 
 ## 更多资料
 

@@ -2,33 +2,17 @@ import { lstat, mkdir, readdir, readFile, symlink, utimes, writeFile } from "nod
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
-import { storageUsage, StorageSweep } from "../src/storage-maintenance.ts";
+import { StorageSweep } from "../src/storage-maintenance.ts";
 import { closeHarness, createFreshHarness, createHarness, createTempRoot, readValue, setUpRun } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.unstubAllEnvs(); });
-
-it("超出存储预算只提醒，手动清理尊重较长保留期，错误设置拒绝执行", async () => {
-	const { root } = await createTempRoot();
-	const file = join(root, "cache");
-	await writeFile(file, Buffer.alloc(1024 * 1024 + 1));
-	await age(file);
-	vi.stubEnv("PI_UNDO_STORAGE_BUDGET_MIB", "1");
-	expect(await storageUsage(root)).toContain("超出 1 B");
-	vi.stubEnv("PI_UNDO_GC_MIN_AGE_DAYS", "14");
-	const sweep = new StorageSweep(Date.now());
-	await sweep.consider(file);
-	expect(await sweep.finish(true)).toContain("已清理 0 项");
-	expect((await lstat(file)).size).toBe(1024 * 1024 + 1);
-	vi.stubEnv("PI_UNDO_GC_MIN_AGE_DAYS", "0");
-	expect(() => new StorageSweep(Date.now())).toThrow("正整数");
-});
 
 async function age(path: string) {
 	const old = new Date(Date.now() - 9 * 86400_000);
 	await utimes(path, old, old);
 }
 
-it.for(["git", "files"])("%s 只删除过期孤立对象，保留备份、已发布的对象和最近写入", async (backend) => {
+it.for(["git", "files"])("%s 新旧孤立对象都能立即清理，保留备份和已发布的对象", async (backend) => {
 	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
 	const { temp, harness: h } = await createFreshHarness();
 	try {
@@ -58,14 +42,19 @@ it.for(["git", "files"])("%s 只删除过期孤立对象，保留备份、已发
 
 		await h.session.prompt("/undo-storage");
 		expect(h.notices.at(-1)?.text).toContain("恢复备份 6 B");
+		expect(h.notices.at(-1)?.text).not.toMatch(/预算|超出/);
 		await h.session.prompt("/undo-gc --dry-run");
-		expect(h.notices.at(-1)?.text).toContain("预计可清理 1 项，共 6 B");
+		const candidates = [orphan, recent];
+		if ((await readdir(dir)).includes("leaf-cache.json")) candidates.push(join(dir, "leaf-cache.json"));
+		const sizes = await Promise.all(candidates.map(async (path) => (await lstat(path)).size));
+		const report = candidates.length + " 项，共 " + sizes.reduce((sum, size) => sum + size, 0) + " B";
+		expect(h.notices.at(-1)?.text).toContain("预计可清理 " + report);
 		await h.session.prompt("/undo-gc --invalid");
 		expect(await readFile(orphan, "utf8")).toBe("unused");
 		await h.session.prompt("/undo-gc");
-		expect(h.notices.at(-1)?.text).toContain("已清理 1 项，共 6 B");
-		await expect(lstat(orphan)).rejects.toMatchObject({ code: "ENOENT" });
-		for (const path of [backup, recent]) expect(await readFile(path, "utf8")).toBe("unused");
+		expect(h.notices.at(-1)?.text).toContain("已清理 " + report);
+		for (const path of candidates) await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await readFile(backup, "utf8")).toBe("unused");
 		await h.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("before\n");
 		await h.session.prompt("/redo");
@@ -115,8 +104,7 @@ it("清理前发现对象已经替换则停止", async () => {
 	const { root } = await createTempRoot();
 	const file = join(root, "cache");
 	await writeFile(file, "old");
-	await age(file);
-	const sweep = new StorageSweep(Date.now());
+	const sweep = new StorageSweep();
 	await sweep.consider(file);
 	await writeFile(file, "new");
 	await expect(sweep.finish(true)).rejects.toThrow("变化");

@@ -5,16 +5,6 @@ import { fsyncDirectory } from "./atomic-fs.ts";
 import { checkOperation } from "./operation-context.ts";
 
 export type StorageAction = "usage" | "preview" | "collect";
-const DAY_MS = 86_400_000;
-export const GC_RETENTION_MS = 7 * DAY_MS;
-
-function configuredAmount(name: string, unit: number): number | undefined {
-	const raw = process.env[name];
-	if (!raw) return;
-	const amount = Number(raw) * unit;
-	if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(amount)) throw new Error(name + " 需要有效的正整数");
-	return amount;
-}
 
 const categories = { snapshots: "快照", cache: "缓存", transactions: "事务", backups: "恢复备份", other: "其他" };
 type Category = keyof typeof categories;
@@ -41,7 +31,6 @@ function bytes(value: number) {
 
 /** 统计表观大小。目录别名只允许出现在私有根以上，根以下的链接一律跳过。 */
 export async function storageUsage(root: string): Promise<string> {
-	const budget = configuredAmount("PI_UNDO_STORAGE_BUDGET_MIB", 1024 * 1024);
 	const sizes = { snapshots: 0, cache: 0, transactions: 0, backups: 0, other: 0 };
 	let total = 0, skipped = 0;
 	const directories = [root];
@@ -63,7 +52,6 @@ export async function storageUsage(root: string): Promise<string> {
 		}
 	}
 	const detail = (Object.keys(categories) as Category[]).map((k) => categories[k] + " " + bytes(sizes[k]));
-	if (budget) detail.push("预算 " + bytes(budget) + (total > budget ? "，超出 " + bytes(total - budget) : ""));
 	return ["当前会话目录合计 " + bytes(total), ...detail, "跳过 " + skipped + " 项"].join(" · ");
 }
 
@@ -85,17 +73,12 @@ export async function regularFile(path: string) {
 /** 只接收已由后端核对完整引用关系的候选。执行时重新枚举，不沿用上次预演的路径。 */
 export class StorageSweep {
 	private readonly candidates: Item[] = [];
-	private readonly cutoff: number;
 	private size = 0;
-
-	constructor(now: number) {
-		this.cutoff = now - (configuredAmount("PI_UNDO_GC_MIN_AGE_DAYS", DAY_MS) ?? GC_RETENTION_MS);
-	}
 
 	async consider(path: string) {
 		checkOperation();
 		const stat = await regularFile(path);
-		if (stat.nlink !== 1n || Number(stat.mtimeMs) > this.cutoff) return;
+		if (stat.nlink !== 1n) return;
 		this.candidates.push({ path, stat });
 		this.size += Number(stat.size);
 	}

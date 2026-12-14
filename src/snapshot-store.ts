@@ -31,12 +31,13 @@ import { allCompleted, checkOperation, configuredTimeout, OperationError, operat
 import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath, sortedPathOverlaps } from "./path-safety.ts";
 import { RootDiscovery, type RootDiscoveryReason, type RootTopology } from "./root-discovery.ts";
 import { WorkspaceLock } from "./workspace-lock.ts";
-import { directoryNames, GC_RETENTION_MS, regularFile, StorageSweep } from "./storage-maintenance.ts";
+import { directoryNames, regularFile, StorageSweep } from "./storage-maintenance.ts";
 
 const SCHEMA_VERSION = 1;
 const COMPLETE_COVERAGE = "complete";
 const MANIFEST_SUFFIX = ".json";
 const GC_METADATA_FILE = "gc.json";
+const GC_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const IGNORE_POLICY = "git-check-ignore-v1";
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
 const MANIFEST_DIGEST_CACHE_LIMIT = 32;
@@ -1424,7 +1425,7 @@ export class SnapshotStore {
 	/** 命令只清理由当前工作区全部清单证明无引用的对象。无 pin 并不能证明会话已删除。 */
 	async sweepObjects(workspace: string, execute: boolean, deadlineMs: number): Promise<string> {
 		const stores = await prospectiveCanonicalPath(this.storesRoot);
-		const sweep = new StorageSweep(this.clock());
+		const sweep = new StorageSweep();
 		if (isWithin(workspace, stores)) throw new Error("快照目录位于工作区内");
 		return this.lock.withLock("snapshot-store:" + stores, async () => {
 			const base = await realpath(this.storeRoot).catch((e) => {

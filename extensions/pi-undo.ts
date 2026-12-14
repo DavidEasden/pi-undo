@@ -449,7 +449,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			},
 		});
 		pi.registerCommand("undo-gc", {
-			description: "清理过期的孤立对象和叶子缓存，--dry-run 只预估",
+			description: "清理无引用的对象和叶子缓存，--dry-run 只预估",
 			handler: async (args, context) => {
 				const option = args.trim();
 				if (option && option !== "--dry-run") { context.ui.notify("用法 /undo-gc [--dry-run]", "warning"); return; }
