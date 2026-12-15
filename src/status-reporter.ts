@@ -159,7 +159,11 @@ function sanitize(value: string): string {
 	return value
 		.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "")
 		.replace(/\b(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,})/gi, "<redacted>")
-		.replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, "<path>")
+		// 引号内的绝对路径可包含空格与 Unicode。
+		.replace(/(['"`])(?:[A-Za-z]:[\\/]|\\\\|\/)[^'"`]*\1/g, "<path>")
+		.replace(/\\\\[^\s\\/'"`<>|:*?]+(?:\\[^\s\\/'"`<>|:*?]+)+/g, "<path>")
+		.replace(/(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^\s\\/'"`<>|:*?]+[\\/]?)+/g, "<path>")
+		.replace(/(?:\/[^\s\/'"`<>|:*?]+){2,}/g, "<path>")
 		.replace(/[\u0000-\u001F\u007F]+/g, " ")
 		.replace(/\s+/g, " ")
 		.trim()

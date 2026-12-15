@@ -858,6 +858,21 @@ describe("StatusReporter", () => {
 		expect(fake.statuses.at(-1)).toEqual(["pi-undo", undefined]);
 	});
 
+	it("Windows、UNC、Unicode 与含特殊字符路径同样脱敏", () => {
+		const fake = context("tui");
+		const reporter = new StatusReporter(fake.value);
+		reporter.setPhase("missing C:\\Users\\alice\\secret-project\\a.txt");
+		reporter.setPhase("missing 'C:\\Users\\alice\\secret-project\\a.txt'");
+		reporter.setPhase("share \\\\fileserver\\团队共享\\secret.txt");
+		reporter.setPhase("missing /Users/david/我的项目/secret.txt");
+		reporter.setPhase("check /Users/david/MyProjects/pi-extensions&packages/pi-undo/src/a.ts");
+		reporter.setPhase('open "/Users/david/My Projects/secret.txt" failed');
+		for (const [, text] of fake.statuses) {
+			expect(text).toContain("<path>");
+			expect(text).not.toMatch(/alice|secret|我的项目|packages|团队共享|My Projects|david/i);
+		}
+	});
+
 	it.each(["inputCapture", "checkpoint"])("快速发布检查点不能隐藏慢等待（%s）或截断操作 ID", (phase) => {
 		const tui = context("tui");
 		const reporter = new StatusReporter(tui.value);

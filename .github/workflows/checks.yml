@@ -30,6 +30,9 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path native/pi-undo-fs/Cargo.toml
           cp native/pi-undo-fs/target/release/pi-undo-fs native/bin/pi-undo-fs-linux-x64
+      - name: Rust 单元测试
+        if: matrix.suite == 'functional'
+        run: cargo test --release --locked --manifest-path native/pi-undo-fs/Cargo.toml
       - run: npm run test:${{ matrix.suite }} -- --maxWorkers=1
         env:
           PI_UNDO_RUN_RESIDENT_LIVE: "1"
@@ -39,3 +42,23 @@ jobs:
           for round in 1 2 3; do
             npx vitest run test/window-writes.integration.test.ts -t '两个窗口同时提交单条重定向' --maxWorkers=1
           done
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: 编译当前平台助手
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path native/pi-undo-fs/Cargo.toml
+          cp native/pi-undo-fs/target/release/pi-undo-fs.exe native/bin/pi-undo-fs-win32-x64.exe
+      - run: npm run typecheck
+      - name: 功能测试（Windows）
+        run: npm run test:functional -- --maxWorkers=1
