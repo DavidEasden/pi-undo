@@ -241,28 +241,39 @@ async function waitForRunCompletion(runId) {
 
 /** npm 上传有数分钟延迟，轮询 tarball 直到可用。 */
 async function waitForNpm(version) {
-	log(`→ 等待 npm tarball（${PACKAGE_NAME}@${version}）`);
+	log(`→ 等待 npm 发布（${PACKAGE_NAME}@${version}）`);
 	// registry 的 tarball 路径用包名 basename：@scope/pi-undo → .../-/pi-undo-<version>.tgz
 	const tarballName = `${PACKAGE_NAME.split("/").pop()}-${version}.tgz`;
 	const url = `https://registry.npmjs.org/${PACKAGE_NAME}/-/${tarballName}`;
-	for (let attempt = 1; attempt <= 40; attempt += 1) {
-		let status = 0;
+	const metadataUrl = `https://registry.npmjs.org/${PACKAGE_NAME}/${version}`;
+	for (let attempt = 1; attempt <= 60; attempt += 1) {
+		let tarballStatus = 0;
 		try {
-			const response = await fetch(url, { method: "HEAD" });
-			status = response.status;
+			tarballStatus = (await fetch(url, { method: "HEAD" })).status;
 		} catch {
-			status = 0;
+			tarballStatus = 0;
 		}
-		if (status === 200) {
+		if (tarballStatus === 200) {
 			log(`  tarball 可用（第 ${attempt} 次）`);
 			return url;
 		}
+		// tarball 的 CDN 缓存可能落后于 metadata（曾出现 >10 分钟），
+		// 因此 metadata 里出现该版本即视为已发布成功。
+		try {
+			const response = await fetch(metadataUrl);
+			if (response.ok && (await response.json()).version === version) {
+				log(`  registry 已收录 ${version}（第 ${attempt} 次；tarball 仍为 HTTP ${tarballStatus}，CDN 未刷新）`);
+				return url;
+			}
+		} catch {
+			// 网络错误：继续重试
+		}
 		if (attempt % 5 === 0) {
-			log(`  仍不可用（第 ${attempt} 次，HTTP ${status || "网络错误"}）`);
+			log(`  仍不可用（第 ${attempt} 次，HTTP ${tarballStatus || "网络错误"}）`);
 		}
 		await sleep(15000);
 	}
-	throw new ReleaseError(`npm tarball 始终不可用：${url}`);
+	throw new ReleaseError(`npm 未出现 ${version}：${url}`);
 }
 
 async function main() {
