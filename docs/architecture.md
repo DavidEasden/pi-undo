@@ -128,6 +128,16 @@ npm run pack:dry-run
 
 常规 CI 对每个 PR 和 main 推送分别运行功能与性能测试，类型检查直接使用 TypeScript 的退出码。设置了环境开关的基准仍需显式启用，例如 `PI_UNDO_DIFF_BENCH=1 npm run test:performance`。原生发布工作流另行构建各平台产物并跑完整测试。
 
+### 发布
+
+在 `main` 分支、工作区干净且 `gh` 已认证的情况下，运行以下命令发布一个 patch 版本：
+
+```bash
+npm run release -- patch --skip-tests
+```
+
+`--skip-tests` 只跳过本地完整 `npm test`，仍会执行类型检查和 Rust 测试。推送版本 tag 后，CI 仍会构建六个平台的原生助手、运行完整测试并验证打包结果，全部通过后才发布 npm 包。需要发布次版本、主版本或指定版本时，可将 `patch` 替换为 `minor`、`major` 或 `x.y.z`。
+
 ### 性能说明
 
 **Linux 共享盘：** 可以直接在 Parallels 的 `/media/psf` 下使用默认配置，不需要搬动项目或设置 `PI_UNDO_DISABLE_NATIVE=1`。工作区根位于 FUSE 时，每次完整枚举目录，不依赖宿主机是否投递 inotify 事件。覆盖已有普通文件时，若其父目录位于 FUSE，整批在写入前选择现有的 TypeScript 事务日志路径；元数据检查仍可使用原生 helper。见[共享盘实测](native-performance.md#linux-共享盘)。
