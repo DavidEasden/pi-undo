@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 
 export type OperationErrorCode = "operation_cancelled" | "operation_timeout";
 
@@ -229,6 +230,33 @@ export function operationFailure(error: unknown): OperationErrorCode | undefined
 
 export function rethrowOperationFailure(error: unknown): void {
 	if (isUnconfirmedExit(error) || operationFailure(error) !== undefined) throw error;
+}
+
+/** 只重试同一观察窗口内的快照读取，不重放工具、差异比较或版本发布。 */
+export async function withCaptureRetry<T>(capture: () => Promise<T>, options: {
+	readonly signal?: AbortSignal;
+	readonly canRetry?: () => boolean;
+	readonly onRetryDelay?: (durationMs: number) => void;
+} = {}): Promise<T> {
+	try {
+		return await capture();
+	} catch (error) {
+		rethrowOperationFailure(error);
+		if (options.signal?.aborted || options.canRetry?.() === false) throw error;
+		// 存储和锁通过固定的 name/code 标识，避免控制器依赖具体后端。
+		const chain = errorChain(error);
+		const { name, code } = chain[0] ?? {};
+		const transient = (name === "SnapshotStoreError" && code === "capture_failed") ||
+			(name === "WorkspaceLockError" && code === "lock_timeout");
+		if (!transient || chain.some((cause) => cause.code === "lock_compromised" || cause.code === "EACCES" ||
+			cause.code === "EPERM" || cause.code === "EROFS" || cause.code === "ENOSPC" || cause.code === "EDQUOT")) throw error;
+		checkOperation();
+		const started = performance.now();
+		await delay(250, undefined, { signal: options.signal });
+		options.onRetryDelay?.(performance.now() - started);
+		checkOperation();
+		return capture();
+	}
 }
 
 function errorChain(error: unknown): Array<Record<string, unknown>> {

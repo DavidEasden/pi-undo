@@ -59,7 +59,7 @@ import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpo
 import { admitManualFiles, fileStamp, freezeManualDraft, manualObservationConflicts } from "./manual-checkpoint.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, runWithOperationContext, withRecoveryBudget, type ProcessDiagnostic } from "./operation-context.ts";
+import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, runWithOperationContext, withCaptureRetry, withRecoveryBudget, type ProcessDiagnostic } from "./operation-context.ts";
 
 type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
@@ -563,7 +563,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return boundary < 0 ? [] : sessionStateFor(session, branch[boundary]!.id as string).getCheckpoints(sessionIdentity);
 		},
 		reviewOpaque: async (before, run) => {
-			const after = await capture();
+			const after = await withCaptureRetry(() => capture());
 			if (before.coverage !== "complete" || after.coverage !== "complete" || before.topologyFingerprint !== after.topologyFingerprint) return { after };
 			const delta = await dependencies.changedPaths(before, after);
 			// 轮后无须恢复文件，保留对话和历史，不复活已失效的文件版本头。

@@ -16,14 +16,26 @@ const reasons = {
 	path_not_visible: "无法在快照中确认工具写入的路径",
 } as const;
 
+const snapshotStages = {
+	before: "执行前采集失败",
+	after: "执行后采集失败",
+	compare: "快照差异计算失败",
+	merge: "工作树合并核验失败",
+} as const;
+
 /** 只将固定原因码写入诊断；有界的工作区相对路径样本仅用于当次通知。 */
 export class WriteProofError extends Error {
-	constructor(readonly code: keyof typeof reasons, paths: readonly string[] = []) {
+	readonly snapshotStage?: keyof typeof snapshotStages;
+
+	constructor(readonly code: keyof typeof reasons, paths: readonly string[] = [],
+		snapshot?: { stage: keyof typeof snapshotStages; cause: unknown }) {
 		const sample = paths.slice(0, 3).map((path) => {
 			const clean = path.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "�");
 			return clean.length <= 80 ? clean : clean.slice(0, 79) + "…";
 		});
-		super(reasons[code] + (paths.length ? `（${paths.length} 项：${sample.join("、")}${paths.length > sample.length ? "等" : ""}）` : ""));
+		const detail = snapshot ? `（${snapshotStages[snapshot.stage]}）` : "";
+		super(reasons[code] + detail + (paths.length ? `（${paths.length} 项：${sample.join("、")}${paths.length > sample.length ? "等" : ""}）` : ""), snapshot);
 		this.name = "WriteProofError";
+		this.snapshotStage = snapshot?.stage;
 	}
 }

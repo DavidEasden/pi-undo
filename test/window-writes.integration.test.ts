@@ -8,7 +8,9 @@ import * as atomic from "../src/atomic-fs.ts";
 import { hasDurablePack } from "../src/durable-pack.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FileVersions } from "../src/file-versions.ts";
+import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
+import { GitRunner } from "../src/git-runner.ts";
 import { IdleMaintenance } from "../src/idle-maintenance.ts";
 import * as journalModule from "../src/journal.ts";
 import { JournalStore } from "../src/journal.ts";
@@ -18,6 +20,7 @@ import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { SessionFileWrites } from "../src/session-file-writes.ts";
+import { SnapshotStoreError } from "../src/snapshot-store.ts";
 import { WorkspaceLock } from "../src/workspace-lock.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
 import { createGitRepo } from "./fixtures.ts";
@@ -759,6 +762,72 @@ it.each(["files", "git"])("%s 长 Bash 不阻塞独立项目的写入和 Bash，
 		expect(await t.disk("A")).toBe("0");
 		expect(await readFile(join(otherRoot, "A"), "utf8")).toBe("乙");
 	} finally { release(); await Promise.allSettled([long, work]); await t.dispose(); }
+});
+
+it("嵌套 Bash 执行后遇到一次快照撕裂，只重采现场，不重跑命令或认领外部变化", async () => {
+	const t = await setup("git");
+	try {
+		await writeFile(join(t.workspace, ".DS_Store"), "旧");
+		const h = await t.open(t.workspace, undefined, undefined, ["codemode"]);
+		const original = GitRunner.prototype.run;
+		let injected = false;
+		vi.spyOn(GitRunner.prototype, "run").mockImplementation(async function (this: GitRunner, args, options) {
+			const result = await original.call(this, args, options);
+			// 私有树已生成、现场叶子尚未复核时，模拟 Finder 改写目录元数据。
+			if (!injected && options?.cwd === t.workspace && args.includes("write-tree") && await t.disk("A") === "0X") {
+				injected = true;
+				await writeFile(join(t.workspace, ".DS_Store"), "外部变化");
+			}
+			return result;
+		});
+		await call(h, "codemode", { code: 'return await tools.bash({ command: "printf X >> A" })' });
+		expect(injected).toBe(true);
+		expect(await t.disk("A")).toBe("0X");
+		expect(paths(h), JSON.stringify(h.notices)).toEqual(["A"]);
+		await h.session.prompt("/undo");
+		expect(await t.disk("A")).toBe("0");
+		expect(await t.disk(".DS_Store")).toBe("外部变化");
+	} finally { await t.dispose(); }
+});
+
+it.each([
+	{ stage: "before", notice: "执行前采集失败", observations: ["0", "0"] },
+	{ stage: "after", notice: "执行后采集失败", observations: ["0", "0X", "0X"] },
+	{ stage: "compare", notice: "快照差异计算失败", observations: ["0", "0X"] },
+])("工具快照 $stage 持续失败不跨窗口补采，诊断不泄露异常原文", async ({ stage, notice, observations }) => {
+	const t = await setup("files");
+	try {
+		const h = await t.open();
+		const original = FilesystemSnapshotStore.prototype.capture, seen: string[] = [];
+		vi.spyOn(FilesystemSnapshotStore.prototype, "capture").mockImplementation(async function (this: FilesystemSnapshotStore, topology, scope, options) {
+			if (scope === undefined && !options?.onWorkspaceObserved) {
+				const value = await t.disk("A");
+				seen.push(value);
+				if (stage === "before" || (stage === "after" && value !== "0")) {
+					throw new SnapshotStoreError("capture_failed", "不应输出的现场路径");
+				}
+			}
+			return original.call(this, topology, scope, options);
+		});
+		const plan = vi.spyOn(RestoreEngine.prototype, "plan");
+		if (stage === "compare") plan.mockRejectedValue(new Error("不应输出的现场路径"));
+		await call(h, "bash", { command: "printf X >> A" });
+		expect(seen).toEqual(observations);
+		expect(plan).toHaveBeenCalledTimes(stage === "compare" ? 1 : 0);
+		expect(await t.disk("A")).toBe("0X");
+		expect(paths(h)).toBeUndefined();
+		expect(h.notices.at(-1)?.text).toContain(notice);
+		expect(JSON.stringify(h.notices)).not.toContain("不应输出的现场路径");
+		const diagnostic = join(t.sessionDir, ".pi-undo", "diagnostics", h.session.sessionManager.getSessionId() + "-settlement-diagnostic.json");
+		await vi.waitFor(async () => {
+			const raw = await readFile(diagnostic, "utf8");
+			expect(raw).not.toContain("不应输出的现场路径");
+			expect(JSON.parse(raw).settlement).toMatchObject({
+				failureCode: "opaque_capture_failed", toolSnapshot: stage === "compare" ? { stage } : { stage, failureCode: "capture_failed" },
+			});
+		});
+		await refuses(h, "undo", "history_paused");
+	} finally { await t.dispose(); }
 });
 
 it.each(["Bash 在前", "写工具在前", "嵌套"])("%s：内置 Bash 不因混合已知工具或 codemode 退回全局", async (kind) => {

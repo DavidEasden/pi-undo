@@ -13,7 +13,7 @@ import type { RootDiscovery, SiblingCheckout } from "./root-discovery.ts";
 import { SiblingWrites, type SiblingHistory, type SiblingMerge, type SiblingWindow } from "./sibling-worktree.ts";
 import { FRAGMENT_BYTES } from "./text-fragments.ts";
 import { WriteProofError } from "./write-proof-error.ts";
-import { allCompleted, configuredTimeout } from "./operation-context.ts";
+import { allCompleted, configuredTimeout, withCaptureRetry } from "./operation-context.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
 import type { ToolFence, ToolScope, WorkspaceOwnership } from "./workspace-ownership.ts";
 
@@ -83,7 +83,7 @@ export class SessionFileWrites {
 	private batch: { path: string; before: FileImage | null; after: FileImage; run: RunWrites }[] = [];
 	private readonly draining = new Set<Promise<void>>();
 	private opaqueRuns = new Map<RunWrites, boolean>();
-	private opaqueBefore?: Promise<SnapshotManifest | undefined>;
+	private opaqueBefore?: Promise<SnapshotManifest>;
 	private unknownPaths = new Set<string>();
 	private bashReceipts: Map<string, { before: string; after: string } | null> | null = new Map();
 	private bashWrites = new Map<string, BashImage>();
@@ -126,9 +126,11 @@ export class SessionFileWrites {
 		return { sibling, path };
 	}
 
-	private async observeOpaque(run: RunWrites, workspaceWide = false) {
+	private async observeOpaque(run: RunWrites, workspaceWide = false, signal?: AbortSignal) {
 		this.opaqueRuns.set(run, workspaceWide && this.opaqueRuns.get(run) !== false);
-		await (this.opaqueBefore ??= this.snapshot().catch(() => undefined));
+		// 同批工具共用一次预检。失败不阻止工具执行，但保留原始拒绝，结算时不能用新现场补采 before。
+		this.opaqueBefore ??= withCaptureRetry(this.snapshot, { signal });
+		await this.opaqueBefore.catch(() => {});
 	}
 
 	enable(): void { this.enabled = true; }
@@ -303,7 +305,7 @@ export class SessionFileWrites {
 			}
 		} else if (!independent) this.mergeShell = undefined;
 		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) {
-			await this.observeOpaque(run, held.workspaceWide);
+			await this.observeOpaque(run, held.workspaceWide, signal);
 			if (process.env.PI_UNDO_BASH_REVIEW !== "1" && builtin && held.workspaceWide && event.toolName === "bash") {
 				call.input = checksum(canonicalJson(event.input));
 				call.outputs = await prepareBashOutputs(this.ownership.workspace, event.input.command);
@@ -342,7 +344,7 @@ export class SessionFileWrites {
 				return { block: true, reason: "pi-undo：无法核验嵌套写入目标，未执行工具。" };
 			}
 			this.bashReceipts = null;
-			await this.observeOpaque(run);
+			await this.observeOpaque(run, false, signal);
 		}
 	}
 
@@ -514,10 +516,12 @@ export class SessionFileWrites {
 			let observation: { before: ManifestId; after: ManifestId } | undefined;
 			let mergeReceipts: ReadonlyMap<string, MergeReceipt> | undefined;
 			if (baseline !== undefined) {
+				let stage: WriteProofError["snapshotStage"] = "before";
 				try {
 					const before = await baseline;
-					if (before === undefined) throw new Error("不明工具缺少输入基线");
-					const after = await this.snapshot();
+					stage = "after";
+					const after = await withCaptureRetry(this.snapshot);
+					stage = "compare";
 					// 局部工具取证失败也不能使并行窗口的目标失效或进入本窗口的补记列表。
 					const scope = (await lease)?.localPaths;
 					const delta = (await this.changed(before, after)).filter((p) => !scope || scope.includes(p));
@@ -536,9 +540,12 @@ export class SessionFileWrites {
 					}
 					if (mergeShell?.succeeded && run && opaque.has(run) && (run.manualExcludedRoots?.length || mergeShell.source) &&
 						run.witnesses !== null && unknown.size && run.failure?.code === "unattributed_paths") {
+						stage = "merge";
 						mergeReceipts = await this.verifyMerge?.(run, before, after, unknown, mergeShell.source);
 					}
-				} catch { for (const run of opaque.keys()) fail(run, new WriteProofError("opaque_capture_failed")); }
+				} catch (cause) {
+					for (const run of opaque.keys()) fail(run, new WriteProofError("opaque_capture_failed", [], { stage, cause }));
+				}
 			}
 			if (unknown.size || bashWrites.size) {
 				// 即使两次写入的净差异为零，后继仍应记录它实际覆盖的前驱版本。

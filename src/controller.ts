@@ -4,7 +4,7 @@ import { performance } from "node:perf_hooks";
 import { canonicalJson, checksum } from "./encoding.ts";
 import {
 	allCompleted, checkOperation, createOperationScope, currentOperationContext, runWithOperationContext, operationFailure, isUnconfirmedExit,
-	configuredTimeout, operationHasUnconfirmedExit, rethrowOperationFailure, withRecoveryBudget,
+	configuredTimeout, operationHasUnconfirmedExit, rethrowOperationFailure, withCaptureRetry, withRecoveryBudget,
 	type OperationScope, type ProcessDiagnostic,
 } from "./operation-context.ts";
 import type {
@@ -33,7 +33,6 @@ import type { CaptureDiagnostic } from "./snapshot-store.ts";
 
 const EMPTY_SCOPE_COVERAGE = `paths:${checksum(canonicalJson([]))}`;
 
-const INPUT_CAPTURE_RETRY_DELAY_MS = 250;
 /** 快速结算最多按路径捕获的文件数；超过后退回完整结算。 */
 const MAX_SCOPED_SETTLE_PATHS = 2_048;
 
@@ -216,6 +215,7 @@ export interface SettlementDiagnostic {
 	readonly failureStage?: string;
 	readonly failureName?: string;
 	readonly failureCode?: string;
+	readonly toolSnapshot?: { readonly stage: NonNullable<WriteProofError["snapshotStage"]>; readonly failureCode?: string };
 	readonly captures?: readonly CaptureDiagnostic[];
 	/** 结算走了无需全量捕获的快速路径；用于诊断和基准核验。 */
 	readonly fastPath?: "no_changes" | "pending_delta" | "session_only";
@@ -761,16 +761,8 @@ export class UndoControllerImpl implements UndoController {
 		const changeCursor = this.dependencies.changeCursor?.();
 		const completed = (manifest: SnapshotManifest): { manifest: SnapshotManifest; changeCursor?: SettledChangeCursor } =>
 			({ manifest, ...(changeCursor === undefined ? {} : { changeCursor }) });
-		try {
-			return completed(await capture());
-		} catch (error) {
-			// 输入前捕获也可能撞上短暂的工作区竞态；重试一次后仍失败才放弃本轮历史。
-			// 观察完成后工具可能已经写入；私有落盘失败绝不能再用新现场重采一个 before。
-			if (observed || !isTransientCaptureFailure(error)) throw error;
-			await sleep(INPUT_CAPTURE_RETRY_DELAY_MS);
-			checkOperation();
-			return completed(await capture());
-		}
+		// 观察完成后工具可能已经写入；私有落盘失败绝不能再用新现场重采一个 before。
+		return completed(await withCaptureRetry(capture, { canRetry: () => !observed }));
 	}
 
 	private async captureInputForToken(text: string, token: symbol, onObserved?: () => void): Promise<void> {
@@ -881,6 +873,7 @@ export class UndoControllerImpl implements UndoController {
 		const startedAt = performance.now();
 		let failureStage = "settled.capture";
 		let writeProofNotice: string | undefined;
+		let toolSnapshot: SettlementDiagnostic["toolSnapshot"];
 		let draft: ManualDraft | undefined;
 		let failureName: string | undefined;
 		let failureCode: string | undefined;
@@ -1042,7 +1035,13 @@ export class UndoControllerImpl implements UndoController {
 			const candidate = error as { name?: unknown; code?: unknown };
 			failureName = safeDiagnosticLabel(candidate.name) ?? "Error";
 			failureCode = safeDiagnosticLabel(candidate.code);
-			if (failureStage === "settled.writeProof" && error instanceof WriteProofError) writeProofNotice = error.message;
+			if (failureStage === "settled.writeProof" && error instanceof WriteProofError) {
+				writeProofNotice = error.message;
+				if (error.snapshotStage) {
+					const code = safeDiagnosticLabel((error.cause as { code?: unknown } | undefined)?.code);
+					toolSnapshot = { stage: error.snapshotStage, ...(code === undefined ? {} : { failureCode: code }) };
+				}
+			}
 			this.recordUnsafeExit(error);
 			await this.pauseHistory("settled_capture_failed");
 		} finally {
@@ -1054,6 +1053,7 @@ export class UndoControllerImpl implements UndoController {
 				...(skippedNestedPaths === 0 ? {} : { skippedNestedPaths }),
 				...(fastPath === undefined ? {} : { fastPath }),
 				...(outcome === "failed" ? { failureStage, failureName, ...(failureCode === undefined ? {} : { failureCode }) } : {}),
+				...(toolSnapshot === undefined ? {} : { toolSnapshot }),
 				...(captureDiagnostics.length === 0 ? {} : { captures: captureDiagnostics }),
 			};
 			if (run !== undefined) run.settlement = diagnostic;
@@ -2012,16 +2012,10 @@ export class UndoControllerImpl implements UndoController {
 		onTiming?: (phase: string, durationMs: number) => void,
 		options: CaptureBaselineOptions = {},
 	): Promise<SnapshotManifest> {
-		try {
-			return await this.captureBaselineWithWorkspaceLock(baseline, onDiagnostics, onTiming, options);
-		} catch (error) {
-			rethrowOperationFailure(error);
-			if (!isTransientCaptureFailure(error)) throw error;
-			const retryStartedAt = performance.now();
-			await sleep(250);
-			onTiming?.("settled.captureRetryDelay", performance.now() - retryStartedAt);
-			return await this.captureBaselineWithWorkspaceLock(baseline, onDiagnostics, onTiming, options);
-		}
+		return withCaptureRetry(
+			() => this.captureBaselineWithWorkspaceLock(baseline, onDiagnostics, onTiming, options),
+			{ onRetryDelay: (durationMs) => onTiming?.("settled.captureRetryDelay", durationMs) },
+		);
 	}
 
 	private async compensate(
@@ -2216,23 +2210,6 @@ function truncateReason(reason: string): string {
 	return reason.replace(/[\u0000-\u001F\u007F]+/g, " ").trim().slice(0, 120);
 }
 
-/**
- * 判断 capture 失败是否为并发写入者导致的暂态失败：撕裂断言
- * （SnapshotStoreError capture_failed，如“捕获期间工作区叶子已变化”）与
- * workspace lock 超时（WorkspaceLockError lock_timeout）。用 name/code 鸭子类型
- * 判断以保持 controller 对存储实现的解耦。
- */
-function isTransientCaptureFailure(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) return false;
-	const { name, code } = error as { name?: unknown; code?: unknown };
-	return (name === "SnapshotStoreError" && code === "capture_failed") ||
-		(name === "WorkspaceLockError" && code === "lock_timeout");
-}
-
 function yieldToEventLoop(): Promise<void> {
 	return new Promise((resolve) => setImmediate(resolve));
-}
-
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
 }

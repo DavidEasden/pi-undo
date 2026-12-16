@@ -5,6 +5,7 @@ import {
 	checkOperation,
 	markProcessExitUnconfirmed,
 	operationHasUnconfirmedExit,
+	withCaptureRetry,
 	withRecoveryBudget,
 	createOperationScope,
 	currentOperationContext,
@@ -82,6 +83,16 @@ describe("operation context", () => {
 			expect(currentOperationContext()).toBe(outer);
 		});
 	});
+
+	it.each(["operation_cancelled", "operation_timeout", "process_exit_unconfirmed", "lock_compromised", "ENOSPC", "EACCES"])(
+		"快照捕获包装的 %s 不触发重试", async (code) => {
+			const cause = Object.assign(new Error("底层失败"), { code });
+			const error = Object.assign(new Error("捕获失败", { cause }), { name: "SnapshotStoreError", code: "capture_failed" });
+			let attempts = 0;
+			await expect(withCaptureRetry(async () => { attempts++; throw error; })).rejects.toBe(error);
+			expect(attempts).toBe(1);
+		},
+	);
 
 	it("signal aborted 时抛 operation_cancelled", () => {
 		const controller = new AbortController();
