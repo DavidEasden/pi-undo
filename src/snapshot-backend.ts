@@ -37,7 +37,14 @@ export async function recordedSnapshotBackend(privateRoot: string, identity: Ses
 export async function sessionPrivateRoot(sessionFile: string | undefined, sessionDir: string, workspace: string,
 	identity: SessionFileIdentity): Promise<string> {
 	const configured = join(sessionDir, ".pi-undo");
-	if (!sessionFile) return configured;
+	if (!sessionFile) {
+		const root = await realpath(workspace);
+		const candidate = await prospectiveCanonicalPath(configured);
+		if (!isWithin(root, candidate)) return configured;
+		const sibling = join(dirname(root), ".pi-undo-sessions");
+		if (!isWithin(root, await prospectiveCanonicalPath(sibling))) return sibling;
+		throw new Error("无法在 workspace 外选择无会话私有 store");
+	}
 	const sibling = join(dirname(sessionFile), ".pi-undo");
 	if (sibling === configured) return configured;
 	const root = await realpath(workspace), adjacent = await prospectiveCanonicalPath(sibling);

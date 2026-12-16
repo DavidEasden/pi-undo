@@ -19,7 +19,7 @@ pi-undo 无需改动源码即可在 Pi 1.10.0 上运行。1.9.0 → 1.10.0 期�
 | 真实加载器加载包目录（`DefaultResourceLoader` + `additionalExtensionPaths`） | 0 errors、0 warnings，注册 `undo`／`redo`／`diff`／`undo-cancel`／`undo-checkpoint`／`undo-recover` 与全部 11 个事件处理器 |
 | 端到端（真实加载器从包目录加载 + faux provider） | run → `/undo` → `/redo`，文件内容与状态提示正确 |
 | 真实 CLI（`pi --mode rpc`，1.10.0 二进制） | `get_commands` 返回全部 6 个扩展命令，`setStatus` 显示 `ready undo:0 redo:0` |
-| `--no-session`（1.10.0 二进制） | 仍按既有设计 fail-closed：`recovery required: 私有 store 不能位于 workspace 内` |
+| `--no-session`（1.10.0 二进制，当次记录） | 当时按既有设计 fail-closed：`recovery required: 私有 store 不能位于 workspace 内`；当前版本已改为工作区外私有存储。 |
 
 端到端检查使用 1.10.0 的 `DefaultResourceLoader` 加载包根目录（`package.json` 的 `pi.extensions` 指向 `extensions/pi-undo.ts`），验证 TypeScript 转译、`../src/*.ts` 相对导入与 `proper-lockfile` 解析；随后通过 `createAgentSession` + faux provider 完成一轮写入、撤销与重做。
 
@@ -37,7 +37,7 @@ pi-undo 无需改动源码即可在 Pi 1.10.0 上运行。1.9.0 → 1.10.0 期�
 
 ## 边界说明
 
-- `--no-session` 下 pi-undo 会提示 `recovery required: 私有 store 不能位于 workspace 内`。这是既有的 fail-closed 设计：没有会话目录时无法证明私有快照 store 位于工作区之外，因此不记录撤回历史。正常会话（`--session-dir` 或默认会话目录）下状态为 `ready undo:0 redo:0`。
+- 历史验证中的 `--no-session` 曾提示 `recovery required: 私有 store 不能位于 workspace 内`。这是当时版本的 fail-closed 设计；当前版本已支持工作区外私有存储，无会话对话历史仍只在当前 Pi 进程中。正常会话（`--session-dir` 或默认会话目录）下状态为 `ready undo:0 redo:0`。
 - 验证过程中在真实 TUI 会话里出现一次工具调用被拒绝：`无法确认写入锁仍由有效租约持有`，同一环境下随后的调用全部正常。该提示来自 `lock_timeout` 的 fail-closed 分支，`tool-writes-v1` 栅栏是跨进程共享的，未能在离线用例中复现；完整测试、真实加载器与 CLI 检查均未出现该问题。
 
 ## 剩余限制

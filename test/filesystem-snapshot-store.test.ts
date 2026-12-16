@@ -472,6 +472,13 @@ describe("文件快照后端", () => {
 		await expect(sessionPrivateRoot(file, dir, cwd, id)).rejects.toThrow("两个私有目录");
 	});
 
+	it("无会话模式把私有 store 放到工作区外", async () => {
+		const { root, cwd } = await fixture();
+		const identity = { path: join(root, "volatile-session.jsonl"), headerChecksum: checksum("volatile") };
+		const privateRoot = await sessionPrivateRoot(undefined, cwd, cwd, identity);
+		expect(privateRoot).toBe(join(root, ".pi-undo-sessions"));
+	});
+
 	it.skipIf(process.platform === "win32")("拒绝把私有目录直接放在工作区或通过链接重定向进去", async () => {
 		const { root, cwd, topology, discovery, privateRoot } = await fixture();
 		await expect(new FilesystemSnapshotStore(join(cwd, "store"), discovery).capture(topology)).rejects.toThrow();

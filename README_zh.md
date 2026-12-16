@@ -67,7 +67,7 @@ Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的�
 
 ## 存储与恢复
 
-历史保存在 `<sessionDir>/.pi-undo/`。请使用持久会话：Pi 1.10.0 使用 `--no-session` 时无法确认私有存储位于工作区之外，会进入 `recovery_required`，无法记录撤销历史。
+历史保存在 `<sessionDir>/.pi-undo/`。使用 `--no-session` 时，pi-undo 会把私有数据放在工作区之外，但撤销历史只在当前 Pi 进程内存中保留。独立的持久游标标记可供恢复流程检查进行中的操作。若崩溃留下未完成事务，可运行 `/undo-recover` 检查事务状态；无会话对话历史本身不能跨重启恢复。
 
 - `review_required` 表示有待确认文件，运行 `/undo-checkpoint` 查看。
 - `history_paused` 表示历史边界已中断，下一轮成功后从新起点记录。

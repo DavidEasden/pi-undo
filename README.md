@@ -67,7 +67,7 @@ Input sent during an operation is queued and submitted in order only after full 
 
 ## Storage and recovery
 
-History lives in `<sessionDir>/.pi-undo/`. Use persistent sessions: with `--no-session`, Pi 1.10.0 cannot prove that private storage is outside the workspace and enters `recovery_required`, so undo history is unavailable.
+History lives in `<sessionDir>/.pi-undo/`. With `--no-session`, pi-undo stores its private data outside the workspace and keeps undo history in memory for the current Pi process only. A separate durable cursor marker lets recovery inspect an in-flight restore. If a crash leaves an operation pending, run `/undo-recover` to inspect the transaction; the no-session conversation history itself cannot be resumed after restart.
 
 - `review_required` means some files are waiting for confirmation; run `/undo-checkpoint` to review them.
 - `history_paused` means the history boundary was interrupted; the next successful round starts a fresh boundary.

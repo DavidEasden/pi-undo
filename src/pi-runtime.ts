@@ -46,7 +46,7 @@ import { assertNoSymlinkParents, pathSetsOverlap } from "./path-safety.ts";
 import { RestoreEngine } from "./restore-engine.ts";
 import { emptyScopeTopology, RootDiscovery, type RootTopology } from "./root-discovery.ts";
 import { DurableCursorWriter } from "./session-state.ts";
-import { prospectiveCanonicalPath, SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
+import { prospectiveCanonicalPath, isWithin, SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
 import { storageUsage, type StorageAction } from "./storage-maintenance.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
@@ -79,16 +79,23 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const manager = context.sessionManager;
 	const reporter = new StatusReporter(context);
 	const sessionState = sessionStateFor(manager);
-	const sessionIdentity = await sessionState.getSessionIdentity() ?? volatileSessionIdentity(manager, context.cwd);
+	const sessionFile = manager.getSessionFile();
+	const persistentIdentity = await sessionState.getSessionIdentity();
+	const sessionIdentityForRoot = persistentIdentity ?? volatileSessionIdentity(manager, context.cwd);
+	const privateRoot = await sessionPrivateRoot(sessionFile,
+		sessionFile === undefined ? getAgentDir() : manager.getSessionDir(), context.cwd, sessionIdentityForRoot);
+	const sessionIdentity = persistentIdentity ?? volatileSessionIdentity(manager, context.cwd, privateRoot);
 	const manualSessionBound = async () => {
 		const current = await sessionState.getSessionIdentity();
 		return current !== null && sameIdentity(current, sessionIdentity);
 	};
-	const privateRoot = await sessionPrivateRoot(manager.getSessionFile(), manager.getSessionDir(), context.cwd, sessionIdentity);
 	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, manager.getEntries());
 	const recoveryDeadline = options.recoverForeignSessions ? options.lockDeadline?.() ?? Date.now() + COMMAND_LOCK_WAIT_MS : undefined;
+	const workspaceRegistryDir = await externalWorkspaceRegistryDirectory(
+		options.workspaceRegistryDir ?? join(getAgentDir(), "pi-undo-workspaces-v1"), context.cwd,
+	);
 	const ownership = await WorkspaceOwnership.open(
-		options.workspaceRegistryDir ?? join(getAgentDir(), "pi-undo-workspaces-v1"), context.cwd, privateRoot, recoveryDeadline,
+		workspaceRegistryDir, context.cwd, privateRoot, recoveryDeadline,
 	);
 	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
 	const emptyTopology = backend === "files" ? fileTopology(ownership.workspace) : emptyScopeTopology(ownership.workspace);
@@ -704,7 +711,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			}
 			return id;
 		},
-		appendCursor: async (cursor) => cursorWriter.appendCursor(cursor, pi, sourceFor(manager)),
+		appendCursor: async (cursor) => cursorWriter.appendCursor(cursor, pi, sourceFor(manager),
+			manager.getSessionFile() === undefined ? sessionIdentity.path : undefined),
 		capture,
 		captureSessionOnly,
 		captureBaseline,
@@ -976,7 +984,23 @@ async function appendControlEntry(
 	return leafId;
 }
 
-function volatileSessionIdentity(manager: ReadonlySessionManager, cwd: string): SessionFileIdentity {
+async function externalWorkspaceRegistryDirectory(directory: string, cwd: string): Promise<string> {
+	const workspace = await realpath(cwd);
+	const candidate = await prospectiveCanonicalPath(directory);
+	if (!isWithin(fold(workspace), fold(candidate)) && !isWithin(fold(candidate), fold(workspace))) return directory;
+	const sibling = join(dirname(workspace), ".pi-undo-workspaces-v1");
+	const external = await prospectiveCanonicalPath(sibling);
+	if (isWithin(fold(workspace), fold(external)) || isWithin(fold(external), fold(workspace))) {
+		throw new Error("无法在 workspace 外选择 workspace registry");
+	}
+	return sibling;
+}
+
+function fold(path: string): string {
+	return path.normalize("NFC").toUpperCase().normalize("NFC");
+}
+
+function volatileSessionIdentity(manager: ReadonlySessionManager, cwd: string, privateRoot?: string): SessionFileIdentity {
 	const header = manager.getHeader() as unknown;
 	const record = isRecord(header) ? header : {};
 	const content = {
@@ -984,10 +1008,10 @@ function volatileSessionIdentity(manager: ReadonlySessionManager, cwd: string): 
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : "volatile",
 		cwd: typeof record.cwd === "string" ? record.cwd : cwd,
 	};
-	return {
-		path: resolve(manager.getSessionFile() ?? join(manager.getSessionDir(), `.pi-undo/volatile-${manager.getSessionId()}.jsonl`)),
-		headerChecksum: checksum(canonicalJson(content)),
-	};
+	const sessionFile = manager.getSessionFile();
+	const path = sessionFile ?? join(privateRoot ?? join(getAgentDir(), ".pi-undo"),
+		"volatile-sessions", checksum(canonicalJson(content)) + ".jsonl");
+	return { path: resolve(path), headerChecksum: checksum(canonicalJson(content)) };
 }
 
 /** 只限时等待已经存在的后台任务；这里绝不启动取锁或事务，超时后不会有迟到的写入。 */

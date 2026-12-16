@@ -1,7 +1,7 @@
 import { appendFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalJson, checksum } from "../src/encoding.ts";
@@ -34,9 +34,47 @@ afterEach(async () => {
 	// 后台任务可能仍在写 diagnostics 等目录，直接 rm 会偶发 ENOTEMPTY；交给 Node 退避重试。
 	await Promise.all(temporaryRoots.splice(0).map((root) =>
 		rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
+	vi.unstubAllEnvs();
 });
 
 describe("Pi runtime restart", () => {
+	it("无会话模式可在工作区外写入 cursor 并完成撤销、重做", async () => {
+		const fixture = await liveOperationFixture();
+		vi.spyOn(fixture.manager, "getSessionFile").mockReturnValue(undefined as unknown as string);
+		vi.stubEnv("PI_CODING_AGENT_DIR", fixture.workspace);
+		const runtime = await createRuntime(fixture.context as any, fixture.pi as any);
+		runtimes.push(runtime);
+		expect(await runtime.controller.prepareInput("创建文件", { streaming: false })).toEqual({ action: "continue" });
+		await runtime.controller.beforeAgentStart();
+		const startEntryId = fixture.manager.getLeafId();
+		fixture.appendSessionEntry({
+			type: "message", id: "user-sessionless", parentId: startEntryId,
+			message: { role: "user", content: "创建文件" },
+		});
+		await writeFile(join(fixture.workspace, "created.txt"), "created\n");
+		fixture.appendSessionEntry({
+			type: "message", id: "assistant-sessionless", parentId: "user-sessionless",
+			message: { role: "assistant", content: [] },
+		});
+		await runtime.controller.agentSettled();
+
+		expect(runtime.controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+		runtime.setCommandContext(fixture.commandContext as any);
+		expect(await runtime.controller.undo()).toMatchObject({ code: "ok", changedFiles: 1 });
+		await expect(readFile(join(fixture.workspace, "created.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await runtime.controller.redo()).toMatchObject({ code: "ok", changedFiles: 1 });
+		expect(await readFile(join(fixture.workspace, "created.txt"), "utf8")).toBe("created\n");
+
+		const privateRoot = join(dirname(fixture.workspace), ".pi-undo-sessions");
+		const cursorDirectory = join(privateRoot, "volatile-sessions");
+		await expect(readdir(join(dirname(fixture.workspace), ".pi-undo-workspaces-v1"))).resolves.toBeDefined();
+		const cursorFiles = await readdir(cursorDirectory);
+		expect(cursorFiles.length).toBeGreaterThan(0);
+		const cursorEntries = (await readFile(join(cursorDirectory, cursorFiles[0]!), "utf8"))
+			.trim().split("\n").map((line) => JSON.parse(line));
+		expect(cursorEntries.at(-1)?.customType).toBe("pi-undo:cursor");
+	});
+
 	it("400 轮历史只读取常数次条目，脱离分支的损坏记录不能覆盖可信检查点", async () => {
 		const { context, pi } = await runtimeFixture("checkpoint");
 		const manager = context.sessionManager;
