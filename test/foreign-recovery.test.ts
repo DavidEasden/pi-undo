@@ -5,6 +5,20 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const fsFaults = vi.hoisted(() => ({ failArtifactRelocate: false }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...actual,
+		rename: async (from: Parameters<typeof actual.rename>[0], to: Parameters<typeof actual.rename>[1]) => {
+			if (fsFaults.failArtifactRelocate && typeof to === "string" && to.endsWith(".preserved")) {
+				throw Object.assign(new Error("模拟跨文件系统移动"), { code: "EXDEV" });
+			}
+			return actual.rename(from, to);
+		},
+	};
+});
+
 import { createPiUndoExtension } from "../extensions/pi-undo.ts";
 import * as atomicFs from "../src/atomic-fs.ts";
 import { createDurablePack } from "../src/durable-pack.ts";
@@ -14,7 +28,7 @@ import { JournalStore } from "../src/journal.ts";
 import type { CursorState, OperationDescriptor } from "../src/model.ts";
 import { createPiUndoRuntime } from "../src/pi-runtime.ts";
 import { loadRecoveryBoundary, preserveStaleTransaction } from "../src/preserved-recovery.ts";
-import { fingerprintBytes, QuarantineManager } from "../src/quarantine.ts";
+import { fingerprintAbsent, fingerprintBytes, QuarantineManager } from "../src/quarantine.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
@@ -23,6 +37,7 @@ const roots: string[] = [];
 const runtimes: Awaited<ReturnType<typeof createPiUndoRuntime>>[] = [];
 
 afterEach(async () => {
+	fsFaults.failArtifactRelocate = false;
 	vi.restoreAllMocks();
 	await Promise.all(runtimes.splice(0).map((runtime) => runtime.dispose()));
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -551,5 +566,57 @@ describe("/undo-recover 跨会话恢复", () => {
 		await value.recover();
 		expect(value.runtime.controller.history().locked).toBe(false);
 		expect(await readdir(join(value.privateRoot, "transactions"))).toEqual([]);
+	});
+
+	it.each([false, true])("补偿残留的其他 planDigest pack 不阻塞保留现场，且残留隔离文件随事务备份：跨文件系统=%s", async (crossDevice) => {
+		const value = await fixture("cleaned");
+		value.appendOwner({ type: "message", id: "moved-on", parentId: "owner-after", message: { role: "user", content: "继续操作" } });
+		const artifact = `.pi-undo-q2-${"b".repeat(32)}-target`;
+		const sourceArtifact = `.pi-undo-q2-${"c".repeat(32)}-source`;
+		const artifactBytes = Buffer.from("补偿残留\n");
+		const targetFingerprint = fingerprintBytes("file.txt", artifactBytes, 0o644);
+		const record = await value.mutations.begin({
+			kind: "delete",
+			path: "file.txt",
+			sourceArtifact,
+			targetArtifact: null,
+			sourceFingerprint: fingerprintBytes("file.txt", Buffer.from("after\n"), 0o644),
+			targetFingerprint: fingerprintAbsent("file.txt"),
+		});
+		await value.mutations.advanceMany(record.ordinal, [
+			"SOURCE_QUARANTINED", "SOURCE_VERIFIED", "TARGET_INSTALLED", "TARGET_VERIFIED", "CLEANED",
+		]);
+		await writeFile(join(value.workspace, artifact), artifactBytes, { mode: 0o644 });
+		await createDurablePack(value.mutations, {
+			opId: value.descriptor.opId,
+			planDigest: "f".repeat(64),
+			entries: [{
+				path: "file.txt",
+				sourceArtifact,
+				targetArtifact: artifact,
+				sourceFingerprint: fingerprintAbsent("file.txt"),
+				targetFingerprint,
+				variants: [
+					{ kind: "absent", fingerprint: fingerprintAbsent("file.txt") },
+					{ kind: "file", fingerprint: targetFingerprint, mode: 0o644, bytes: artifactBytes },
+				],
+			}],
+		});
+		await writeFile(value.file, "用户后来编辑\n");
+		fsFaults.failArtifactRelocate = crossDevice;
+		await value.start();
+		expect(value.runtime.controller.recoveryReason()).toBe("session_identity_mismatch");
+		await value.recover();
+		expect(value.runtime.controller.history().locked).toBe(false);
+		expect(await readFile(value.file, "utf8")).toBe("用户后来编辑\n");
+		expect((await readdir(value.workspace)).filter((name) => name.startsWith(".pi-undo-"))).toEqual([]);
+		const [backup] = value.runtime.recoveryBackups;
+		expect(backup).toBeDefined();
+		expect(await readdir(join(backup!, "transaction"))).toContain("durable-pack-v1.bin");
+		const preserved = (await readdir(backup!)).filter((name) => name.endsWith(".preserved"));
+		expect(preserved).toHaveLength(1);
+		expect(await readFile(join(backup!, preserved[0]!), "utf8")).toBe("补偿残留\n");
+		expect(await loadRecoveryBoundary(value.privateRoot, value.descriptor.sessionIdentity)).toBe("moved-on");
+		expect(await value.journal.loadPending()).toEqual([]);
 	});
 });

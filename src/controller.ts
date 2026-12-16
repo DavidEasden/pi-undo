@@ -137,7 +137,7 @@ export interface ControllerDependencies {
 	readonly applyRestore: (
 		plan: RestorePlan,
 		target: SnapshotManifest,
-		operation: { readonly opId: string },
+		operation: { readonly opId: string; readonly disableDurablePack?: true },
 	) => Promise<RestoreResult>;
 	readonly recoverPending: () => Promise<{
 		readonly kind: "clean" | "recovered" | "locked";
@@ -2052,10 +2052,11 @@ export class UndoControllerImpl implements UndoController {
 				throw new Error("session rollback failed");
 			}
 			const rollbackPlan = await this.dependencies.planRestore(target, rollback, descriptor.scopePaths);
+			// 补偿计划与原事务 planDigest 不同，不能覆盖事务目录里的 durable pack / native request。
 			const reverted = await this.dependencies.applyRestore(
 				rollbackPlan,
 				rollback,
-				{ opId: descriptor.opId },
+				{ opId: descriptor.opId, disableDurablePack: true },
 			);
 			if (reverted.code === "ok") {
 				await this.dependencies.journal.setPhase(descriptor.opId, "ABORTED");

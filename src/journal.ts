@@ -2,7 +2,7 @@ import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm } from
 import { dirname, join } from "node:path";
 
 import { fsyncDirectory, fsyncFile, writeBytesExclusive, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
-import { hasDurablePack, loadDurablePack } from "./durable-pack.ts";
+import { DurablePackPlanMismatchError, hasDurablePack, loadDurablePack } from "./durable-pack.ts";
 import {
 	assertCursor,
 	assertJournalState,
@@ -228,7 +228,14 @@ export class JournalStore {
 		if (records.some((record) => record.state !== "CLEANED")) return undefined;
 		if (await hasDurablePack(mutations)) {
 			// 空 WAL 不代表 native pack 中没有尚未物化的 mutation。
-			const pack = await loadDurablePack(mutations, pending.descriptor.planDigest, true);
+			let pack;
+			try {
+				pack = await loadDurablePack(mutations, pending.descriptor.planDigest, true);
+			} catch (error) {
+				// 其他 planDigest 的 pack 属于补偿残留或损坏；不能据此证明事务已清理，交给显式恢复的保留现场流程。
+				if (error instanceof DurablePackPlanMismatchError) return undefined;
+				throw error;
+			}
 			if (pack.paths().length !== records.length || !pack.paths().every((path, index) => {
 				const record = records[index]!;
 				const artifacts = pack.artifacts(path);

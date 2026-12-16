@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rename } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rename, symlink, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 import { fsyncDirectory, writeBytesExclusive, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
-import { hasDurablePack, loadDurablePack } from "./durable-pack.ts";
+import { DurablePackPlanMismatchError, hasDurablePack, loadDurablePack } from "./durable-pack.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import type { JournalStore, PendingJournal } from "./journal.ts";
 import type { SessionFileIdentity } from "./model.ts";
@@ -27,7 +28,7 @@ export async function preserveStaleTransaction(
 	const directory = dirname(mutations.storagePath);
 	const privateRoot = dirname(dirname(directory));
 	const records = await mutations.load();
-	const artifacts = new Map<string, { path: string; fingerprint: string }>();
+	const artifacts = new Map<string, { path: string; fingerprints: Set<string> }>();
 	const paths = new Set<string>();
 	const addArtifact = (path: string, artifact: string | null, fingerprint: string): void => {
 		if (!descriptor.scopePaths.some((scope) => scope === "." || scope === path || path.startsWith(`${scope}/`))) {
@@ -39,27 +40,41 @@ export async function preserveStaleTransaction(
 			throw new Error("隔离文件名称无效");
 		}
 		const previous = artifacts.get(artifact);
-		if (previous !== undefined && (previous.path !== path || previous.fingerprint !== fingerprint)) {
-			throw new Error("隔离文件证据冲突");
+		if (previous !== undefined) {
+			if (previous.path !== path) throw new Error("隔离文件证据冲突");
+			// 补偿计划可能复用同名隔离文件并记录相反方向的指纹；保留现场时只要求实际内容匹配任一证据。
+			previous.fingerprints.add(fingerprint);
+			return;
 		}
-		artifacts.set(artifact, { path, fingerprint });
+		artifacts.set(artifact, { path, fingerprints: new Set([fingerprint]) });
 	};
 	for (const record of records) {
 		addArtifact(record.path, record.sourceArtifact, record.sourceFingerprint);
 		addArtifact(record.path, record.targetArtifact, record.targetFingerprint);
 	}
 	let packChecksum: string | undefined;
+	let packPlanDigest = descriptor.planDigest;
 	if (await hasDurablePack(mutations)) {
-		const pack = await loadDurablePack(mutations, descriptor.planDigest, true);
+		let pack;
+		let planDigestMatches = true;
+		try {
+			pack = await loadDurablePack(mutations, descriptor.planDigest, true);
+		} catch (error) {
+			if (!(error instanceof DurablePackPlanMismatchError)) throw error;
+			// 补偿残留的 pack 使用另一份计划：仍按它自身的校验和核验并保留其隔离材料，但不要求逐条匹配 WAL。
+			planDigestMatches = false;
+			packPlanDigest = error.planDigest;
+			pack = await loadDurablePack(mutations, packPlanDigest, true);
+		}
 		packChecksum = pack.packChecksum;
 		const packedPaths = pack.paths();
-		if (records.length > packedPaths.length) throw new Error("pack 与 WAL 数量不匹配");
+		if (planDigestMatches && records.length > packedPaths.length) throw new Error("pack 与 WAL 数量不匹配");
 		for (const [index, path] of packedPaths.entries()) {
 			const packedArtifacts = pack.artifacts(path)!;
 			const source = pack.sourceFingerprint(path)!;
 			const target = pack.targetFingerprint(path) ?? fingerprintAbsent(path);
 			const record = records[index];
-			if (record !== undefined && (record.path !== path || record.sourceArtifact !== packedArtifacts.source ||
+			if (planDigestMatches && record !== undefined && (record.path !== path || record.sourceArtifact !== packedArtifacts.source ||
 				record.targetArtifact !== packedArtifacts.target || record.sourceFingerprint !== source || record.targetFingerprint !== target)) {
 				throw new Error("pack 与 WAL 内容不匹配");
 			}
@@ -73,8 +88,15 @@ export async function preserveStaleTransaction(
 		const current = (await journal.loadPending()).find((entry) => entry.descriptor.opId === descriptor.opId);
 		if (canonicalJson(current ?? null) !== canonicalJson(preserving ? { ...pending, preserveCurrent: true } : pending) ||
 			canonicalJson(await mutations.load()) !== canonicalJson(records)) throw new Error("备份期间事务已变化");
-		if (packChecksum !== undefined && (await loadDurablePack(mutations, descriptor.planDigest, true)).packChecksum !== packChecksum) {
-			throw new Error("备份期间 pack 已变化");
+		if (packChecksum !== undefined) {
+			let currentChecksum: string;
+			try {
+				currentChecksum = (await loadDurablePack(mutations, packPlanDigest, true)).packChecksum;
+			} catch (error) {
+				if (error instanceof DurablePackPlanMismatchError) throw new Error("备份期间 pack 已变化");
+				throw error;
+			}
+			if (currentChecksum !== packChecksum) throw new Error("备份期间 pack 已变化");
 		}
 	};
 	await verifyJournal(pending.preserveCurrent === true);
@@ -85,10 +107,10 @@ export async function preserveStaleTransaction(
 	const files: Array<{ path: string; role: string; kind: string; fingerprint: string; contentFile?: string; relocatedFile?: string }> = [];
 	const checks: Array<() => Promise<void>> = [];
 	const cleanup: Array<() => Promise<void>> = [];
-	const save = async (path: string, role: "workspace" | "artifact", logicalPath = path, expected?: string): Promise<void> => {
+	const save = async (path: string, role: "workspace" | "artifact", logicalPath = path, expected?: ReadonlySet<string>): Promise<void> => {
 		const absolute = join(workspace, path);
 		const entry = await snapshotLeaf(absolute, logicalPath, () => assertNoSymlinkEscape(workspace, path), exactFileModes);
-		if (expected !== undefined && entry.kind !== "absent" && entry.fingerprint !== expected) {
+		if (expected !== undefined && entry.kind !== "absent" && !expected.has(entry.fingerprint)) {
 			throw new Error("隔离文件内容已被外部修改");
 		}
 		const contentFile = entry.bytes === undefined ? undefined : `file-${files.length}.backup`;
@@ -100,18 +122,31 @@ export async function preserveStaleTransaction(
 		if (relocatedFile !== undefined) {
 			cleanup.push(async () => {
 				await entry.verify();
-				// 原子移入私有备份，不 unlink 路径：即使竞争窗口里对象被替换，也不会销毁未备份内容。
-				// 跨文件系统无法原子移动时停止并保留现场，不降级为 copy + unlink。
 				const moved = join(backup, relocatedFile);
-				await rename(absolute, moved);
-				await fsyncDirectory(backup);
-				await fsyncDirectory(dirname(absolute));
-				await entry.verifyMoved(moved);
+				try {
+					// 优先原子移入私有备份：即使竞争窗口里对象被替换，也不会销毁未备份内容。
+					await rename(absolute, moved);
+					await fsyncDirectory(backup);
+					await fsyncDirectory(dirname(absolute));
+					await entry.verifyMoved(moved);
+				} catch (error) {
+					if (!hasErrorCode(error, "EXDEV")) throw error;
+					// 工作区与私有目录分属不同文件系统（例如虚拟机共享盘）：先把备份副本落盘，
+					// 再在同目录原子改名并核验 inode，最后只删除已确认备份的隔离文件。
+					if (entry.kind === "symlink") await symlink(entry.bytes!.toString("utf8"), moved);
+					else await writeBytesExclusive(moved, entry.bytes!, entry.mode ?? 0o600);
+					await fsyncDirectory(backup);
+					const staged = join(dirname(absolute), `.pi-undo-relocate-${randomUUID()}.tmp`);
+					await rename(absolute, staged);
+					await entry.verifyMoved(staged);
+					await unlink(staged);
+					await fsyncDirectory(dirname(absolute));
+				}
 			});
 		}
 	};
 	for (const path of paths) await save(path, "workspace");
-	for (const [artifact, evidence] of artifacts) await save(artifact, "artifact", evidence.path, evidence.fingerprint);
+	for (const [artifact, evidence] of artifacts) await save(artifact, "artifact", evidence.path, evidence.fingerprints);
 	const session = await snapshotLeaf(descriptor.sessionIdentity.path, "session", async () => {});
 	if (session.kind !== "file") throw new Error("原会话不可备份");
 	await writeBytesExclusive(join(backup, "session.jsonl.backup"), session.bytes!, 0o600);
@@ -182,7 +217,11 @@ async function snapshotLeaf(file: string, logicalPath: string, assertPath: () =>
 			throw new Error(`隔离文件在移动期间被替换，已保存在 ${moved}`);
 		}
 	};
-	return { kind, bytes, fingerprint, verify, verifyMoved };
+	return { kind, bytes, fingerprint, mode: before === null ? undefined : Number(before.mode & 0o777n), verify, verifyMoved };
+}
+
+function hasErrorCode(error: unknown, code: string): error is NodeJS.ErrnoException {
+	return typeof error === "object" && error !== null && "code" in error && error.code === code;
 }
 
 export async function persistRecoveryBoundary(privateRoot: string, identity: SessionFileIdentity, throughEntryId: string | null): Promise<void> {

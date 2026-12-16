@@ -1807,6 +1807,27 @@ describe("UndoController", () => {
 		expect(restoreOpIds).toEqual(cursorOpIds);
 	});
 
+	it("补偿恢复禁用 durable pack，避免覆盖原事务的 pack 与 native request", async () => {
+		const operations: Array<{ opId: string; disableDurablePack?: true }> = [];
+		const deps = dependencies({
+			applyRestore: async (_plan, _target, operation) => {
+				operations.push({ ...operation });
+				return operations.length === 1
+					? { code: "partial_restore", verifiedPaths: 0, totalPaths: 1 }
+					: { code: "ok", verifiedPaths: 1, totalPaths: 1 };
+			},
+		});
+		const controller = new UndoControllerImpl(deps);
+		await controller.prepareInput("修复文件", { streaming: false });
+		await controller.beforeAgentStart();
+		await controller.agentSettled();
+
+		expect(await controller.undo()).toMatchObject({ code: "restore_failed_safe" });
+		expect(operations).toHaveLength(2);
+		expect(operations[0]!.disableDurablePack).toBeUndefined();
+		expect(operations[1]!.disableDurablePack).toBe(true);
+	});
+
 	it("恢复失败时尝试回滚；回滚失败进入 recovery lock 但放行新 prompt", async () => {
 		let restores = 0;
 		const deps = dependencies({

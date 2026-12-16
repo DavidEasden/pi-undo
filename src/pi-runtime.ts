@@ -840,7 +840,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		applyRestore: (plan, target, operation) => restore.apply(plan, target, {
 			opId: operation.opId,
 			mutationJournal: journal.mutationJournal(operation.opId),
-			deferDurability: true,
+			deferDurability: operation.disableDurablePack !== true,
 			workspaceLockHeld: true,
 			onTiming: (phase, durationMs) => {
 				try {

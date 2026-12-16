@@ -101,6 +101,16 @@ export type DurableLeaf =
 	| { readonly kind: "file"; readonly fingerprint: string; readonly mode: number; readonly bytes: Uint8Array }
 	| { readonly kind: "symlink"; readonly fingerprint: string; readonly linkText: string };
 
+export class DurablePackPlanMismatchError extends Error {
+	readonly planDigest: string;
+
+	constructor(planDigest: string) {
+		super("durable pack planDigest 不匹配");
+		this.name = "DurablePackPlanMismatchError";
+		this.planDigest = planDigest;
+	}
+}
+
 export class DurablePack {
 	readonly opId: string;
 	readonly planDigest: string;
@@ -286,7 +296,7 @@ export async function loadDurablePack(
 	const header = assertPackHeader(parsed);
 	if (!allowForeignOperation && header.opId !== journal.operationId) throw new Error("durable pack opId 不匹配");
 	if (expectedPlanDigest !== undefined && header.planDigest !== expectedPlanDigest) {
-		throw new Error("durable pack planDigest 不匹配");
+		throw new DurablePackPlanMismatchError(header.planDigest);
 	}
 	const result = new Map<string, {
 		readonly sourceArtifact: string;
