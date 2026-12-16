@@ -12,6 +12,7 @@ import {
 	closeHarness,
 	createFreshHarness,
 	createHarness,
+	createTempRoot,
 	delay,
 	readSessionEntries,
 	readValue,
@@ -27,6 +28,51 @@ import {
  */
 
 describe("真实 Pi SDK", () => {
+	it("--no-session 重启后恢复历史并在新轮次继续撤销、重做", async ({ onTestFinished }) => {
+		const temp = await createTempRoot();
+		await writeFile(join(temp.workspace, "value.txt"), "before\n");
+		vi.stubEnv("PI_CODING_AGENT_DIR", temp.agentDir);
+		onTestFinished(() => { vi.unstubAllEnvs(); });
+		const options = {
+			workspace: temp.workspace,
+			agentDir: temp.agentDir,
+			tools: ["write"],
+		};
+		let h = await createHarness({ ...options, sessionManager: SessionManager.inMemory(temp.workspace) });
+		try {
+			setUpRun(h.faux, "value.txt", "after\n", "完成");
+			await h.session.prompt("第一轮");
+			expect(h.runtime().controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+			await closeHarness(h, temp.sessionDir);
+
+			h = await createHarness({ ...options, sessionManager: SessionManager.inMemory(temp.workspace) });
+			expect(h.runtime().controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+			await h.session.prompt("/undo");
+			expect(await readValue(temp.workspace)).toBe("before\n");
+			expect(h.runtime().controller.history()).toMatchObject({ undoCount: 0, redoCount: 1, locked: false });
+			await h.session.prompt("/redo");
+			expect(await readValue(temp.workspace)).toBe("after\n");
+			expect(h.runtime().controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+
+			setUpRun(h.faux, "second.txt", "second\n", "第二轮完成");
+			await h.session.prompt("第二轮");
+			expect(h.runtime().controller.history()).toMatchObject({ undoCount: 2, redoCount: 0, locked: false });
+			await h.session.prompt("/undo");
+			await expect(readFile(join(temp.workspace, "second.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await readValue(temp.workspace)).toBe("after\n");
+			await h.session.prompt("/undo");
+			expect(await readValue(temp.workspace)).toBe("before\n");
+			expect(h.runtime().controller.history()).toMatchObject({ undoCount: 0, redoCount: 2, locked: false });
+			await h.session.prompt("/redo");
+			expect(await readValue(temp.workspace)).toBe("after\n");
+			await h.session.prompt("/redo");
+			expect(await readFile(join(temp.workspace, "second.txt"), "utf8")).toBe("second\n");
+			expect(h.runtime().controller.history()).toMatchObject({ undoCount: 2, redoCount: 0, locked: false });
+		} finally {
+			await closeHarness(h, temp.sessionDir);
+		}
+	});
+
 	it.for(["files", "git"])("%s 纯图片输入建立独立撤销点，重做只恢复第二轮文件", async (backend, { onTestFinished }) => {
 		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
 		onTestFinished(() => { vi.unstubAllEnvs(); });

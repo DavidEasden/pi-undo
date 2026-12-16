@@ -66,13 +66,78 @@ describe("Pi runtime restart", () => {
 		expect(await readFile(join(fixture.workspace, "created.txt"), "utf8")).toBe("created\n");
 
 		const privateRoot = join(dirname(fixture.workspace), ".pi-undo-sessions");
-		const cursorDirectory = join(privateRoot, "volatile-sessions");
 		await expect(readdir(join(dirname(fixture.workspace), ".pi-undo-workspaces-v1"))).resolves.toBeDefined();
-		const cursorFiles = await readdir(cursorDirectory);
-		expect(cursorFiles.length).toBeGreaterThan(0);
-		const cursorEntries = (await readFile(join(cursorDirectory, cursorFiles[0]!), "utf8"))
+		const sessionDirectory = join(privateRoot, "sessionless-v1");
+		const sessionFiles = await readdir(sessionDirectory);
+		expect(sessionFiles.length).toBe(1);
+		const sessionLines = (await readFile(join(sessionDirectory, sessionFiles[0]!), "utf8"))
 			.trim().split("\n").map((line) => JSON.parse(line));
-		expect(cursorEntries.at(-1)?.customType).toBe("pi-undo:cursor");
+		expect(sessionLines[0]).toMatchObject({ type: "session" });
+		expect(sessionLines.some((entry) => entry.customType === "pi-undo:checkpoint")).toBe(true);
+		expect(sessionLines.some((entry) => entry.customType === "pi-undo:cursor")).toBe(true);
+	});
+
+	it("无会话模式跨重启保留历史并恢复撤销与重做", async () => {
+		const base = await liveOperationFixture();
+		vi.stubEnv("PI_CODING_AGENT_DIR", base.workspace);
+		const workspace = base.workspace;
+
+		const first = await sessionlessProcessFixture(workspace, "restart-p1");
+		const firstRuntime = await createPiUndoRuntime(first.context as any, first.pi as any);
+		await runSessionlessWrite(firstRuntime, first, workspace, "restart.txt", "saved\n", "创建文件");
+		expect(firstRuntime.controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+		await disposeRuntime(firstRuntime);
+
+		const second = await sessionlessProcessFixture(workspace, "restart-p2");
+		const secondRuntime = await createPiUndoRuntime(second.context as any, second.pi as any);
+		expect(secondRuntime.controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+		secondRuntime.setCommandContext(second.commandContext as any);
+		const undone = await secondRuntime.controller.undo();
+		expect(undone).toMatchObject({ code: "ok", changedFiles: 1 });
+		expect(undone.message).toContain("仅更新文件");
+		await expect(readFile(join(workspace, "restart.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+		expect(secondRuntime.controller.history()).toMatchObject({ undoCount: 0, redoCount: 1, locked: false });
+		await disposeRuntime(secondRuntime);
+
+		const third = await sessionlessProcessFixture(workspace, "restart-p3");
+		const thirdRuntime = await createPiUndoRuntime(third.context as any, third.pi as any);
+		expect(thirdRuntime.controller.history()).toMatchObject({ undoCount: 0, redoCount: 1, locked: false });
+		thirdRuntime.setCommandContext(third.commandContext as any);
+		const redone = await thirdRuntime.controller.redo();
+		expect(redone).toMatchObject({ code: "ok", changedFiles: 1 });
+		expect(await readFile(join(workspace, "restart.txt"), "utf8")).toBe("saved\n");
+		expect(thirdRuntime.controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+	});
+
+	it("无会话模式重启后的新轮次可接在旧历史上继续撤销", async () => {
+		const base = await liveOperationFixture();
+		vi.stubEnv("PI_CODING_AGENT_DIR", base.workspace);
+		const workspace = base.workspace;
+
+		const first = await sessionlessProcessFixture(workspace, "continue-p1");
+		const firstRuntime = await createPiUndoRuntime(first.context as any, first.pi as any);
+		await runSessionlessWrite(firstRuntime, first, workspace, "old.txt", "old\n", "旧轮次");
+		await disposeRuntime(firstRuntime);
+
+		const second = await sessionlessProcessFixture(workspace, "continue-p2");
+		const secondRuntime = await createPiUndoRuntime(second.context as any, second.pi as any);
+		expect(secondRuntime.controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+		secondRuntime.setCommandContext(second.commandContext as any);
+		await runSessionlessWrite(secondRuntime, second, workspace, "new.txt", "new\n", "新轮次");
+		expect(secondRuntime.controller.history()).toMatchObject({ undoCount: 2, redoCount: 0, locked: false });
+
+		expect(await secondRuntime.controller.undo()).toMatchObject({ code: "ok", changedFiles: 1 });
+		await expect(readFile(join(workspace, "new.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await readFile(join(workspace, "old.txt"), "utf8")).toBe("old\n");
+		expect(await secondRuntime.controller.undo()).toMatchObject({ code: "ok", changedFiles: 1 });
+		await expect(readFile(join(workspace, "old.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+		expect(secondRuntime.controller.history()).toMatchObject({ undoCount: 0, redoCount: 2, locked: false });
+
+		expect(await secondRuntime.controller.redo()).toMatchObject({ code: "ok", changedFiles: 1 });
+		expect(await readFile(join(workspace, "old.txt"), "utf8")).toBe("old\n");
+		expect(await secondRuntime.controller.redo()).toMatchObject({ code: "ok", changedFiles: 1 });
+		expect(await readFile(join(workspace, "new.txt"), "utf8")).toBe("new\n");
+		expect(secondRuntime.controller.history()).toMatchObject({ undoCount: 2, redoCount: 0, locked: false });
 	});
 
 	it("400 轮历史只读取常数次条目，脱离分支的损坏记录不能覆盖可信检查点", async () => {
@@ -529,6 +594,83 @@ describe("Pi runtime cursor durability", () => {
 		expect(runtime.controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
 	});
 });
+
+async function disposeRuntime(runtime: Awaited<ReturnType<typeof createRuntime>>): Promise<void> {
+	const index = runtimes.indexOf(runtime);
+	if (index >= 0) runtimes.splice(index, 1);
+	await runtime.dispose();
+}
+
+async function sessionlessProcessFixture(workspace: string, prefix: string) {
+	const entries: any[] = [];
+	let leafId: string | null = null;
+	const header = { type: "session", id: `${prefix}-session`, timestamp: new Date().toISOString(), cwd: workspace };
+	const appendSessionEntry = (entry: any) => {
+		entries.push(entry);
+		leafId = entry.id;
+	};
+	const manager = {
+		getEntries: () => entries,
+		getLeafId: () => leafId,
+		getEntry: (id: string) => entries.find((entry) => entry.id === id),
+		getSessionFile: () => undefined,
+		getSessionDir: () => join(workspace, ".unused-session-dir"),
+		getSessionId: () => header.id,
+		getHeader: () => header,
+	};
+	const context = {
+		cwd: workspace,
+		mode: "tui",
+		sessionManager: manager,
+		isIdle: () => true,
+		abort: () => {},
+		ui: {
+			setStatus: () => {},
+			notify: () => {},
+			getEditorText: () => "",
+			setEditorText: () => {},
+		},
+	};
+	const pi = {
+		appendEntry(customType: string, data: unknown) {
+			appendSessionEntry({
+				type: "custom", id: `${prefix}-entry-${entries.length}`, parentId: leafId, customType, data,
+			});
+		},
+	};
+	const commandContext = {
+		async navigateTree(targetId: string) {
+			const target = manager.getEntry(targetId);
+			leafId = target?.message?.role === "user" ? target.parentId : targetId;
+			return { cancelled: false };
+		},
+	};
+	return { context, pi, manager, commandContext, appendSessionEntry };
+}
+
+async function runSessionlessWrite(
+	runtime: Awaited<ReturnType<typeof createRuntime>>,
+	process: Awaited<ReturnType<typeof sessionlessProcessFixture>>,
+	workspace: string,
+	file: string,
+	content: string,
+	prompt: string,
+): Promise<void> {
+	expect(await runtime.controller.prepareInput(prompt, { streaming: false })).toEqual({ action: "continue" });
+	await runtime.controller.beforeAgentStart();
+	const startEntryId = process.manager.getLeafId();
+	const userId = `${process.manager.getSessionId()}-user-${file}`;
+	process.appendSessionEntry({
+		type: "message", id: userId, parentId: startEntryId,
+		message: { role: "user", content: prompt },
+	});
+	await writeFile(join(workspace, file), content);
+	process.appendSessionEntry({
+		type: "message", id: `${process.manager.getSessionId()}-assistant-${file}`, parentId: userId,
+		message: { role: "assistant", content: [] },
+	});
+	await runtime.controller.agentSettled();
+}
 
 async function liveOperationFixture() {
 	const root = await mkdtemp(join(tmpdir(), "pi-undo-runtime-live-"));

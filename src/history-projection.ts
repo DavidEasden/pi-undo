@@ -15,17 +15,25 @@ export function asFileRedo(cp: CheckpointRecord): CheckpointRecord | undefined {
 /** 只投影原检查点已确认的非空子集。不能用游标里的路径补造写入版本。 */
 export function projectHistory(cp: CheckpointRecord, projection: HistoryProjection): CheckpointRecord {
 	const { paths, filesOnly } = projection;
-	if (projection.checkpointId !== cp.checkpointId || !cp.writeScope || !cp.changedPaths.length ||
-		!cp.writeVersions || (cp.review && !cp.reviewOptional)) throw new Error("游标引用的文件检查点无效");
-	const scope = paths && new Set(paths);
-	const writeVersions = scope ? cp.writeVersions.filter((v) => scope.has(v.path)) : cp.writeVersions;
-	const changedPaths = writeVersions.map((v) => v.path);
-	if (paths && (!paths.length || paths.length >= cp.changedPaths.length || canonicalJson(paths) !== canonicalJson(changedPaths))) {
-		throw new Error("部分撤销的范围超出检查点");
+	if (projection.checkpointId !== cp.checkpointId || (!filesOnly && paths === undefined) ||
+		(paths !== undefined && cp.review && !cp.reviewOptional)) {
+		throw new Error("游标引用的文件检查点无效");
 	}
 	const { checksum: _checksum, ...original } = cp;
+	if (paths === undefined) {
+		// 仅把完整检查点投影为保留当前对话的文件步骤，不改变原有文件范围或版本证明。
+		const payload = { ...original, ...(filesOnly ? { filesOnly } : {}) };
+		return { ...payload, checksum: checksum(canonicalJson(payload)) };
+	}
+	if (!cp.writeScope || !cp.changedPaths.length || !cp.writeVersions) throw new Error("游标引用的文件检查点无效");
+	const scope = new Set(paths);
+	const writeVersions = cp.writeVersions.filter((v) => scope.has(v.path));
+	const changedPaths = writeVersions.map((v) => v.path);
+	if (!paths.length || paths.length >= cp.changedPaths.length || canonicalJson(paths) !== canonicalJson(changedPaths)) {
+		throw new Error("部分撤销的范围超出检查点");
+	}
 	const payload = { ...original, changedPaths, writeVersions, ...(filesOnly ? { filesOnly } : {}),
-		...(scope ? { skippedConflicts: (cp.skippedConflicts ?? 0) + cp.changedPaths.length - changedPaths.length } : {}) };
+		skippedConflicts: (cp.skippedConflicts ?? 0) + cp.changedPaths.length - changedPaths.length };
 	return { ...payload, checksum: checksum(canonicalJson(payload)) };
 }
 

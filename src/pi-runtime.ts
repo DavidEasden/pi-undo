@@ -8,7 +8,7 @@ import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { fileTopology, FilesystemDiscovery } from "./filesystem-workspace.ts";
-import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot } from "./snapshot-backend.ts";
+import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot, sessionlessPrivateRoot } from "./snapshot-backend.ts";
 import { changesNeedFullCapture, prepareSettlementScope } from "./settlement-scope.ts";
 import { writeJsonAtomic } from "./atomic-fs.ts";
 
@@ -27,12 +27,13 @@ import {
 } from "./controller.ts";
 import { finalizeDurablePack, hasDurablePack, loadDurablePack } from "./durable-pack.ts";
 import { canonicalJson, checksum, sameWorkspaceSnapshot } from "./encoding.ts";
+import { projectHistory } from "./history-projection.ts";
 import {
 	applyResolvedAfter, entryParent, findLastIndex, findUserEntryAfter, historyView, isRecord, logicalLeafAt,
 	physicalBranch, rebuildControllerState, resolveTreeTarget, sameIdentity, sessionNavigationEntry, sessionStateFor, sourceFor,
 } from "./session-history.ts";
 import { JournalStore, finalizeCursorMarker, inspectCursorMarkers, type PendingJournal } from "./journal.ts";
-import type { ManifestId, PathVersion, SessionFileIdentity, SnapshotManifest } from "./model.ts";
+import type { CheckpointRecord, ManifestId, PathVersion, SessionFileIdentity, SnapshotManifest } from "./model.ts";
 import {
 	cleanupPackedMutations,
 	materializePackedMutationJournal,
@@ -46,6 +47,7 @@ import { assertNoSymlinkParents, pathSetsOverlap } from "./path-safety.ts";
 import { RestoreEngine } from "./restore-engine.ts";
 import { emptyScopeTopology, RootDiscovery, type RootTopology } from "./root-discovery.ts";
 import { DurableCursorWriter } from "./session-state.ts";
+import { SessionlessSession } from "./sessionless-session.ts";
 import { prospectiveCanonicalPath, isWithin, SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
 import { storageUsage, type StorageAction } from "./storage-maintenance.ts";
@@ -78,18 +80,33 @@ export function createPiUndoRuntime(context: ExtensionContext, pi: ExtensionAPI,
 async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionAPI, options: PiUndoRecoveryOptions) {
 	const manager = context.sessionManager;
 	const reporter = new StatusReporter(context);
-	const sessionState = sessionStateFor(manager);
 	const sessionFile = manager.getSessionFile();
-	const persistentIdentity = await sessionState.getSessionIdentity();
-	const sessionIdentityForRoot = persistentIdentity ?? volatileSessionIdentity(manager, context.cwd);
-	const privateRoot = await sessionPrivateRoot(sessionFile,
-		sessionFile === undefined ? getAgentDir() : manager.getSessionDir(), context.cwd, sessionIdentityForRoot);
-	const sessionIdentity = persistentIdentity ?? volatileSessionIdentity(manager, context.cwd, privateRoot);
+	let session: ReadonlySessionManager = manager;
+	let sessionless: SessionlessSession | undefined;
+	let liveEntryIds: ReadonlySet<string> | undefined;
+	let privateRoot: string;
+	let sessionIdentity: SessionFileIdentity;
+	if (sessionFile === undefined) {
+		privateRoot = await sessionlessPrivateRoot(getAgentDir(), context.cwd);
+		sessionless = await SessionlessSession.open(privateRoot, context.cwd, manager);
+		session = sessionless as unknown as ReadonlySessionManager;
+		liveEntryIds = sessionless.realEntryIds();
+		const identity = await sessionStateFor(session).getSessionIdentity();
+		if (identity === null) throw new Error("无会话私有历史身份不可用");
+		sessionIdentity = identity;
+	} else {
+		const persistentSession = sessionStateFor(manager);
+		const persistentIdentity = await persistentSession.getSessionIdentity();
+		const identityForRoot = persistentIdentity ?? volatileSessionIdentity(manager, context.cwd);
+		privateRoot = await sessionPrivateRoot(sessionFile, manager.getSessionDir(), context.cwd, identityForRoot);
+		sessionIdentity = persistentIdentity ?? volatileSessionIdentity(manager, context.cwd);
+	}
+	const sessionState = sessionStateFor(session);
 	const manualSessionBound = async () => {
 		const current = await sessionState.getSessionIdentity();
 		return current !== null && sameIdentity(current, sessionIdentity);
 	};
-	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, manager.getEntries());
+	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries());
 	const recoveryDeadline = options.recoverForeignSessions ? options.lockDeadline?.() ?? Date.now() + COMMAND_LOCK_WAIT_MS : undefined;
 	const workspaceRegistryDir = await externalWorkspaceRegistryDirectory(
 		options.workspaceRegistryDir ?? join(getAgentDir(), "pi-undo-workspaces-v1"), context.cwd,
@@ -217,7 +234,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		verifyOnlyAfterMutations: true,
 		sessionIdentity,
 		workspaceIdentity: initialTopology.workspaceIdentity,
-		getLogicalLeafId: () => sessionStateFor(manager).getLogicalLeafId(),
+		getLogicalLeafId: () => sessionStateFor(session).getLogicalLeafId(),
 		ownedPaths,
 		loadPending: async () => {
 			const relevant: PendingJournal[] = [];
@@ -235,7 +252,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			preserveStaleTransaction: async (pending: PendingJournal) => {
 				const owner = await recordedSnapshotBackend(privateRoot, pending.descriptor.sessionIdentity) ?? "git";
 				recoveryBackups.push(await preserveStaleTransaction(pending, journal, async () => {
-					await persistRecoveryBoundary(privateRoot, sessionIdentity, manager.getEntries().at(-1)?.id ?? null);
+					await persistRecoveryBoundary(privateRoot, sessionIdentity, session.getEntries().at(-1)?.id ?? null);
 				}, owner === "files" && process.platform !== "win32"));
 				preservedCurrent = true;
 			},
@@ -510,7 +527,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		isAgentIdle: () => context.isIdle(),
 		abortAgent: async () => { context.abort(); },
 		waitForIdle: async (deadlineMs) => waitForIdle(commandContext, deadlineMs),
-		getLogicalLeafId: () => sessionStateFor(manager).getLogicalLeafId(),
+		getLogicalLeafId: () => sessionStateFor(session).getLogicalLeafId(),
 		ownedPaths,
 		acquireCommandLock: async (paths) => {
 			const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
@@ -539,11 +556,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return run;
 		},
 		requiresToolProof: () => proofEnabled,
-		getPhysicalLeafId: () => manager.getLeafId(),
+		getPhysicalLeafId: () => session.getLeafId(),
 		archivedCheckpoints: () => {
-			const branch = physicalBranch(manager, manager.getLeafId());
+			const branch = physicalBranch(session, session.getLeafId());
 			const boundary = findLastIndex(branch, (e) => e.type === "custom" && e.customType === "pi-undo:barrier");
-			return boundary < 0 ? [] : sessionStateFor(manager, branch[boundary]!.id as string).getCheckpoints(sessionIdentity);
+			return boundary < 0 ? [] : sessionStateFor(session, branch[boundary]!.id as string).getCheckpoints(sessionIdentity);
 		},
 		reviewOpaque: async (before, run) => {
 			const after = await capture();
@@ -673,46 +690,70 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (changesFiles && !ownership.hasClaim()) await ownership.claim(deadlineMs);
 			return ownership.acquireTreeFence(changesFiles, deadlineMs);
 		},
-		findUserEntryAfter: (startEntryId) => findUserEntryAfter(manager, startEntryId),
+		findUserEntryAfter: (startEntryId) => findUserEntryAfter(session, startEntryId),
 		resolveSessionTarget: (action, checkpoint) => action === "undo"
-			? logicalLeafAt(manager, entryParent(manager, checkpoint.userEntryId))
+			? logicalLeafAt(session, entryParent(session, checkpoint.userEntryId))
 			: checkpoint.endLeafId,
 		navigateSession: async (action, checkpoint) => {
 			if (commandContext === undefined) throw new Error("command context 不可用");
 			const targetId = action === "undo" ? checkpoint.userEntryId : checkpoint.endLeafId;
+			if (sessionless && manager.getEntry(targetId) === undefined) throw new Error("无会话历史条目不可导航");
 			internalNavigation = true;
 			try {
 				const result = await commandContext.navigateTree(targetId, { summarize: false });
-				return { cancelled: result.cancelled, logicalLeafId: sessionStateFor(manager).getLogicalLeafId() };
+				return { cancelled: result.cancelled, logicalLeafId: sessionStateFor(session).getLogicalLeafId() };
 			} finally {
 				internalNavigation = false;
 			}
 		},
 		restoreSessionLeaf: async (logicalLeafId) => {
 			if (commandContext === undefined) return false;
-			const targetId = sessionNavigationEntry(manager, logicalLeafId);
+			let targetId = sessionNavigationEntry(session, logicalLeafId);
+			if (sessionless && (targetId === undefined || manager.getEntry(targetId) === undefined)) {
+				if (sessionStateFor(session).getLogicalLeafId() === logicalLeafId) return true;
+				targetId = undefined;
+				for (const value of session.getEntries()) {
+					if (!isRecord(value) || typeof value.id !== "string" || manager.getEntry(value.id) === undefined) continue;
+					if (sessionStateFor(session, value.id).getLogicalLeafId() === logicalLeafId) {
+						targetId = value.id;
+						break;
+					}
+				}
+			}
 			if (targetId === undefined) return false;
+			if (sessionless && manager.getEntry(targetId) === undefined) return false;
 			internalNavigation = true;
 			try {
 				const result = await commandContext.navigateTree(targetId, { summarize: false });
-				return !result.cancelled && sessionStateFor(manager).getLogicalLeafId() === logicalLeafId;
+				return !result.cancelled && sessionStateFor(session).getLogicalLeafId() === logicalLeafId;
 			} finally {
 				internalNavigation = false;
 			}
 		},
 		resolveTreeTarget: async (targetEntryId) =>
-			resolveTreeTarget(historyView(manager, sessionIdentity, historyBoundary).source, sessionIdentity, targetEntryId, resolvedAfter),
+			resolveTreeTarget(historyView(session, sessionIdentity, historyBoundary).source, sessionIdentity, targetEntryId, resolvedAfter),
 		appendControl: async (customType, data) => {
-			const id = await appendControlEntry(pi, manager, customType,
+			if (sessionless) await sessionless.flush();
+			const id = await appendControlEntry(pi, session, customType,
 				backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: backend } : data);
+			if (sessionless) await sessionless.flush();
 			// 只在检查点已发布后保存旁置证据；私有缓存缺失时不得凭目录名称推断来源。
 			if (id && customType === "pi-undo:checkpoint" && isRecord(data) && typeof data.checkpointId === "string") {
 				await writes.saveSibling(data.checkpointId).catch(rethrowOperationFailure);
 			}
 			return id;
 		},
-		appendCursor: async (cursor) => cursorWriter.appendCursor(cursor, pi, sourceFor(manager),
-			manager.getSessionFile() === undefined ? sessionIdentity.path : undefined),
+		appendCursor: async (cursor) => {
+			if (!sessionless) return cursorWriter.appendCursor(cursor, pi, sourceFor(manager));
+			const appender = {
+				appendEntry: async (customType: string, data?: unknown) => {
+					await sessionless!.flush();
+					pi.appendEntry(customType, data);
+					await sessionless!.flush();
+				},
+			};
+			return cursorWriter.appendCursor(cursor, appender, sourceFor(session));
+		},
 		capture,
 		captureSessionOnly,
 		captureBaseline,
@@ -869,18 +910,33 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	try {
 		startupRecovery = await recoverWithLock(recoveryDeadline);
 		historyBoundary = await loadRecoveryBoundary(privateRoot, sessionIdentity);
-		const view = historyView(manager, sessionIdentity, historyBoundary);
+		const view = historyView(session, sessionIdentity, historyBoundary);
 		const rebuilt = view.incomplete ? { undoStack: [], redoStack: [], historyPaused: true } : rebuildControllerState(view.source, sessionIdentity);
-		const pending = [...(rebuilt.undoStack ?? []), ...(rebuilt.redoStack ?? []).map((entry) => entry.checkpoint)]
+		const projectRuntime = (checkpoint: CheckpointRecord): CheckpointRecord => {
+			if (!sessionless || checkpoint.filesOnly || liveEntryIds === undefined) return checkpoint;
+			if (liveEntryIds.has(checkpoint.startEntryId) && liveEntryIds.has(checkpoint.userEntryId) && liveEntryIds.has(checkpoint.endLeafId)) {
+				return checkpoint;
+			}
+			return projectHistory(checkpoint, { checkpointId: checkpoint.checkpointId, filesOnly: true });
+		};
+		const restored = {
+			...rebuilt,
+			...(rebuilt.undoStack === undefined ? {} : { undoStack: rebuilt.undoStack.map(projectRuntime) }),
+			...(rebuilt.redoStack === undefined ? {} : { redoStack: rebuilt.redoStack.map((entry) => ({
+				...entry, checkpoint: projectRuntime(entry.checkpoint),
+			})) }),
+		};
+		const pending = [...(restored.undoStack ?? []), ...(restored.redoStack ?? []).map((entry) => entry.checkpoint)]
 			.filter((checkpoint) => isCheckpointAfterPending(checkpoint));
 		for (const checkpoint of pending) {
 			const id = await afterIndex.load(checkpoint);
 			if (id !== undefined) resolvedAfter.set(checkpoint.checkpointId, id);
 		}
+		if (sessionless) await sessionless.activateLive();
 		controller = new UndoControllerImpl(dependencies, {
-			...rebuilt,
-			undoStack: rebuilt.undoStack?.map((checkpoint) => applyResolvedAfter(checkpoint, resolvedAfter)),
-			redoStack: rebuilt.redoStack?.map((entry) => ({ ...entry, checkpoint: applyResolvedAfter(entry.checkpoint, resolvedAfter) })),
+			...restored,
+			undoStack: restored.undoStack?.map((checkpoint) => applyResolvedAfter(checkpoint, resolvedAfter)),
+			redoStack: restored.redoStack?.map((entry) => ({ ...entry, checkpoint: applyResolvedAfter(entry.checkpoint, resolvedAfter) })),
 			resolvedAfter,
 			locked: startupRecovery.kind === "locked",
 			recoveryReason: startupRecovery.kind === "locked" ? startupRecovery.reason : undefined,
@@ -945,6 +1001,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				await activeController.dispose();
 				await writes.dispose();
 				await finalizationQueue;
+				if (sessionless) await sessionless.flush();
 				if (isUnconfirmedExit(finalizationFailure)) throw finalizationFailure;
 				clean = !activeController.history().locked && (await journal.loadPending()).length === 0;
 				closeDeadline = lockDeadline?.();
@@ -961,8 +1018,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		normalizeTreeEvent(event: { newLeafId: string | null; summaryEntry?: { parentId: string | null } }) {
 			return {
-				newLeafId: logicalLeafAt(manager, event.newLeafId),
-				navigationTargetLeafId: logicalLeafAt(manager,
+				newLeafId: logicalLeafAt(session, event.newLeafId),
+				navigationTargetLeafId: logicalLeafAt(session,
 					event.summaryEntry === undefined ? event.newLeafId : event.summaryEntry.parentId),
 			};
 		},
@@ -1000,7 +1057,7 @@ function fold(path: string): string {
 	return path.normalize("NFC").toUpperCase().normalize("NFC");
 }
 
-function volatileSessionIdentity(manager: ReadonlySessionManager, cwd: string, privateRoot?: string): SessionFileIdentity {
+function volatileSessionIdentity(manager: ReadonlySessionManager, cwd: string): SessionFileIdentity {
 	const header = manager.getHeader() as unknown;
 	const record = isRecord(header) ? header : {};
 	const content = {
@@ -1008,10 +1065,10 @@ function volatileSessionIdentity(manager: ReadonlySessionManager, cwd: string, p
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : "volatile",
 		cwd: typeof record.cwd === "string" ? record.cwd : cwd,
 	};
-	const sessionFile = manager.getSessionFile();
-	const path = sessionFile ?? join(privateRoot ?? join(getAgentDir(), ".pi-undo"),
-		"volatile-sessions", checksum(canonicalJson(content)) + ".jsonl");
-	return { path: resolve(path), headerChecksum: checksum(canonicalJson(content)) };
+	return {
+		path: resolve(manager.getSessionFile() ?? join(manager.getSessionDir(), `.pi-undo/volatile-${manager.getSessionId()}.jsonl`)),
+		headerChecksum: checksum(canonicalJson(content)),
+	};
 }
 
 /** 只限时等待已经存在的后台任务；这里绝不启动取锁或事务，超时后不会有迟到的写入。 */

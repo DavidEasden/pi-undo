@@ -1,4 +1,4 @@
-import { appendFile, lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, lstat, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 import { fsyncDirectory, fsyncFile } from "./atomic-fs.ts";
@@ -202,48 +202,27 @@ export class DurableCursorWriter {
 		state: CursorState,
 		pi: CursorEntryAppender,
 		session: SessionEntrySource,
-		volatileSessionFile?: string,
 	): Promise<DurableCursorResult> {
 		assertCursor(state);
 		const sessionFile = session.getSessionFile();
-		const virtual = sessionFile === undefined && volatileSessionFile !== undefined;
-		if (sessionFile === undefined && !virtual) {
+		if (sessionFile === undefined || !await isRegularFile(sessionFile)) {
 			return { kind: "volatile", reason: "session_file_unavailable" };
 		}
-		const durableFile = sessionFile ?? volatileSessionFile!;
-		if (virtual) {
-			if (resolve(durableFile) !== resolve(state.sessionIdentity.path)) {
-				return { kind: "recovery_required", reason: "session_identity_mismatch" };
-			}
-			try { await ensureVirtualCursorFile(durableFile); }
-			catch { return { kind: "recovery_required", reason: "append_ambiguous" }; }
-		} else {
-			if (!await isRegularFile(durableFile)) return { kind: "volatile", reason: "session_file_unavailable" };
-			if (!await sessionIdentityMatches(durableFile, state.sessionIdentity)) {
-				return { kind: "recovery_required", reason: "session_identity_mismatch" };
-			}
+		if (!await sessionIdentityMatches(sessionFile, state.sessionIdentity)) {
+			return { kind: "recovery_required", reason: "session_identity_mismatch" };
 		}
 		try {
 			await pi.appendEntry("pi-undo:cursor", state);
 		} catch {
-			const inspection = await inspectCursorState(durableFile, state);
+			const inspection = await inspectCursorState(sessionFile, state);
 			return inspection.kind === "match"
-				? this.finishDurable(durableFile, state, session, inspection.needsTrailingNewline, virtual)
+				? this.finishDurable(sessionFile, state, session, inspection.needsTrailingNewline)
 				: { kind: "recovery_required", reason: "append_ambiguous" };
 		}
-		if (virtual) {
-			try { await persistVirtualCursor(durableFile, state, session); }
-			catch {
-				const inspection = await inspectCursorState(durableFile, state);
-				return inspection.kind === "match"
-					? this.finishDurable(durableFile, state, session, inspection.needsTrailingNewline, true)
-					: { kind: "recovery_required", reason: "append_ambiguous" };
-			}
-		}
-		const inspection = await inspectCursorState(durableFile, state);
+		const inspection = await inspectCursorState(sessionFile, state);
 		if (inspection.kind === "conflict") return { kind: "recovery_required", reason: "cursor_conflict" };
 		if (inspection.kind === "absent") return { kind: "recovery_required", reason: "cursor_missing" };
-		return this.finishDurable(durableFile, state, session, inspection.needsTrailingNewline, virtual);
+		return this.finishDurable(sessionFile, state, session, inspection.needsTrailingNewline);
 	}
 
 	private async finishDurable(
@@ -251,14 +230,13 @@ export class DurableCursorWriter {
 		state: CursorState,
 		session: SessionEntrySource,
 		needsTrailingNewline: boolean,
-		virtual = false,
 	): Promise<DurableCursorResult> {
 		if (needsTrailingNewline) {
 			await appendFile(sessionFile, "\n");
 		}
 		await fsyncFile(sessionFile);
 		await fsyncDirectory(dirname(sessionFile));
-		if (!virtual && !await sessionIdentityMatches(sessionFile, state.sessionIdentity)) {
+		if (!await sessionIdentityMatches(sessionFile, state.sessionIdentity)) {
 			return { kind: "recovery_required", reason: "session_identity_mismatch" };
 		}
 		const verification = await inspectCursorState(sessionFile, state);
@@ -268,27 +246,6 @@ export class DurableCursorWriter {
 		if (branch === "conflict") return { kind: "recovery_required", reason: "cursor_conflict" };
 		return { kind: "durable", logicalLeafId: new SessionState(session).getLogicalLeafId() };
 	}
-}
-
-async function ensureVirtualCursorFile(file: string): Promise<void> {
-	await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-	try {
-		const metadata = await lstat(file);
-		if (!metadata.isFile() || metadata.isSymbolicLink()) throw new Error("虚拟 cursor 文件无效");
-	} catch (error) {
-		if (!hasErrorCode(error, "ENOENT")) throw error;
-		await writeFile(file, "", { flag: "wx", mode: 0o600 });
-	}
-}
-
-async function persistVirtualCursor(file: string, state: CursorState, session: SessionEntrySource): Promise<void> {
-	const leafId = session.getLeafId();
-	const entry = leafId === null ? undefined : session.getEntries().find((value) => isRecord(value) && value.id === leafId);
-	if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "pi-undo:cursor" ||
-		canonicalJson(entry.data) !== canonicalJson(state)) {
-		throw new Error("虚拟 cursor 不在 session leaf");
-	}
-	await appendFile(file, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 type CursorInspection =

@@ -259,26 +259,6 @@ describe("DurableCursorWriter", () => {
 		await expect(readFile(sessionFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
-	it("无持久 session 时可将 cursor 持久化到私有旁置文件", async () => {
-		const root = await temporaryRoot("pi-undo-sessionless-");
-		const sessionFile = join(root, "volatile.jsonl");
-		const state = cursor(sessionFile, { toLogicalLeaf: "assistant-1" });
-		const session = new FakeSession([
-			{ type: "message", id: "assistant-1", parentId: null, message: { role: "assistant" } },
-		], "assistant-1");
-		const result = await new DurableCursorWriter().appendCursor(state, {
-			appendEntry: (customType, data) => {
-				session.entries.push({ type: "custom", id: "cursor-1", parentId: "assistant-1", customType, data });
-				session.leafId = "cursor-1";
-			},
-		}, session, sessionFile);
-
-		expect(result).toEqual({ kind: "durable", logicalLeafId: "assistant-1" });
-		expect(JSON.parse((await readFile(sessionFile, "utf8")).trim())).toMatchObject({
-			type: "custom", id: "cursor-1", customType: "pi-undo:cursor", data: state,
-		});
-	});
-
 	it("完整无 LF cursor marker 补 LF、fsync 后才返回 durable", async () => {
 		const root = await temporaryRoot("pi-undo-session-");
 		const sessionFile = join(root, "session.jsonl");

@@ -38,7 +38,7 @@ pi-undo 无需改动源码即可在 Pi 1.9.0 上运行。1.7.0 → 1.9.0 期间�
 
 ## 边界说明
 
-- 当时的 `--no-session` 验证提示 `recovery required: 私有 store 不能位于 workspace 内`，这是旧版 fail-closed 结果；当前版本已改为工作区外私有存储，但无会话对话历史仍只保留在当前 Pi 进程中。
+- 当时的 `--no-session` 验证提示 `recovery required: 私有 store 不能位于 workspace 内`，这是旧版 fail-closed 结果；当前版本已改为工作区外私有存储并支持跨重启的撤销/重做历史，但无会话对话本身仍不保存，重启前轮次只更新文件。
 - 正常会话（`--session-dir` 或默认会话目录）下状态为 `ready undo:0 redo:0`，命令注册与事件绑定均正常。
 
 ## 剩余限制

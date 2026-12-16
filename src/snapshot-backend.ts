@@ -33,18 +33,22 @@ export async function recordedSnapshotBackend(privateRoot: string, identity: Ses
 	}
 }
 
+/** 无会话模式没有会话目录，必须选一个工作区外的私有 store。 */
+export async function sessionlessPrivateRoot(sessionDir: string, workspace: string): Promise<string> {
+	const configured = join(sessionDir, ".pi-undo");
+	const root = await realpath(workspace);
+	const candidate = await prospectiveCanonicalPath(configured);
+	if (!isWithin(root, candidate)) return configured;
+	const sibling = join(dirname(root), ".pi-undo-sessions");
+	if (!isWithin(root, await prospectiveCanonicalPath(sibling))) return sibling;
+	throw new Error("无法在 workspace 外选择无会话私有 store");
+}
+
 /** Pi 1.8 重开会话时 getSessionDir() 指向新会话目录，不一定是当前文件所属目录。 */
 export async function sessionPrivateRoot(sessionFile: string | undefined, sessionDir: string, workspace: string,
 	identity: SessionFileIdentity): Promise<string> {
+	if (!sessionFile) return sessionlessPrivateRoot(sessionDir, workspace);
 	const configured = join(sessionDir, ".pi-undo");
-	if (!sessionFile) {
-		const root = await realpath(workspace);
-		const candidate = await prospectiveCanonicalPath(configured);
-		if (!isWithin(root, candidate)) return configured;
-		const sibling = join(dirname(root), ".pi-undo-sessions");
-		if (!isWithin(root, await prospectiveCanonicalPath(sibling))) return sibling;
-		throw new Error("无法在 workspace 外选择无会话私有 store");
-	}
 	const sibling = join(dirname(sessionFile), ".pi-undo");
 	if (sibling === configured) return configured;
 	const root = await realpath(workspace), adjacent = await prospectiveCanonicalPath(sibling);
