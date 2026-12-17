@@ -1,0 +1,150 @@
+import { lstat, mkdir, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { gzip, gunzip } from "node:zlib";
+
+import { fsyncDirectory, stageJsonReplacement, writeContentAddressed } from "./atomic-fs.ts";
+import { canonicalJson, checksum } from "./encoding.ts";
+import type { SnapshotManifest } from "./model.ts";
+import { checkOperation } from "./operation-context.ts";
+import { checkDirectory, regularFile, recheckFile } from "./storage-maintenance.ts";
+
+const zip = promisify(gzip), unzip = promisify(gunzip);
+export const PROOF_DIRECTORY = "ignored-v1";
+export const MIN_PROOF_BYTES = 8 * 1024;
+const MAX_EXPANDED_BYTES = 256 * 1024 * 1024;
+const FORMAT = "pi-undo:compact-v1";
+
+interface ProofReference { gzip: string; bytes: number }
+export interface ProofStamp { id: string; digest: string }
+
+/** 仅改变磁盘表示。逻辑清单仍含全部路径，沿用原 manifestId、ignoreClosure 和校验流程。 */
+async function proofDirectory(directory: string, create: boolean) {
+	const base = await realpath(dirname(dirname(directory)));
+	const store = join(base, "stores", basename(directory));
+	await checkDirectory(store);
+	const path = join(store, PROOF_DIRECTORY);
+	if (create) {
+		await mkdir(path, { mode: 0o700 }).catch((e) => { if (e.code !== "EEXIST") throw e; });
+		await fsyncDirectory(store);
+	}
+	return path;
+}
+
+async function readProof(dir: string, id: string) {
+	const path = join(dir, id + ".gz");
+	const stat = await regularFile(path);
+	if (stat.size > BigInt(MAX_EXPANDED_BYTES + 1024 * 1024)) throw new Error("忽略路径对象过大");
+	return readFile(path);
+}
+
+async function expand(packed: Buffer, ref: ProofReference) {
+	const raw = await unzip(packed, { maxOutputLength: ref.bytes });
+	if (raw.length !== ref.bytes || checksum(raw) !== ref.gzip) throw new Error("忽略路径对象摘要不匹配");
+	return raw;
+}
+
+/** 只读热缓存也要核对磁盘上的依赖，不能用内存清单掩盖共享对象的丢失或损坏。 */
+export async function verifyProofStamps(directory: string, stamps: readonly ProofStamp[]) {
+	const dir = await proofDirectory(directory, false);
+	await checkDirectory(dir);
+	for (const stamp of stamps) {
+		checkOperation();
+		if (checksum(await readProof(dir, stamp.id)) !== stamp.digest) throw new Error("忽略路径对象已变化");
+	}
+}
+
+export async function decodeManifest(directory: string, bytes: Buffer) {
+	const value = JSON.parse(bytes.toString("utf8"));
+	if (value?.format !== FORMAT) return { value, stamps: undefined };
+	const manifest = value.manifest;
+	if (!Array.isArray(manifest?.roots)) throw new Error("压缩清单无效");
+	const dir = await proofDirectory(directory, false);
+	await checkDirectory(dir);
+	const stamps: ProofStamp[] = [];
+	let remaining = MAX_EXPANDED_BYTES;
+	for (const root of manifest.roots) {
+		const ref = root.ignoredPresentPaths;
+		if (Array.isArray(ref)) continue;
+		checkOperation();
+		if (typeof ref?.gzip !== "string" || !/^[a-f0-9]{64}$/.test(ref.gzip) ||
+			!Number.isSafeInteger(ref.bytes) || ref.bytes < MIN_PROOF_BYTES || ref.bytes > remaining) {
+			throw new Error("忽略路径引用无效");
+		}
+		remaining -= ref.bytes;
+		const packed = await readProof(dir, ref.gzip);
+		root.ignoredPresentPaths = JSON.parse((await expand(packed, ref)).toString("utf8"));
+		stamps.push({ id: ref.gzip, digest: checksum(packed) });
+	}
+	if (!stamps.length) throw new Error("压缩清单缺少路径引用");
+	return { value: manifest, stamps };
+}
+
+/** 预演只累加首次出现且尚未发布的压缩对象。摘要针对原始路径列表，不绑定 zlib 版本。 */
+export async function encodeManifest(directory: string, manifest: SnapshotManifest, preview?: Set<string>) {
+	let dir: string | undefined, additionalBytes = 0, remaining = MAX_EXPANDED_BYTES;
+	const roots = [], stamps: ProofStamp[] = [];
+	for (const root of manifest.roots) {
+		const paths = root.ignoredPresentPaths;
+		const raw = paths.length ? Buffer.from(JSON.stringify(paths)) : undefined;
+		if (!raw || raw.length < MIN_PROOF_BYTES || raw.length > remaining) { roots.push(root); continue; }
+		checkOperation();
+		remaining -= raw.length;
+		const ref = { gzip: checksum(raw), bytes: raw.length };
+		roots.push({ ...root, ignoredPresentPaths: ref });
+		if (!dir) {
+			dir = await proofDirectory(directory, !preview);
+			const exists = await lstat(dir).catch((e) => { if (e.code !== "ENOENT") throw e; });
+			if (exists) await checkDirectory(dir);
+		}
+		const file = join(dir, ref.gzip + ".gz");
+		if (preview?.has(file)) continue;
+		let packed = await readProof(dir, ref.gzip).catch((e) => { if (e.code !== "ENOENT") throw e; });
+		if (packed) {
+			await expand(packed, ref);
+		} else {
+			packed = await zip(raw, { level: 1 });
+			additionalBytes += packed.length;
+			checkOperation();
+			if (!preview) await writeContentAddressed(file, packed, 0o600, { deferDirectorySync: true });
+		}
+		preview?.add(file);
+		stamps.push({ id: ref.gzip, digest: checksum(packed) });
+	}
+	if (dir && !preview) await fsyncDirectory(dir);
+	const value = dir ? { format: FORMAT, manifest: { ...manifest, roots } } : manifest;
+	return { bytes: Buffer.from(canonicalJson(value)), stamps: dir ? stamps : undefined, additionalBytes };
+}
+
+/** 按清单原子迁移；只替换已逐项核对逻辑内容且依赖已刷盘的文件。中断后可从剩余旧清单继续。 */
+export async function compactManifest(path: string, validate: (value: unknown) => SnapshotManifest | undefined, preview?: Set<string>) {
+	const stat = await regularFile(path);
+	if (stat.nlink !== 1n || stat.size < BigInt(MIN_PROOF_BYTES)) return;
+	const directory = dirname(dirname(path));
+	const original = await readFile(path);
+	const value = JSON.parse(original.toString("utf8"));
+	if (value?.format === FORMAT) return;
+	const manifest = validate(value);
+	if (!manifest) return;
+	const encoded = await encodeManifest(directory, manifest, preview);
+	if (!encoded.stamps) return;
+	if (!preview) {
+		const roundtrip = await decodeManifest(directory, encoded.bytes);
+		if (!isDeepStrictEqual(roundtrip.value, manifest)) throw new Error("迁移前后清单不一致");
+		checkOperation();
+		// 迁移中断留下的临时名字不能混入 manifests，否则重启后会被当成未完成的快照发布。
+		const staging = join(directory, PROOF_DIRECTORY);
+		const tmp = await stageJsonReplacement(join(staging, basename(path)), JSON.parse(encoded.bytes.toString("utf8")), 0o600);
+		try {
+			await recheckFile(path, stat);
+			checkOperation();
+			await rename(tmp, path);
+		} catch (e) {
+			await unlink(tmp).catch(() => {});
+			throw e;
+		}
+		await fsyncDirectory(dirname(path));
+		await fsyncDirectory(staging);
+	}
+	return original.length - encoded.bytes.length - encoded.additionalBytes;
+}

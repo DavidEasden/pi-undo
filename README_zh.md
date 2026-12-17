@@ -46,12 +46,14 @@ PI_UNDO_SNAPSHOT_BACKEND=files pi
 | `/redo` | 重做最近一次撤销。中间只有聊天或只读请求时，只恢复文件。 |
 | `/diff`、`/diff N` | 查看最近一轮或倒数第 N 轮保存的差异。 |
 | `/undo-checkpoint` | 查看并确认本轮需要手动归属的文件。 |
-| `/undo-cancel` | 请求安全停止正在进行的撤销或重做。 |
+| `/undo-cancel` | 请求安全停止正在进行的撤销、重做或存储维护。 |
 | `/undo-tree <节点 ID>` | 只切换对话、保留当前文件，随后建立新的历史边界。 |
 | `/undo-reclaim <相对目录>` | 窗口正常关闭后收回子工作区。 |
 | `/undo-recover` | 当前轮次结算后重新核验未完成事务并重建历史。 |
 | `/undo-storage` | 统计当前会话目录中两种后端的存储用量。 |
-| `/undo-gc --dry-run`、`/undo-gc` | 预估或清理当前工作区和后端的无引用对象及叶子缓存。 |
+| `/undo-gc --dry-run`、`/undo-gc` | 预估或清理当前工作区和后端的无引用对象、叶子缓存及过期 Git 临时文件。 |
+| `/undo-gc --compact [--dry-run]` | 只压缩旧清单，不改快照 ID。加 `--dry-run` 可先预估节省量。 |
+| `/undo-gc --temp [--dry-run]` | 只处理当前工作区私有 Git 库中的过期临时文件。 |
 
 Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的文件。无法证明可以安全合并时，默认返回 `write_conflict`，文件和对话都不动。
 
@@ -73,7 +75,9 @@ Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的�
 - `history_paused` 表示历史边界已中断，下一轮成功后从新起点记录。
 - `recovery_required` 表示事务需要核验。请保留工作区和会话备份，等当前轮次结束后运行 `/undo-recover`。直接删除 `.pi-undo` 可能丢失唯一的恢复副本。
 
-历史存储不设容量上限。手动清理不是必须的，建议先运行 `/undo-gc --dry-run`。清理会保留全部已发布清单及其引用、事务、恢复备份和 Git pack，因此历史很长时可回收空间可能较小。
+两种后端都会在同一快照库内压缩并共享较大的忽略路径列表，旧清单仍可直接读取。**写入新快照或压缩历史前，请先升级共用该库的所有窗口**，旧版无法读取新压缩格式。要缩小已有工作区的存储，先运行 `/undo-gc --compact --dry-run`，再运行 `/undo-gc --compact`。每份清单单独原子替换，中断后可重跑续接。
+
+历史存储不设容量上限。空闲维护可自动回收至少 7 天未修改的私有 Git 临时文件，不会删除普通快照。手动清理可先用 `/undo-gc --dry-run` 预演，保留已发布清单及其引用、事务、恢复备份和正式 Git pack。
 
 ## 配置
 
@@ -85,7 +89,7 @@ Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的�
 | `PI_UNDO_BASH_REVIEW=1` | Bash 改动改为提示确认，不自动确认可核验输出。 |
 | `PI_UNDO_TOOL_WAIT_MS` | 等待工具写入锁的最长时间（默认 60 秒）。 |
 | `PI_UNDO_GIT_TIMEOUT_MS` | 单次 Git 调用的超时时间。 |
-| `PI_UNDO_OPERATION_TIMEOUT_MS` | 捕获、撤销和重做操作的超时时间（默认 300 秒）。 |
+| `PI_UNDO_OPERATION_TIMEOUT_MS` | 操作超时时间（默认 300 秒；完整清理、清单压缩及其预演默认 3,600 秒）。 |
 | `PI_UNDO_TRUSTED_READ_ONLY_TOOLS` | 已核实只读、无需写锁的自定义工具名称列表，逗号分隔。 |
 | `PI_UNDO_DELEGATE_TOOLS` | 只调度独立启用 pi-undo 的 SDK 会话的自定义工具名称列表，逗号分隔。 |
 | `PI_UNDO_OBSERVED_DELEGATE_TOOLS` | 信任会通过子进程直接改当前工作区的子代理调度器；调用期间会独占当前工作区写入。 |

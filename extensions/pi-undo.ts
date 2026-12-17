@@ -20,7 +20,7 @@ import { LocalToolDispatch } from "../src/local-tool-dispatch.ts";
 import { toolPolicy } from "../src/tool-policy.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "../src/workspace-lock.ts";
 import type { ToolScope } from "../src/workspace-ownership.ts";
-import type { StorageAction } from "../src/storage-maintenance.ts";
+import type { StorageAction, StorageMode } from "../src/storage-maintenance.ts";
 
 export interface PiUndoRuntime {
 	readonly controller: UndoController;
@@ -37,7 +37,7 @@ export interface PiUndoRuntime {
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
 	readonly recoveryBackups?: readonly string[];
 	reclaim?(path: string): Promise<void>;
-	storage?(action: StorageAction): Promise<string>;
+	storage?(action: StorageAction, mode?: StorageMode, signal?: AbortSignal): Promise<string>;
 	readonly preservedCurrent?: boolean;
 	setCommandContext?(context: ExtensionCommandContext | undefined): void;
 	isInternalNavigation?(): boolean;
@@ -81,6 +81,13 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		let acceptedReplay: DeferredPrompt | undefined;
 		let activeCommands = new Set<symbol>();
 		let activeAction: "undo" | "redo" | "undo-checkpoint" | "storage" | undefined;
+		let storageTask: { abort: AbortController; result: Promise<string> } | undefined;
+		const stopStorage = async () => {
+			const task = storageTask;
+			if (!task) return;
+			task.abort.abort();
+			await task.result.catch(() => {}); // runStorage 负责报告结果；释放运行时前必须等锁归还。
+		};
 		let captureFailureNotified = false;
 		let recoveryHintNotified = false;
 		let clearTreeWatch: (() => void) | undefined;
@@ -99,6 +106,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			const previous = pendingDispose ?? runtime;
 			try {
 				clearTreeWatch?.();
+				await stopStorage();
 				if (previous?.dispose !== undefined) await previous.dispose(options.lockDeadline);
 				else await previous?.controller.dispose?.();
 				pendingDispose = undefined;
@@ -422,7 +430,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				}
 			},
 		});
-		const runStorage = async (action: StorageAction, context: ExtensionCommandContext) => {
+		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageMode = "objects") => {
 			const active = runtime;
 			if (!active?.storage || initializing || activeCommands.size || !context.isIdle() || active.controller.isCheckpointPending?.()) {
 				context.ui.notify("请在当前轮次和操作结束后检查存储。", "warning");
@@ -431,15 +439,25 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			const commandSet = activeCommands, token = Symbol("storage");
 			commandSet.add(token);
 			activeAction = "storage";
+			const abort = new AbortController();
+			const currentGeneration = generation;
+			active.reporter.startOperation(action === "usage" ? "undo-storage" : "undo-gc");
+			active.reporter.setOperationPhase(action === "usage" ? "统计存储" : "检查存储");
 			try {
-				const report = await active.storage(action);
+				storageTask = { abort, result: active.storage(action, mode, abort.signal) };
+				const report = await storageTask.result;
 				if (runtime === active) context.ui.notify(report, "info");
 			} catch (error) {
 				if (runtime === active) context.ui.notify("存储操作停止，" + (error instanceof WorkspaceLockError ?
 					"busy，请稍后重试" : sanitizeDisplayText(errorMessage(error), 160)), "warning");
 			} finally {
 				commandSet.delete(token);
-				if (commandSet === activeCommands) activeAction = undefined;
+				active.reporter.endOperation();
+				if (commandSet === activeCommands) {
+					storageTask = undefined;
+					activeAction = undefined;
+					if (!initializing) resumeDeferredPrompts(active, currentGeneration, "存储操作停止");
+				}
 			}
 		};
 		pi.registerCommand("undo-storage", {
@@ -450,11 +468,17 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			},
 		});
 		pi.registerCommand("undo-gc", {
-			description: "清理无引用的对象和叶子缓存，--dry-run 只预估",
+			description: "清理孤立对象和缓存，--compact 只压缩旧清单，--temp 只处理 Git 临时文件，--dry-run 只预估",
 			handler: async (args, context) => {
-				const option = args.trim();
-				if (option && option !== "--dry-run") { context.ui.notify("用法 /undo-gc [--dry-run]", "warning"); return; }
-				await runStorage(option ? "preview" : "collect", context);
+				const argsList = args.trim().split(/\s+/).filter(Boolean);
+				const flags = new Set(argsList);
+				const preview = flags.delete("--dry-run");
+				if (flags.size + Number(preview) !== argsList.length || flags.size > 1 ||
+					(flags.size && !flags.has("--compact") && !flags.has("--temp"))) {
+					context.ui.notify("用法 /undo-gc [--compact | --temp] [--dry-run]", "warning"); return;
+				}
+				const mode = flags.has("--compact") ? "compact" : flags.has("--temp") ? "temp" : "objects";
+				await runStorage(preview ? "preview" : "collect", context, mode);
 			},
 		});
 		pi.registerCommand("undo-reclaim", {
@@ -489,8 +513,13 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			},
 		});
 		pi.registerCommand("undo-cancel", {
-			description: "安全停止正在执行的撤回或重做",
+			description: "安全停止正在执行的撤回、重做或存储维护",
 			handler: async (_args: string, context: ExtensionCommandContext) => {
+				if (storageTask) {
+					storageTask.abort.abort();
+					context.ui.notify("已请求停止存储操作，正在等待当前步骤结束", "info");
+					return;
+				}
 				const requested = runtime?.controller.cancelOperation?.() ?? false;
 				context.ui.notify(requested ? "已请求停止，正在等待写入结束并恢复一致状态" : "当前没有可取消的撤回操作", "info");
 			},
@@ -745,6 +774,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			local.clear();
 			clearTreeWatch?.();
 			generation += 1;
+			await stopStorage();
 			deferredPrompts = [];
 			replaying = undefined;
 			acceptedReplay = undefined;

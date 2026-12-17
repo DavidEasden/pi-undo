@@ -302,15 +302,17 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 
 	override async maintain(): Promise<void> { checkOperation(); }
 
-	protected override async markOrphans(directory: string, manifests: SnapshotManifest[], sweep: StorageSweep) {
+	// 该后端没有私有 Git 库，即使出现同名目录也不能按 Git 规则清理。
+	protected override async markTemporary(): Promise<void> { checkOperation(); }
+
+	protected override async markOrphans(directory: string, workspace: string, roots: ReadonlyMap<string, Set<string>>, sweep: StorageSweep) {
 		const trees = new Set<string>(), blobs = new Set<string>();
 		const treeDir = join(directory, "trees"), blobDir = join(directory, "blobs");
 		const names = await directoryNames(treeDir);
-		for (const manifest of manifests) {
-			const id = fileRoot(manifest).treeId;
+		for (const ids of roots.values()) for (const id of ids) {
 			if (trees.has(id)) continue;
 			const bytes = await readObject(join(treeDir, id), id);
-			for (const leaf of validateLeaves(JSON.parse(bytes.toString("utf8")), manifest.workspaceIdentity)) blobs.add(leaf.blobId);
+			for (const leaf of validateLeaves(JSON.parse(bytes.toString("utf8")), workspace)) blobs.add(leaf.blobId);
 			trees.add(id);
 		}
 		for (const id of names) if (DIGEST.test(id) && !trees.has(id)) await sweep.consider(join(treeDir, id));

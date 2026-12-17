@@ -10,11 +10,13 @@ import {
 	canonicalJson,
 	checksum,
 	ignoredPresentClosure,
+	sameWorkspaceSnapshot,
 	topologyFingerprint,
 } from "./encoding.ts";
 import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
 import { GitObjectCompactor } from "./git-object-compactor.ts";
 import { ignoredScanRoots, scanIgnoredDirectories } from "./ignored-directory-scan.ts";
+import { compactManifest, decodeManifest, encodeManifest, PROOF_DIRECTORY, verifyProofStamps, type ProofStamp } from "./manifest-storage.ts";
 import { allowsNativeMountFastPaths } from "./native-capabilities.ts";
 import { GIT_DEPENDENCY_IGNORE_POLICY, isDependencyBoundary } from "./model.ts";
 import type {
@@ -27,11 +29,11 @@ import type {
 } from "./model.ts";
 import type { NativeMetadataEntry, NativeMetadataPort } from "./native-metadata.ts";
 import { NativeMetadataInspector } from "./native-metadata.ts";
-import { allCompleted, checkOperation, configuredTimeout, OperationError, operationProcessOptions, rethrowOperationFailure } from "./operation-context.ts";
+import { allCompleted, checkOperation, configuredTimeout, OperationError, operationProcessOptions, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath, sortedPathOverlaps } from "./path-safety.ts";
 import { RootDiscovery, type RootDiscoveryReason, type RootTopology } from "./root-discovery.ts";
 import { WorkspaceLock } from "./workspace-lock.ts";
-import { directoryNames, regularFile, StorageSweep } from "./storage-maintenance.ts";
+import { bytes, checkDirectory, directoryNames, regularFile, StorageSweep, type StorageMode } from "./storage-maintenance.ts";
 
 const SCHEMA_VERSION = 1;
 const COMPLETE_COVERAGE = "complete";
@@ -87,6 +89,7 @@ interface StoreGcRecord {
 
 interface ValidatedManifestDigest {
 	readonly digest: string;
+	stamps?: readonly ProofStamp[];
 	immutable?: WeakRef<SnapshotManifest>;
 }
 
@@ -359,6 +362,7 @@ export class SnapshotStore {
 	private readonly blobCacheMaxBytes: number;
 	private readonly manifestLocations = new Map<ManifestId, string>();
 	private readonly validatedManifestDigests = new Map<ManifestId, ValidatedManifestDigest>();
+	private readonly recentManifestIds = new Map<string, ManifestId>();
 	private readonly validatedManifests = new WeakSet<SnapshotManifest>();
 	// Tree 与 blob 都由 object ID 内容寻址；缓存只复用已从私有 ODB 读取的不可变内容。
 	private readonly treeEntriesCache = new Map<string, Promise<CapturedTreeEntry[]>>();
@@ -387,6 +391,7 @@ export class SnapshotStore {
 	private readonly configuredPrivateRepositories = new Set<string>();
 	private readonly leafCacheDirtyDirectories = new Set<string>();
 	private blobCacheBytes = 0;
+	private nextTemporarySweep = 0;
 
 	constructor(options: SnapshotStoreOptions = {}) {
 		this.storeRoot = resolve(options.storeRoot ?? join(tmpdir(), "pi-undo-snapshot-store"));
@@ -550,15 +555,40 @@ export class SnapshotStore {
 	}
 
 	/** 与捕获使用同一 store 锁；调用方还须协调工作区恢复及取消。 */
-	async maintain(topology: RootTopology): Promise<void> {
+	async maintain(topology: RootTopology, canSweep?: () => Promise<boolean>): Promise<void> {
 		await this.assertPrivateStore(topology.workspaceIdentity);
-		const lockIdentity = `snapshot-store:${await prospectiveCanonicalPath(this.storesRoot)}`;
-		await this.lock.withLock(lockIdentity, async () => {
+		const stores = await prospectiveCanonicalPath(this.storesRoot);
+		await this.lock.withLock("snapshot-store:" + stores, async () => {
 			checkOperation();
 			await this.persistLeafCache(this.storeDirectory(topology));
 			checkOperation();
 			await this.compactor.compact(this.storeDirectory(topology));
+			if (this.clock() < this.nextTemporarySweep || !canSweep || !await canSweep()) return;
+			if (join(await realpath(this.storeRoot), "stores") !== stores) throw new Error("快照根目录已重定向");
+			const sweep = new StorageSweep();
+			await this.markTemporary(topology, stores, sweep);
+			await sweep.finish(true);
+			this.nextTemporarySweep = this.clock() + 60 * 60 * 1_000;
 		});
+	}
+
+	/** 没有清单时只能按实际发现的工作区和根身份定位临时文件，不能推断整个库都可丢弃。 */
+	protected async markTemporary(topology: RootTopology, stores: string, sweep: StorageSweep) {
+		const directory = join(stores, basename(this.storeDirectory(topology)));
+		const files = await directoryNames(directory).catch((e) => { if (!hasErrorCode(e, "ENOENT")) throw e; });
+		if (!files?.includes("roots")) return;
+		if (files.includes("pins") && (await directoryNames(join(directory, "pins"))).length &&
+			(!files.includes("manifests") || !(await directoryNames(join(directory, "manifests"))).length)) return;
+		for (const root of topology.roots) {
+			checkOperation();
+			if (root.state !== "active") continue;
+			const git = this.rootGitDirectory(directory, root);
+			const objects = join(git, "objects");
+			const present = await lstat(objects).catch((e) => { if (!hasErrorCode(e, "ENOENT")) throw e; });
+			if (!present) continue;
+			await this.assertNoAlternates(git);
+			await sweep.gitObjects(objects, this.clock());
+		}
 	}
 
 	private async captureLocked(
@@ -629,7 +659,8 @@ export class SnapshotStore {
 			// 所有根均已收齐并完成最后的现场核验；随后的发布、缓存和清理只访问私有目录。
 			checkOperation();
 			options.onWorkspaceObserved?.();
-			const manifest = await this.publishManifest(topology, roots, coverage);
+			// 基线探测失效和异步增量结算都要求独立的发布结果，不能把旧 ID 当成新证明。
+			const manifest = await this.publishManifest(topology, roots, coverage, undefined, diagnostic?.strategy === "full");
 			for (const { root, cacheUpdate } of capturedRoots) {
 				if (cacheUpdate !== undefined) this.rememberVisibleLeaves(cacheUpdate, root.treeId);
 			}
@@ -995,7 +1026,7 @@ export class SnapshotStore {
 		return assertManifest(value);
 	}
 
-	private async loadManifestFromPath(id: ManifestId, manifestPath: string, immutable = true): Promise<SnapshotManifest> {
+	private async loadManifestFromPath(id: ManifestId, manifestPath: string, immutable = true, proofs?: Set<string>): Promise<SnapshotManifest> {
 		try {
 			const bytes = await readFile(manifestPath);
 			const digest = checksum(bytes);
@@ -1003,9 +1034,12 @@ export class SnapshotStore {
 			const entry = cached?.digest === digest ? cached : { digest };
 			// 即使有原件也必须重读磁盘字节。默认不分享对象，保留调用方可修改副本的语义。
 			let manifest = immutable ? entry.immutable?.deref() : undefined;
+			const directory = dirname(dirname(manifestPath));
+			if (manifest && entry.stamps) await verifyProofStamps(directory, entry.stamps);
 			if (manifest === undefined) {
-				const value: unknown = JSON.parse(bytes.toString("utf8"));
+				const { value, stamps } = await decodeManifest(directory, bytes);
 				manifest = entry === cached ? value as SnapshotManifest : this.validateStoredManifest(value);
+				entry.stamps = stamps;
 				if (manifest.manifestId !== id) {
 					throw new SnapshotStoreError("manifest_invalid", "manifest 文件名与内容 ID 不一致");
 				}
@@ -1016,11 +1050,13 @@ export class SnapshotStore {
 				}
 			}
 			this.rememberManifestDigest(id, entry);
+			if (proofs) for (const stamp of entry.stamps ?? []) proofs.add(stamp.id);
 			return manifest;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError) {
 				throw error;
 			}
+			rethrowOperationFailure(error);
 			throw new SnapshotStoreError("manifest_invalid", "manifest 无法读取或校验", { cause: error });
 		}
 	}
@@ -1423,38 +1459,74 @@ export class SnapshotStore {
 	}
 
 	/** 命令只清理由当前工作区全部清单证明无引用的对象。无 pin 并不能证明会话已删除。 */
-	async sweepObjects(workspace: string, execute: boolean, deadlineMs: number): Promise<string> {
+	async sweepObjects(workspace: string, execute: boolean, deadlineMs: number, mode: StorageMode = "objects"): Promise<string> {
 		const stores = await prospectiveCanonicalPath(this.storesRoot);
 		const sweep = new StorageSweep();
+		let count = 0, saved = 0;
+		const preview = execute ? undefined : new Set<string>();
+		const finish = () => mode === "compact"
+			? (execute ? "已压缩 " : "预计可压缩 ") + count + " 份清单，节省 " + bytes(saved)
+			: sweep.finish(execute);
 		if (isWithin(workspace, stores)) throw new Error("快照目录位于工作区内");
 		return this.lock.withLock("snapshot-store:" + stores, async () => {
 			const base = await realpath(this.storeRoot).catch((e) => {
 				if (hasErrorCode(e, "ENOENT")) return undefined;
 				throw e;
 			});
-			if (!base) return sweep.finish(execute);
+			if (!base) return finish();
 			if (join(base, "stores") !== stores) throw new Error("快照根目录已重定向");
 			const names = await directoryNames(stores).catch((e) => {
 				if (hasErrorCode(e, "ENOENT")) return [];
 				throw e;
 			});
+			let current: RootTopology | undefined;
 			for (const name of names) {
+				checkOperation();
 				if (!/^[a-f0-9]{64}$/.test(name)) continue;
 				const directory = join(stores, name);
 				const files = await directoryNames(directory);
-				if (!files.includes("manifests")) continue;
-				const manifests = new Map<ManifestId, SnapshotManifest>();
-				for (const file of await directoryNames(join(directory, "manifests"))) {
+				const entries = files.includes("manifests") ? await directoryNames(join(directory, "manifests")) : [];
+				if (mode === "temp" || !entries.length) {
+					if (mode === "compact" || !files.includes("roots")) continue;
+					current ??= await this.discovery.discover(workspace);
+					if (current.workspaceIdentity !== workspace) throw new Error("工作区身份已变化");
+					if (basename(this.storeDirectory(current)) === name) await this.markTemporary(current, stores, sweep);
+					continue;
+				}
+				// 不保留展开后的清单：几千份重复路径可能占用数十 GiB，回收只需 ID 和树。
+				const manifests = new Set<ManifestId>(), proofs = new Set<string>();
+				const trees = new Map<string, Set<string>>();
+				let foreign = false;
+				for (const [index, file] of entries.entries()) {
 					checkOperation();
+					const phase = mode !== "compact" ? "核对清单" : execute ? "压缩清单" : "预估清单";
+					reportOperationProgress(phase + " " + (index + 1) + "/" + entries.length);
 					if (!/^[a-f0-9]{64}\.json$/.test(file)) throw new Error("存在未完成或未知快照清单");
 					const path = join(directory, "manifests", file);
-					await regularFile(path);
 					const id = file.slice(0, -5) as ManifestId;
-					const manifest = await this.loadManifestFromPath(id, path);
+					if (mode === "compact") {
+						const delta = await compactManifest(path, (value) => {
+							const m = this.validateStoredManifest(value);
+							if (m.manifestId !== id || basename(this.storeDirectory(m)) !== name) throw new Error("快照清单与路径不匹配");
+							return m.workspaceIdentity === workspace ? m : undefined;
+						}, preview);
+						if (delta !== undefined) { count++; saved += delta; }
+						continue;
+					}
+					await regularFile(path);
+					const manifest = await this.loadManifestFromPath(id, path, false, proofs);
 					if (basename(this.storeDirectory(manifest)) !== name) throw new Error("快照清单与目录不匹配");
-					manifests.set(id, manifest);
+					if (manifest.workspaceIdentity !== workspace) { foreign = true; break; }
+					manifests.add(id);
+					for (const root of manifest.roots) {
+						if (root.state !== "active" || !root.treeId) continue;
+						const key = rootStoreId(root);
+						const ids = trees.get(key) ?? new Set<string>();
+						ids.add(root.treeId);
+						trees.set(key, ids);
+					}
 				}
-				if (!manifests.size || [...manifests.values()].some((m) => m.workspaceIdentity !== workspace)) continue;
+				if (foreign || !manifests.size) continue;
 				if (files.includes("pins")) {
 					for (const file of await directoryNames(join(directory, "pins"))) {
 						const id = file.slice(0, -5) as ManifestId;
@@ -1463,26 +1535,26 @@ export class SnapshotStore {
 						if (!file.endsWith(".json") || !manifests.has(id) || !await readPin(path, id)) throw new Error("快照引用无法核验");
 					}
 				}
-				await this.markOrphans(directory, [...manifests.values()], sweep);
+				await this.markOrphans(directory, workspace, trees, sweep);
+				if (files.includes(PROOF_DIRECTORY)) {
+					const dir = join(directory, PROOF_DIRECTORY);
+					for (const file of await directoryNames(dir)) {
+						if (/^[a-f0-9]{64}\.gz$/.test(file) && !proofs.has(file.slice(0, -3))) await sweep.consider(join(dir, file));
+					}
+				}
 				if (files.includes(LEAF_CACHE_FILE)) await sweep.consider(join(directory, LEAF_CACHE_FILE));
 			}
-			return sweep.finish(execute);
+			return finish();
 		}, { deadlineMs, label: "快照存储锁" });
 	}
 
 	/** 私有 Git 库没有 refs，全部已发布清单的根树都是保留起点。pack 始终原样保留。 */
-	protected async markOrphans(directory: string, manifests: SnapshotManifest[], sweep: StorageSweep) {
-		const trees = new Map<string, Set<string>>();
-		for (const manifest of manifests) for (const root of manifest.roots) {
-			if (root.state !== "active" || !root.treeId) continue;
-			const git = this.rootGitDirectory(directory, root);
-			const ids = trees.get(git) ?? new Set<string>();
-			ids.add(root.treeId);
-			trees.set(git, ids);
-		}
-		for (const [git, ids] of trees) {
+	protected async markOrphans(directory: string, _workspace: string, trees: ReadonlyMap<string, Set<string>>, sweep: StorageSweep) {
+		for (const [root, ids] of trees) {
+			const git = join(directory, "roots", root, "git");
 			const objects = join(git, "objects");
-			const shards = await directoryNames(objects);
+			await checkDirectory(objects);
+			await this.assertNoAlternates(git);
 			const reachable = new Set(ids);
 			for (const id of ids) {
 				checkOperation();
@@ -1495,15 +1567,7 @@ export class SnapshotStore {
 					reachable.add(match[1]!);
 				}
 			}
-			for (const shard of shards) {
-				if (!/^[0-9a-f]{2}$/.test(shard)) continue;
-				const dir = join(objects, shard);
-				for (const name of await directoryNames(dir)) {
-					if (/^(?:[0-9a-f]{38}|[0-9a-f]{62})$/.test(name) && !reachable.has(shard + name)) {
-						await sweep.consider(join(dir, name));
-					}
-				}
-			}
+			await sweep.gitObjects(objects, this.clock(), reachable);
 		}
 	}
 
@@ -1539,6 +1603,7 @@ export class SnapshotStore {
 			}
 			try {
 				await rm(storeDirectory, { recursive: true, force: true });
+				this.recentManifestIds.clear();
 				removed += 1;
 				for (const [id, path] of this.manifestLocations) {
 					if (path.startsWith(`${storeDirectory}${sep}`)) {
@@ -2963,8 +3028,23 @@ export class SnapshotStore {
 	}
 
 	protected async publishManifest(topology: RootTopology, roots: SnapshotRoot[], coverage: string,
-		persistObjects?: () => Promise<void>): Promise<SnapshotManifest> {
+		persistObjects?: () => Promise<void>, reuse = true): Promise<SnapshotManifest> {
 		const storeDirectory = this.storeDirectory(topology);
+		// 摘要仅查找近期候选。仍须重读磁盘、比较完整路径并完成这次捕获的对象持久化。
+		const key = checksum(canonicalJson({ workspace: topology.workspaceIdentity, topology: topology.fingerprint, coverage,
+			roots: roots.map(({ ignoredPresentPaths: _, ...metadata }) => metadata) }));
+		const previous = reuse ? this.recentManifestIds.get(key) : undefined;
+		if (previous) {
+			const disk = await this.loadManifest(previous, { immutable: true });
+			if (sameWorkspaceSnapshot(disk, { ...disk, roots, coverage, workspaceIdentity: topology.workspaceIdentity,
+				topologyFingerprint: topology.fingerprint })) {
+				await allCompleted([this.touchStore(storeDirectory), persistObjects?.()]);
+				// 工具取证用对象身份绑定本次观察到的 HEAD，不能把上次的对象实例再交给调用方。
+				const snapshot = Object.freeze({ ...disk });
+				this.validatedManifests.add(snapshot);
+				return snapshot;
+			}
+		}
 		const content = {
 			schemaVersion: SCHEMA_VERSION as 1,
 			workspaceIdentity: topology.workspaceIdentity,
@@ -2978,7 +3058,7 @@ export class SnapshotStore {
 		assertManifest(manifest);
 
 		const manifestPath = join(storeDirectory, "manifests", `${manifestId}${MANIFEST_SUFFIX}`);
-		const bytes = Buffer.from(canonicalJson(manifest), "utf8");
+		const { bytes, stamps } = await encodeManifest(storeDirectory, manifest);
 		// 两种后端都可先刷清单临时 inode；依赖对象与 GC 元数据耐久后才发布名字，失败也等整批退出。
 		const ready = persistObjects === undefined ? this.touchStore(storeDirectory)
 			: allCompleted([persistObjects(), this.touchStore(storeDirectory)]);
@@ -2992,7 +3072,11 @@ export class SnapshotStore {
 		Object.freeze(roots);
 		this.validatedManifests.add(Object.freeze(manifest));
 		// 首次撤销会立刻加载刚发布的清单。可复用已校验原件，但每次加载仍须重读、比对磁盘字节。
-		this.rememberManifestDigest(manifestId, { digest: checksum(bytes), immutable: new WeakRef(manifest) });
+		this.rememberManifestDigest(manifestId, { digest: checksum(bytes), stamps, immutable: new WeakRef(manifest) });
+		this.recentManifestIds.set(key, manifestId);
+		if (this.recentManifestIds.size > MANIFEST_DIGEST_CACHE_LIMIT) {
+			this.recentManifestIds.delete(this.recentManifestIds.keys().next().value!);
+		}
 		return manifest;
 	}
 

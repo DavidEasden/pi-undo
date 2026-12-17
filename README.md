@@ -46,12 +46,14 @@ Use `/diff` to inspect the latest round, `/undo` to revert it and `/redo` to bri
 | `/redo` | Redo the latest undone round. Restores files when only chat or read-only requests happened in between. |
 | `/diff`, `/diff N` | Show the saved diff for the latest round or the Nth round back. |
 | `/undo-checkpoint` | Review and confirm files that need manual attribution from a round. |
-| `/undo-cancel` | Request a safe stop of an in-flight undo or redo. |
+| `/undo-cancel` | Request a safe stop of an in-flight undo, redo or storage operation. |
 | `/undo-tree <node id>` | Switch the conversation only, keep current files, then establish a new history boundary. |
 | `/undo-reclaim <relative dir>` | Reclaim a child workspace after its window has closed normally. |
 | `/undo-recover` | Re-verify unfinished transactions and rebuild history after the current round settles. |
 | `/undo-storage` | Report storage usage for both backends in the current session directory. |
-| `/undo-gc --dry-run`, `/undo-gc` | Estimate or remove unreferenced objects and leaf caches for the current workspace and backend. |
+| `/undo-gc --dry-run`, `/undo-gc` | Estimate or remove unreferenced objects, leaf caches and stale Git temporary files for the current workspace and backend. |
+| `/undo-gc --compact [--dry-run]` | Compact older manifests without changing snapshot IDs. Add `--dry-run` to estimate savings first. |
+| `/undo-gc --temp [--dry-run]` | Check only stale temporary files in the current private Git stores. |
 
 Pi's native `/tree` still works. Each window records only the files it has receipts for. When a merge cannot be proven, the default `write_conflict` result leaves files and conversation untouched.
 
@@ -73,7 +75,9 @@ History lives in `<sessionDir>/.pi-undo/`. With `--no-session`, pi-undo keeps a 
 - `history_paused` means the history boundary was interrupted; the next successful round starts a fresh boundary.
 - `recovery_required` means a transaction must be verified. Keep workspace and session backups, wait for the current round to finish, then run `/undo-recover`. Deleting `.pi-undo` can destroy the only recovery copy.
 
-History has no size cap. Manual cleanup is optional; run `/undo-gc --dry-run` first. Cleanup keeps all published manifests and their references, transactions, recovery backups and Git packs, so a long history may have little reclaimable space.
+Both backends now compress and share large lists of ignored paths within each store. Old manifests remain readable. **Upgrade all windows sharing a store before writing new snapshots or compacting history**: older versions cannot read the compact format. To reclaim space in an existing workspace, run `/undo-gc --compact --dry-run`, then `/undo-gc --compact`. Each manifest is replaced atomically; rerun after interruption to continue.
+
+History has no size cap. Idle maintenance can remove private Git temporary files at least seven days old, not ordinary snapshots. Manual cleanup is optional; preview it with `/undo-gc --dry-run`. It preserves published manifests, referenced objects, transactions, recovery backups and completed Git packs.
 
 ## Configuration
 
@@ -85,7 +89,7 @@ Set these before starting Pi. See [Operations](docs/operations.md) for the compl
 | `PI_UNDO_BASH_REVIEW=1` | Prompt for confirmation on Bash changes instead of auto-confirming verifiable outputs. |
 | `PI_UNDO_TOOL_WAIT_MS` | Maximum wait for a tool write lock (default 60 seconds). |
 | `PI_UNDO_GIT_TIMEOUT_MS` | Per-Git-invocation timeout. |
-| `PI_UNDO_OPERATION_TIMEOUT_MS` | Capture, undo and redo operation timeout (default 300 seconds). |
+| `PI_UNDO_OPERATION_TIMEOUT_MS` | Operation timeout (default 300 seconds; 3,600 seconds for full GC and manifest compaction, including previews). |
 | `PI_UNDO_TRUSTED_READ_ONLY_TOOLS` | Comma-separated names of verified read-only custom tools that need no write lock. |
 | `PI_UNDO_DELEGATE_TOOLS` | Comma-separated names of custom tools that only dispatch independent pi-undo SDK sessions. |
 | `PI_UNDO_OBSERVED_DELEGATE_TOOLS` | Comma-separated names of trusted subagent runners whose child processes write directly to this workspace. |

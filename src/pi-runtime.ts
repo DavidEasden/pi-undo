@@ -50,7 +50,7 @@ import { DurableCursorWriter } from "./session-state.ts";
 import { SessionlessSession } from "./sessionless-session.ts";
 import { prospectiveCanonicalPath, isWithin, SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
-import { storageUsage, type StorageAction } from "./storage-maintenance.ts";
+import { storageUsage, type StorageAction, type StorageMode } from "./storage-maintenance.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites, type FileImage } from "./session-file-writes.ts";
@@ -435,8 +435,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const maintenance = new IdleMaintenance(() => context.isIdle(), async () => {
 		await waitForFinalization();
 		const lease = await workspaceLock.acquireGroup(initialTopology.workspaceIdentity);
-		try { await store.maintain(maintenanceTopology); }
-		finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
+		try {
+			if (await realpath(privateRoot) !== originRoot) return;
+			await store.maintain(maintenanceTopology, async () => {
+				if (!context.isIdle() || !controller || controller.history().locked || controller.isCheckpointPending()) return false;
+				await ownership.checkIdentity();
+				return !(await journal.loadPending()).length;
+			});
+		} finally { if (!operationHasUnconfirmedExit()) await lease.release(); }
 	}, () => { controller?.markRecoveryRequired("maintenance_process_exit_unconfirmed"); });
 	const waitForFinalization = async (): Promise<void> => {
 		await finalizationQueue;
@@ -951,8 +957,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const activeController = controller;
 	return {
 		controller: activeController,
-		async storage(action: StorageAction): Promise<string> {
+		async storage(action: StorageAction, mode: StorageMode = "objects", signal?: AbortSignal): Promise<string> {
+			// 按清单核验几十 GiB 的历史可能远超普通撤销的五分钟预算；不延长争锁等待。
+			const scanHistory = action !== "usage" && mode !== "temp";
 			return withRecoveryBudget(async () => {
+				checkOperation();
 				if (await realpath(privateRoot) !== originRoot) throw new Error("私有目录已变化");
 				if (action === "usage") return storageUsage(originRoot);
 				const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
@@ -966,11 +975,15 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 					if (await realpath(privateRoot) !== originRoot || await prospectiveCanonicalPath(expected) !== expected) {
 						throw new Error("快照目录已变化");
 					}
-					return backend + " · " + await store.sweepObjects(ownership.workspace, action === "collect", deadline);
+					return backend + " · " + await store.sweepObjects(ownership.workspace, action === "collect", deadline, mode);
 				} finally {
 					if (operationHasUnconfirmedExit()) activeController.markRecoveryRequired("maintenance_process_exit_unconfirmed");
 					else await lease.release();
 				}
+			}, {
+				signal,
+				timeoutMs: configuredTimeout("PI_UNDO_OPERATION_TIMEOUT_MS", scanHistory ? 3_600_000 : 300_000),
+				onProgress: (phase) => reporter.setOperationPhase(phase),
 			});
 		},
 		async reclaim(path: string): Promise<void> {
