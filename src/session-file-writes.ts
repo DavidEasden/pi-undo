@@ -67,6 +67,7 @@ function manualCandidates(run: RunWrites, unknown: ReadonlySet<string>): Set<str
 
 interface BashImage { before: FileImage | null; bytes: Buffer; append: boolean; launch?: BashLaunch }
 interface Call {
+	scopedInput?: string;
 	readonly run: RunWrites; lease?: ToolFence; unproven?: boolean; optimistic?: boolean; input?: string; path?: string; binding?: string; aliased?: boolean; before?: FileImage | null; expected?: Buffer;
 	sibling?: SiblingWrites; stamp?: string; beforeStamp?: string; window?: SiblingWindow; outputs?: BashOutput[]; launched?: boolean; bashCollected?: boolean;
 }
@@ -133,10 +134,11 @@ export class SessionFileWrites {
 	private async capturePaths(event: ToolCallEvent, builtin: boolean, scope?: ToolScope) {
 		if (!builtin || !scope || process.env.PI_UNDO_FULL_CAPTURE === "1") return;
 		const requested = "workspacePaths" in scope
-			? event.toolName === "bash" && !event.parentToolCallId && !scope.workspacePaths.length ? scope.bashTargets : undefined
+			? event.toolName === "bash" && !event.parentToolCallId && !scope.workspacePaths.length ? scope.captureTargets : undefined
 			: scope;
-		if (!requested?.length || requested.length > 512) return;
-		const local = await this.ownership.localTargets(requested);
+		if (!requested?.length || requested.length > 512 || requested.some((p) => p.includes("//"))) return;
+		const paths = requested.map((p) => p.replace(/^(?:\.\/)+/, ""));
+		const local = await this.ownership.localTargets(paths, this.ownership.workspace, true);
 		if (!local || changesNeedFullCapture(local)) return;
 		return [...new Set(local)].sort();
 	}
@@ -252,6 +254,7 @@ export class SessionFileWrites {
 			return { block: true, reason: "pi-undo：重复的工具调用标识" };
 		}
 		const call: Call = { run };
+		if (paths && event.toolName === "bash") call.scopedInput = checksum(canonicalJson(event.input));
 		// 外层未知扩展有自己的栅栏，子调用须复用。独立沙箱则按每次真实调用登记，
 		// 不持有 A 等待 B，也不要求后来加入的目标包含在第一个调用的范围中。
 		let independent = !!event.parentToolCallId && !this.calls.has(event.parentToolCallId) &&
@@ -374,6 +377,9 @@ export class SessionFileWrites {
 	/** Pi 完成全部预检后才真正启动 Bash。此时重新读文件，避免把等待预检期间别人的版本当成本轮输入。 */
 	async launchBash(id: string, input: unknown) {
 		const call = this.calls.get(id);
+		if (call?.scopedInput && call.scopedInput !== checksum(canonicalJson(input))) {
+			throw new Error("pi-undo：Bash 参数在范围取证后发生变化，未执行命令");
+		}
 		if (!call?.outputs || !this.bashReceipts || call.input !== checksum(canonicalJson(input))) return;
 		const held = await this.fence;
 		if (!held) return;

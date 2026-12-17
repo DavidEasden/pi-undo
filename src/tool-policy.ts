@@ -1,4 +1,4 @@
-import { bashOutputs } from "./bash-outputs.ts";
+import { bashOutputs, moveTargets } from "./bash-outputs.ts";
 import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 
 type Tool = ReturnType<ExtensionAPI["getAllTools"]>[number];
@@ -84,7 +84,10 @@ export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: 
 			? commands.flatMap((outputs) => outputs.map(({ path }) => path)) : undefined;
 		const redirects = observeBash && bashTargets && commands.length === 1
 			? commands[0]?.filter((o) => o.bytes).map((o) => o.path) : undefined;
-		return { builtin: true, scope: { workspacePaths: paths, bashTargets, redirects } };
+		// 只有接管启动回调的默认 Bash 才能在执行前绑定命令。自定义前缀等仍需完整观察。
+		const captureTargets = observeBash && commands.length === 1 && event.toolName === "bash" && event.input.command === call.arguments.command
+			? bashTargets ?? moveTargets(event.input.command) : undefined;
+		return { builtin: true, scope: { workspacePaths: paths, bashTargets, redirects, captureTargets } };
 	}
 	return { builtin: builtin(tool), scope: undefined };
 }

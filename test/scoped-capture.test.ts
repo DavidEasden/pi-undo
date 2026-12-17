@@ -1,12 +1,14 @@
 import { randomBytes } from "node:crypto";
-import { lstat, readdir, readFile, writeFile } from "node:fs/promises";
+import { link, lstat, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { assertManifest, canonicalJson, checksum } from "../src/encoding.ts";
 import { assertCompatibleManifests } from "../src/restore-plan.ts";
+import { moveTargets } from "../src/bash-outputs.ts";
+import { toolPolicy } from "../src/tool-policy.ts";
 import { closeHarness, createFreshHarness, createHarness, readValue, setUpRun, type SdkHarness } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.unstubAllEnvs(); });
@@ -96,6 +98,70 @@ it.for(["git", "files"])("%s 只采集可核验 Bash 目标，删除可恢复；
 		expect(await storedBytes(temp.sessionDir, backend)).toBeGreaterThan(2 * 1024 * 1024);
 		await h.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("before\n");
+	} finally { await closeHarness(h, temp.sessionDir); }
+});
+
+it.for(["git", "files"])("%s 字面量重命名保留源和目标旧版本，不捕获无关内容", async (backend) => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
+	try {
+		const dest = join(temp.workspace, "已有文件");
+		await writeFile(dest, "目标旧值");
+		await writeFile(join(temp.workspace, "大型数据"), randomBytes(2 * 1024 * 1024));
+		h.faux.setResponses([invoke("bash", { command: "mv ./value.txt '已有文件'" }), fauxAssistantMessage("完成")]);
+		await h.session.prompt("重命名");
+		const { before, after } = await snapshot(h);
+		expect(before.scopePaths).toEqual(["value.txt", "已有文件"]);
+		expect(after.scopePaths).toEqual(before.scopePaths);
+		const manual = h.runtime().controller.manualPreview?.();
+		if (manual) await h.session.prompt("/undo-checkpoint " + manual.id + " all");
+		expect((await snapshot(h)).cp.changedPaths).toEqual(before.scopePaths);
+		await h.session.prompt("/undo");
+		expect(await readValue(temp.workspace)).toBe("before\n");
+		expect(await readFile(dest, "utf8")).toBe("目标旧值");
+		await h.session.prompt("/redo");
+		await expect(readValue(temp.workspace)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await readFile(dest, "utf8")).toBe("before\n");
+		expect(await storedBytes(temp.sessionDir, backend)).toBeLessThan(1024 * 1024);
+	} finally { await closeHarness(h, temp.sessionDir); }
+});
+
+it("未接管的 Shell、拼接命令和动态重命名不能仅凭原始参数缩小范围", () => {
+	const registry: Parameters<typeof toolPolicy>[0] = [{ ...createBashToolDefinition(process.cwd()), exposure: "direct",
+		sourceInfo: { source: "builtin", path: "builtin:bash", scope: "temporary", origin: "top-level" } }];
+	const input = { command: "echo ok > out" };
+	const batch = [{ name: "bash", id: "c", arguments: input }];
+	const event = { type: "tool_call", toolCallId: "c", toolName: "bash", input } as const;
+	expect(toolPolicy(registry, event, batch, false).scope).not.toMatchObject({ captureTargets: ["out"] });
+	expect(toolPolicy(registry, event, batch, true).scope).toMatchObject({ captureTargets: ["out"] });
+	for (const command of ['mv "$src" b', "mv -f a b", "mv a b && touch c", "mv a b; rm c"]) {
+		expect(moveTargets(command)).toBeUndefined();
+	}
+});
+
+it("硬链接、忽略规则和强制完整捕获不使用局部快照；切回默认后旧历史可撤回", async () => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "files");
+	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
+	try {
+		await link(join(temp.workspace, "value.txt"), join(temp.workspace, "alias"));
+		h.faux.setResponses([invoke("bash", { command: "printf x > alias" }), fauxAssistantMessage("完成")]);
+		await h.session.prompt("写硬链接");
+		expect((await snapshot(h)).before.coverage).toBe("complete");
+		setUpRun(h.faux, ".gitignore", "*.log", "完成");
+		await h.session.prompt("改忽略规则");
+		expect((await snapshot(h)).before.coverage).toBe("complete");
+		vi.stubEnv("PI_UNDO_FULL_CAPTURE", "1");
+		setUpRun(h.faux, "small", "旧", "完成");
+		await h.session.prompt("完整捕获");
+		expect((await snapshot(h)).before.coverage).toBe("complete");
+		vi.stubEnv("PI_UNDO_FULL_CAPTURE", undefined);
+		setUpRun(h.faux, "small", "新", "完成");
+		await h.session.prompt("局部捕获");
+		expect((await snapshot(h)).before.scopePaths).toEqual(["small"]);
+		await h.session.prompt("/undo");
+		expect(await readFile(join(temp.workspace, "small"), "utf8")).toBe("旧");
+		await h.session.prompt("/undo");
+		await expect(lstat(join(temp.workspace, "small"))).rejects.toMatchObject({ code: "ENOENT" });
 	} finally { await closeHarness(h, temp.sessionDir); }
 });
 

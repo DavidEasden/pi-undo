@@ -9,6 +9,7 @@ import { FRAGMENT_BYTES } from "./text-fragments.ts";
 const word = String.raw`('[^';&\n]*'|"[^"$\x60\\;&\n]*"|[\p{L}\p{N}\p{M}_+.,/:%=-]+)`;
 const redirect = new RegExp(`^(printf|echo)[ \\t]+${word}(?:[ \\t]+${word})?[ \\t]*(>>?)[ \\t]*${word}$`, "u");
 const remove = new RegExp(`^rm[ \\t]+(?:--[ \\t]+)?${word}$`, "u");
+const move = new RegExp(`^mv[ \\t]+(?:--[ \\t]+)?${word}[ \\t]+${word}$`, "u");
 const literal = (value: string) => /^["']/.test(value) ? value.slice(1, -1) : value;
 
 function output(statement: string): { path: string; bytes: Buffer | null; append?: boolean } | undefined {
@@ -31,6 +32,15 @@ function output(statement: string): { path: string; bytes: Buffer | null; append
 		value = text.replaceAll("\\n", "\n");
 	}
 	return { path: literal(target!), bytes: Buffer.from(value), append: direction === ">>" };
+}
+
+/** 只确定单条字面量 mv 的两端，不伪造写入回执。目录、链接和工作区边界由调用方另行核验。 */
+export function moveTargets(command: unknown) {
+	if (typeof command !== "string" || command.length > 128 * 1024 || /[^\S \t\n]/u.test(command)) return;
+	const match = move.exec(command.trim());
+	if (!match) return;
+	const paths = [literal(match[1]!), literal(match[2]!)];
+	if (paths.every((p) => p && !p.startsWith("-") && !p.includes("\\"))) return paths;
 }
 
 export interface BashOutput { readonly path: string; readonly bytes: Buffer | null; readonly before: string; readonly append?: Buffer; readonly redirect?: boolean }

@@ -13,7 +13,13 @@ import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLock, WorkspaceLockError, workspaceLockPath, type WorkspaceLockLease, type WorkspaceLockWait } from "./workspace-lock.ts";
 
 /** 纯 Bash 与含 Bash 的混合批次使用共享或独立观察租约；未指定范围时使用独立观察租约。 */
-export type ToolScope = readonly string[] | { readonly workspacePaths: readonly string[]; readonly sibling?: string; readonly bashTargets?: readonly string[]; readonly redirects?: readonly string[] };
+export type ToolScope = readonly string[] | {
+	readonly workspacePaths: readonly string[];
+	readonly sibling?: string;
+	readonly bashTargets?: readonly string[];
+	readonly redirects?: readonly string[];
+	readonly captureTargets?: readonly string[];
+};
 
 interface Observation { mine: string[] | null; peers: string[] | null; concurrent: boolean; slots?: BashSlot[]; finished?: boolean }
 type Partition = (path: string) => "local" | "foreign" | "ambiguous";
@@ -458,7 +464,7 @@ export class WorkspaceOwnership {
 		} catch { return false; }
 	}
 
-	async localTargets(paths: readonly string[], checkout = this.workspace): Promise<string[] | undefined> {
+	async localTargets(paths: readonly string[], checkout = this.workspace, forCapture = false): Promise<string[] | undefined> {
 		try {
 			await this.checkIdentity();
 			if (checkout !== this.workspace && (dirname(checkout) !== dirname(this.workspace) || await realpath(checkout) !== checkout)) return;
@@ -473,7 +479,9 @@ export class WorkspaceOwnership {
 					if (error.code !== "ENOENT") throw error;
 					return undefined;
 				});
-				if (file && !file.isFile()) return;
+				if (file && (!file.isFile() || (forCapture && file.nlink !== 1))) return;
+				// 同一目标的不同拼写可能查到不同的 Git 路径；只收窄快照，不改变工具租约。
+				if (forCapture && await prospectiveCanonicalPath(join(checkout, path)) !== join(checkout, path)) return;
 			}
 			return local;
 		} catch { return; }
