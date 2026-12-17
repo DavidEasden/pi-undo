@@ -62,6 +62,12 @@ async function expectBlocked(t: { agentDir: string; workspace: string }, path: s
 		.rejects.toMatchObject({ code: "lock_timeout" });
 }
 
+async function expectUnknownBlocked(t: { agentDir: string; workspace: string }) {
+	const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
+	await expect(owner.acquireToolFence({ deadlineMs: Date.now() + 100, label: "验证未知工具互斥" }))
+		.rejects.toMatchObject({ code: "lock_timeout" });
+}
+
 async function expectOnlyTargetBlocked(t: { agentDir: string; workspace: string }, path: string) {
 	const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
 	await (await owner.acquireToolFence({ deadlineMs: Date.now() + 500, label: "验证独立目标" }, ["独立目标"])).release();
@@ -304,6 +310,44 @@ it.each([true, false])("自定义调度同步等待第二个 SDK 会话时不循
 		expect(await readFile(join(target, "C"), "utf8")).toBe("下一轮");
 	} finally { await t.dispose(); }
 }, 8_000);
+
+it.each(["files", "git"])("%s 受信任的并行子代理写入可完整撤销与重做", async (backend) => {
+	const t = await setup(backend);
+	vi.stubEnv("PI_UNDO_OBSERVED_DELEGATE_TOOLS", "subagent");
+	let start!: () => void, resume!: () => void;
+	const started = new Promise<void>((resolve) => { start = resolve; });
+	const gate = new Promise<void>((resolve) => { resume = resolve; });
+	try {
+		if (backend === "git") await createGitRepo(t.workspace);
+		const parent = await t.open(t.workspace, undefined, (pi) => pi.registerTool({
+			...createWriteToolDefinition(t.workspace), name: "subagent",
+			execute: async () => {
+				start();
+				await gate;
+				await Promise.all([
+					writeFile(join(t.workspace, "A"), "代理 A"),
+					writeFile(join(t.workspace, "B"), "代理 B"),
+				]);
+				return { content: [{ type: "text", text: "两个子代理已完成" }], details: undefined };
+			},
+		}), ["subagent"]);
+
+		const pending = call(parent, "subagent", { path: "A", content: "并行任务" });
+		try {
+			await started;
+			await expectBlocked(t, "A");
+			await expectUnknownBlocked(t);
+		} finally {
+			resume();
+		}
+		await pending;
+		expect(paths(parent)).toEqual(["A", "B"]);
+		await parent.session.prompt("/undo");
+		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["0", "0"]);
+		await parent.session.prompt("/redo");
+		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["代理 A", "代理 B"]);
+	} finally { await t.dispose(); }
+}, 10_000);
 
 it("同一批写入超时后不逐项重排、不补执行，下一批可重试", async () => {
 	const t = await setup("files");

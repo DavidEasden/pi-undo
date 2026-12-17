@@ -151,8 +151,11 @@ export class WorkspaceOwnership {
 	}
 
 	/** 入口锁只保护扫描与发布；工具租约在入口外独立持有，排队时不占入口。 */
-	async acquireToolFence(wait?: WorkspaceLockWait, scope?: ToolScope, checkout?: string): Promise<ToolFence> {
-		return this.acquireScope(wait, scope, false, undefined, checkout);
+	async acquireToolFence(wait?: WorkspaceLockWait, scope?: ToolScope, checkout?: string,
+		exclusiveObservation = false): Promise<ToolFence> {
+		if (!exclusiveObservation) return this.acquireScope(wait, scope, false, undefined, checkout);
+		const lease = await this.acquireScope(wait, undefined, false, undefined, checkout, true, true);
+		return { release: lease.release, workspaceWide: true };
 	}
 
 	/** 发布只与重叠的发布、精确写入和恢复互斥，绝不等待 Bash 执行结束。 */
@@ -161,7 +164,7 @@ export class WorkspaceOwnership {
 	}
 
 	private async acquireScope(wait?: WorkspaceLockWait, scope?: ToolScope, publication = false, handoff?: () => number,
-		checkout = this.workspace, barrier = false): Promise<ToolFence> {
+		checkout = this.workspace, barrier = false, exclusiveBarrier = false): Promise<ToolFence> {
 		const root = fold(checkout);
 		const whole = scope !== undefined && "workspacePaths" in scope;
 		const paths = whole ? scope.workspacePaths : scope;
@@ -189,12 +192,18 @@ export class WorkspaceOwnership {
 				const opaque = !local && !publication && !barrier;
 				const mixed = whole && !!local && !shared && !publication && !barrier;
 				blocking = active.find((other) => {
-					if (other === GLOBAL_SCOPE) return false;
-					if (isOpaqueScope(other)) return false;
+					if (other === GLOBAL_SCOPE) return exclusiveBarrier;
+					if (isBarrierScope(other)) return conflicts(root, undefined, other);
 					if (barrier) {
-						if (shellId(other)) return false;
+						if (isOpaqueScope(other)) {
+							if (!exclusiveBarrier) return false;
+							const otherRoot = other.slice(0, other.indexOf(String.fromCharCode(0)));
+							return isWithin(root, otherRoot) || isWithin(otherRoot, root);
+						}
+						if (shellId(other) && !exclusiveBarrier) return false;
 						return conflicts(root, undefined, other);
 					}
+					if (isOpaqueScope(other)) return false;
 					if (opaque) return false;
 					if (mixed) return false;
 					if (publication) {
@@ -219,7 +228,8 @@ export class WorkspaceOwnership {
 				}
 				if (!blocking) {
 					if (barrier) {
-						lease = await this.scopes.acquire(barrierScope(root), budget);
+						const held = await this.scopes.acquire(barrierScope(root), budget);
+						lease = exclusiveBarrier ? { release: held.release, workspaceWide: true } : held;
 					} else if (whole && local) {
 						if (shared) {
 							// 主根和旁置根共享一份观察记录。新窗口在入口内与所有交叠租约双向交换输出范围。

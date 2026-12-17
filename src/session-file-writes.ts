@@ -36,6 +36,8 @@ export interface RunWrites {
 	versionsReady?: Promise<void>;
 	opaque: boolean;
 	workspaceReview?: boolean;
+	/** 所有不透明写入均来自显式信任的子代理调度器；仅在独占工作区观察窗口内置位。 */
+	trustedObservedDelegation?: boolean;
 	aliasedWrite?: boolean;
 	failure?: WriteProofError;
 }
@@ -82,7 +84,7 @@ export class SessionFileWrites {
 	private failedBatch?: { id: string; reason: string };
 	private batch: { path: string; before: FileImage | null; after: FileImage; run: RunWrites }[] = [];
 	private readonly draining = new Set<Promise<void>>();
-	private opaqueRuns = new Map<RunWrites, boolean>();
+	private opaqueRuns = new Map<RunWrites, { workspaceWide: boolean; observedDelegation: boolean }>();
 	private opaqueBefore?: Promise<SnapshotManifest>;
 	private unknownPaths = new Set<string>();
 	private bashReceipts: Map<string, { before: string; after: string } | null> | null = new Map();
@@ -126,8 +128,12 @@ export class SessionFileWrites {
 		return { sibling, path };
 	}
 
-	private async observeOpaque(run: RunWrites, workspaceWide = false, signal?: AbortSignal) {
-		this.opaqueRuns.set(run, workspaceWide && this.opaqueRuns.get(run) !== false);
+	private async observeOpaque(run: RunWrites, workspaceWide = false, signal?: AbortSignal, observedDelegation = false) {
+		const previous = this.opaqueRuns.get(run);
+		this.opaqueRuns.set(run, {
+			workspaceWide: workspaceWide && previous?.workspaceWide !== false,
+			observedDelegation: observedDelegation && (previous?.observedDelegation ?? true),
+		});
 		// 同批工具共用一次预检。失败不阻止工具执行，但保留原始拒绝，结算时不能用新现场补采 before。
 		this.opaqueBefore ??= withCaptureRetry(this.snapshot, { signal });
 		await this.opaqueBefore.catch(() => {});
@@ -216,7 +222,8 @@ export class SessionFileWrites {
 	}
 
 	async before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal,
-		onWait?: (pid: number, detail?: string) => void, scope?: ToolScope, batchId?: string): Promise<{ block: true; reason: string } | undefined> {
+		onWait?: (pid: number, detail?: string) => void, scope?: ToolScope, batchId?: string,
+		exclusiveObservation = false, observedDelegation = false): Promise<{ block: true; reason: string } | undefined> {
 		if (!this.enabled) return;
 		// Pi 逐项预检。一次争用失败后，同一条助手消息的其余写入不能各自再排一轮队。
 		if (batchId && this.failedBatch?.id === batchId) return { block: true, reason: this.failedBatch.reason };
@@ -260,7 +267,7 @@ export class SessionFileWrites {
 			if (scope && "workspacePaths" in scope && this.sibling) scope = { ...scope, sibling: this.sibling.binding.root };
 			const acquire = () => this.ownership.acquireToolFence({
 				signal: signal ?? new AbortController().signal, onWait, deadlineMs, startedAt, tool, custom: !builtin, label: "工具写入锁",
-			}, scope, checkout);
+			}, scope, checkout, exclusiveObservation);
 			held = independent ? call.lease = await acquire() : await (this.fence ??= acquire());
 			if (held.localPaths || held.workspaceWide) {
 				const path = "path" in event.input ? event.input.path : undefined;
@@ -268,8 +275,8 @@ export class SessionFileWrites {
 					? relative(checkout ?? this.ownership.workspace, resolve(this.ownership.workspace, path)).split(sep).join("/") : path;
 				// codemode 可在执行中并发追加调用。未知工具或越界写入不能借用已取得的较小范围。
 				const covered = held.workspaceWide
-					? builtin && (event.toolName === "bash" || (!held.finishObservation && (event.toolName === "write" || event.toolName === "edit") &&
-						typeof path === "string" && await this.ownership.localTargets([path]) !== undefined))
+					? (observedDelegation && exclusiveObservation) || (builtin && (event.toolName === "bash" || (!held.finishObservation && (event.toolName === "write" || event.toolName === "edit") &&
+						typeof path === "string" && await this.ownership.localTargets([path]) !== undefined)))
 					: Array.isArray(scope) && typeof target === "string" && held.localPaths!.includes(target);
 				if (!covered) {
 					await this.releaseCall(event.toolCallId);
@@ -305,7 +312,8 @@ export class SessionFileWrites {
 			}
 		} else if (!independent) this.mergeShell = undefined;
 		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) {
-			await this.observeOpaque(run, held.workspaceWide, signal);
+			await this.observeOpaque(run, held.workspaceWide || exclusiveObservation, signal,
+				observedDelegation && exclusiveObservation);
 			if (process.env.PI_UNDO_BASH_REVIEW !== "1" && builtin && held.workspaceWide && event.toolName === "bash") {
 				call.input = checksum(canonicalJson(event.input));
 				call.outputs = await prepareBashOutputs(this.ownership.workspace, event.input.command);
@@ -533,11 +541,12 @@ export class SessionFileWrites {
 					const unexplained = rootChanges === undefined ? [...unknown]
 						: [...unknown].filter((path) => !sortedPathOverlaps(rootChanges, path));
 
-					for (const [run, workspaceWide] of opaque) {
+					for (const [run, observation] of opaque) {
+						run.trustedObservedDelegation = observation.observedDelegation;
 						excludeUnstableRoots(run, rootChanges);
 						if (unexplained.length) {
 							// 只按确有未解释差异的批次决定结算范围。无变化的外部调用不能让后续 Bash 重新等待全局锁。
-							run.workspaceReview = workspaceWide && run.workspaceReview !== false;
+							run.workspaceReview = observation.workspaceWide && run.workspaceReview !== false;
 							run.failure ??= new WriteProofError("unattributed_paths", unexplained);
 						} else if (delta.length) run.opaque = true;
 					}

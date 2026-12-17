@@ -580,6 +580,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			let outputs = draft.files.filter((f) => {
 				if (f.proven || process.env.PI_UNDO_BASH_REVIEW === "1") return false;
 				const witness = run.witnesses?.get(f.path);
+				if (run.trustedObservedDelegation && !witness?.interrupted) return true;
 				if (!witness?.merge) return witness?.confirmedStamp === f.stamp;
 				if (witness.merge.stamp !== f.stamp) return false;
 				bases.set(f.path, witness.merge.base);

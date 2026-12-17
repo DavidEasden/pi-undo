@@ -88,6 +88,7 @@ Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的�
 | `PI_UNDO_OPERATION_TIMEOUT_MS` | 捕获、撤销和重做操作的超时时间（默认 300 秒）。 |
 | `PI_UNDO_TRUSTED_READ_ONLY_TOOLS` | 已核实只读、无需写锁的自定义工具名称列表，逗号分隔。 |
 | `PI_UNDO_DELEGATE_TOOLS` | 只调度独立启用 pi-undo 的 SDK 会话的自定义工具名称列表，逗号分隔。 |
+| `PI_UNDO_OBSERVED_DELEGATE_TOOLS` | 信任会通过子进程直接改当前工作区的子代理调度器；调用期间会独占当前工作区写入。 |
 
 ## 更多资料
 

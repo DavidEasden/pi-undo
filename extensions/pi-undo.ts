@@ -29,7 +29,8 @@ export interface PiUndoRuntime {
 	readonly toolWrites?: {
 		enable(): void;
 		launchBash?(id: string, input: unknown): Promise<void>;
-		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal, onWait?: (pid: number, detail?: string) => void, scope?: ToolScope, batchId?: string): Promise<{ block: true; reason: string } | undefined>;
+		before(event: ToolCallEvent, builtin: boolean, signal?: AbortSignal, onWait?: (pid: number, detail?: string) => void, scope?: ToolScope,
+			batchId?: string, exclusiveObservation?: boolean, observedDelegation?: boolean): Promise<{ block: true; reason: string } | undefined>;
 		result(event: Pick<ToolResultEvent, "toolCallId" | "toolName" | "input" | "isError">): Promise<void>;
 		end(id: string): Promise<void>;
 	};
@@ -636,7 +637,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			if ("block" in policy) return policy;
 			const enter = () => observer.before(event, policy.builtin, context.signal, (pid, detail) => {
 				context.ui.notify(`pi-undo：${detail ?? `正在等待持锁的 Pi 进程（PID ${pid}）`}；期限内写入结束会自动继续${context.mode === "tui" ? "，按 Esc 可取消本轮" : ""}。`, "info");
-			}, policy.scope, !event.parentToolCallId && batch.length ? leaf?.id : undefined);
+			}, policy.scope, !event.parentToolCallId && batch.length ? leaf?.id : undefined,
+				"exclusiveObservation" in policy && policy.exclusiveObservation, "observedDelegation" in policy && policy.observedDelegation);
 			if (policy.builtin && (Array.isArray(policy.scope) || event.parentToolCallId) && local.owns(event.toolName) && "path" in event.input && typeof event.input.path === "string") {
 				return local.defer(event, context.cwd, event.input.path, enter, (isError) => observer.result({ ...event, isError }));
 			}

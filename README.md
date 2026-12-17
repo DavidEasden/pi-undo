@@ -88,6 +88,7 @@ Set these before starting Pi. See [Operations](docs/operations.md) for the compl
 | `PI_UNDO_OPERATION_TIMEOUT_MS` | Capture, undo and redo operation timeout (default 300 seconds). |
 | `PI_UNDO_TRUSTED_READ_ONLY_TOOLS` | Comma-separated names of verified read-only custom tools that need no write lock. |
 | `PI_UNDO_DELEGATE_TOOLS` | Comma-separated names of custom tools that only dispatch independent pi-undo SDK sessions. |
+| `PI_UNDO_OBSERVED_DELEGATE_TOOLS` | Comma-separated names of trusted subagent runners whose child processes write directly to this workspace. |
 
 ## Documentation
 

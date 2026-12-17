@@ -3,7 +3,7 @@ import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agen
 
 type Tool = ReturnType<ExtensionAPI["getAllTools"]>[number];
 type Call = { id: string; name: string; arguments: Record<string, unknown> };
-type Kind = "read" | "local" | "shell" | "delegate" | "sandbox" | "unknown";
+type Kind = "read" | "local" | "shell" | "delegate" | "observed-delegate" | "sandbox" | "unknown";
 
 const readers = new Set(["read", "ls", "grep", "find"]);
 /** 这些工具只操作会话、网络或诊断状态，不会修改当前工作区。 */
@@ -35,6 +35,7 @@ function kind(tool?: Tool, fallbackName?: string): Kind {
 	// MCP 的提示来自工具作者，不能单凭提示降级。用户必须按注册名明确信任。
 	if (annotations?.readOnlyHint === true && !annotations.destructiveHint && !tool.reachesTools &&
 		trusted("PI_UNDO_TRUSTED_READ_ONLY_TOOLS", name)) return "read";
+	if (!builtin(tool) && !tool?.reachesTools && trusted("PI_UNDO_OBSERVED_DELEGATE_TOOLS", name)) return "observed-delegate";
 	if (!builtin(tool) && trusted("PI_UNDO_DELEGATE_TOOLS", name)) return "delegate";
 	return "unknown";
 }
@@ -47,6 +48,12 @@ export function toolPolicy(tools: readonly Tool[], event: ToolCallEvent, batch: 
 	const roleOf = (name: string) => kind(registry.get(name), name);
 	const call = batch.find((c) => c.id === event.toolCallId && c.name === event.toolName);
 	const writers = batch.filter((c) => roleOf(c.name) !== "read");
+	if (role === "observed-delegate" && !event.parentToolCallId && call &&
+		writers.every((c) => roleOf(c.name) === "observed-delegate")) {
+		// 这些 runner 会把实际文件操作放在独立进程中；父窗口在完整调用期间独占工作区，
+		// 仅把调用前后可核验的文件差异归入父轮次。混合批次仍按未知工具保守处理。
+		return { builtin: false, scope: undefined, exclusiveObservation: true, observedDelegation: true } as const;
+	}
 	if (role === "delegate" || role === "sandbox") {
 		if (!event.parentToolCallId && call && writers.every((c) => roleOf(c.name) === role)) {
 			return { skip: true } as const;
