@@ -54,6 +54,7 @@ Use `/diff` to inspect the latest round, `/undo` to revert it and `/redo` to bri
 | `/undo-gc --dry-run`, `/undo-gc` | Estimate or remove unreferenced objects, leaf caches and stale Git temporary files for the current workspace and backend. |
 | `/undo-gc --compact [--dry-run]` | Compact older manifests without changing snapshot IDs. Add `--dry-run` to estimate savings first. |
 | `/undo-gc --temp [--dry-run]` | Check only stale temporary files in the current private Git stores. |
+| `/undo-gc --dedup [--dry-run]` | Preview or share identical objects across stores on local APFS. Only the current workspace and backend are updated. |
 
 Pi's native `/tree` still works. Each window records only the files it has receipts for. When a merge cannot be proven, the default `write_conflict` result leaves files and conversation untouched.
 
@@ -62,6 +63,7 @@ Input sent during an operation is queued and submitted in order only after full 
 ## How it works
 
 - **Conversation boundaries:** each successful round stores a logical boundary in the Pi session tree and a manifest describing the workspace snapshot. Chat-only rounds record only the boundary and an empty file scope.
+- **On-demand snapshots:** for verified local `write`/`edit` targets and simple default Bash commands such as `rm file` or `mv old new`, both backends capture the affected paths instead of backing up unrelated files. A later tool can expand the scope. Unknown commands, custom tools, changes to ignore rules or uncertain targets require full capture. A path alone is not proof of authorship.
 - **Verifiable writes:** built-in `write`, `edit` and simple Bash redirects are recorded as continuous per-file versions. Simple assignments, finite loops, `printf`/`echo`/`rm` and similar commands can be verified byte-for-byte without re-running them. Commands that are not verifiable (dynamic scripts, generators, custom tools) are not auto-claimed; their changed paths become candidates for `/undo-checkpoint`, while already verified files in the same round still settle normally.
 - **Crash safety:** restores use a write-ahead log and no-clobber file installation, verify content fingerprints and inodes, and leave external replacements untouched. Pending transactions can be replayed with `/undo-recover`.
 - **Parallel windows:** file tools acquire per-target leases and release them after the write; built-in Bash batches coordinate through shared observations and version handoffs. Unrecognized tools and out-of-workspace paths use non-blocking independent observation leases. When two writers touch the same bytes, conflicts are preserved or merged from proven version sources rather than overwritten.
@@ -77,6 +79,8 @@ History lives in `<sessionDir>/.pi-undo/`. With `--no-session`, pi-undo keeps a 
 
 Both backends now compress and share large lists of ignored paths within each store. Old manifests remain readable. **Upgrade all windows sharing a store before writing new snapshots or compacting history**: older versions cannot read the compact format. To reclaim space in an existing workspace, run `/undo-gc --compact --dry-run`, then `/undo-gc --compact`. Each manifest is replaced atomically; rerun after interruption to continue.
 
+On local APFS, idle maintenance can share the physical blocks of identical loose Git objects or filesystem blobs across stores. Each copy remains independent. To process existing objects in a workspace, run `/undo-gc --dedup --dry-run` and then `/undo-gc --dedup`. Git packs are not rewritten. Unsupported systems skip sharing. The report shows logical bytes, not guaranteed reclaimed space; `/undo-storage` may stay unchanged.
+
 History has no size cap. Idle maintenance can remove private Git temporary files at least seven days old, not ordinary snapshots. Manual cleanup is optional; preview it with `/undo-gc --dry-run`. It preserves published manifests, referenced objects, transactions, recovery backups and completed Git packs.
 
 ## Configuration
@@ -86,10 +90,11 @@ Set these before starting Pi. See [Operations](docs/operations.md) for the compl
 | Variable | Purpose |
 | --- | --- |
 | `PI_UNDO_SNAPSHOT_BACKEND=files` | Use the filesystem snapshot backend for new sessions. |
+| `PI_UNDO_FULL_CAPTURE=1` | Use full workspace snapshots for new file-writing rounds instead of on-demand capture. |
 | `PI_UNDO_BASH_REVIEW=1` | Prompt for confirmation on Bash changes instead of auto-confirming verifiable outputs. |
 | `PI_UNDO_TOOL_WAIT_MS` | Maximum wait for a tool write lock (default 60 seconds). |
 | `PI_UNDO_GIT_TIMEOUT_MS` | Per-Git-invocation timeout. |
-| `PI_UNDO_OPERATION_TIMEOUT_MS` | Operation timeout (default 300 seconds; 3,600 seconds for full GC and manifest compaction, including previews). |
+| `PI_UNDO_OPERATION_TIMEOUT_MS` | Operation timeout (default 300 seconds; 3,600 seconds for full GC, manifest compaction and object sharing, including previews). |
 | `PI_UNDO_TRUSTED_READ_ONLY_TOOLS` | Comma-separated names of verified read-only custom tools that need no write lock. |
 | `PI_UNDO_DELEGATE_TOOLS` | Comma-separated names of custom tools that only dispatch independent pi-undo SDK sessions. |
 | `PI_UNDO_OBSERVED_DELEGATE_TOOLS` | Comma-separated names of trusted subagent runners whose child processes write directly to this workspace. |

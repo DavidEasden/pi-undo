@@ -5,7 +5,7 @@
 - `extensions/pi-undo.ts` 处理 Pi 事件及扩展命令，`src/pi-runtime.ts` 连接会话、工作区和存储。
 - `src/controller.ts` 协调撤销与重做，`src/checkpoint-run.ts` 管理输入轮次、检查点和游标，`src/session-history.ts` 重建会话历史并按 ID 筛选分支。每次重建或导航使用当前条目，候选仍需通过会话身份、分支和校验和核验。
 - `src/restore-plan.ts` 根据已校验的清单生成恢复计划，`src/restore-engine.ts` 负责应用、核验和补偿。
-- `src/snapshot-store.ts` 与 `src/filesystem-snapshot-store.ts` 分别处理 Git 和文件快照。`src/git-object-compactor.ts` 负责私有 Git 对象打包，`src/storage-maintenance.ts` 负责空间统计与清理。
+- `src/snapshot-store.ts` 与 `src/filesystem-snapshot-store.ts` 分别处理 Git 和文件快照。`src/git-object-compactor.ts` 负责私有 Git 对象打包，`src/storage-maintenance.ts` 负责空间统计与清理，`src/native-object-dedup.ts` 和 `native/pi-undo-fs/src/dedup.rs` 在快照库锁内核验并共享 APFS 对象。
 - `src/journal.ts`、`src/mutation-journal.ts`、`src/durable-pack.ts` 和 `src/recovery.ts` 负责事务阶段、逐文件日志、持久恢复包和崩溃恢复。
 
 ## 工作原理
@@ -19,6 +19,8 @@
 每个成功记录的轮次包含 Pi 会话树中的逻辑边界，以及描述工作区快照的清单。纯对话轮次只记录会话边界和空的文件范围。Pi 1.3 及以后版本中，`pi.sendMessage(..., { triggerTurn: true })` 触发的内部任务缺少用户输入边界，扩展会跳过这类任务。
 
 默认后端用私有 Git 对象库和临时 index；文件后端直接读写私有文件对象。两者都不碰仓库的正常历史、`HEAD`、reflog 或 stash。
+
+按需检查点的清单可带有排序、去重的 `scopePaths`，路径列表参与清单 ID 和覆盖摘要核验。缺少原始列表的旧局部清单仍按原规则核对整个范围，不能推断子集。工具批次扩大范围时，`src/write-checkpoint.ts` 把已观察路径的原始版本覆盖到扩大后的基线上。跨轮导航按边核对每个路径的来源和版本连续性，必要时从同一私有对象库合成目标树。合成只改变快照，不会提前改写工作区。
 
 恢复按以下顺序执行。
 
