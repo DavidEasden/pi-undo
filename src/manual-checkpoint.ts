@@ -4,7 +4,7 @@ import { lstat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { readScopedEntries } from "./diff-view.ts";
-import { checksum, standaloneRootChanges } from "./encoding.ts";
+import { checksum, coversPaths, standaloneRootChanges } from "./encoding.ts";
 import { FILES_IGNORE_POLICY, type ReviewFile, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
 import { allCompleted, checkOperation } from "./operation-context.ts";
 import { assertNoSymlinkParents, sortedPathOverlaps } from "./path-safety.ts";
@@ -50,10 +50,11 @@ export async function manualObservationConflicts(restore: RestoreEngine, a: Snap
 
 export async function freezeManualDraft(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
 	before: SnapshotManifest, after: SnapshotManifest, run: RunWrites): Promise<ManualDraft | undefined> {
-	if (!run.witnesses?.size || run.failure?.code !== "unattributed_paths" || before.coverage !== "complete" ||
-		after.coverage !== "complete" || before.topologyFingerprint !== after.topologyFingerprint) return;
+	if (!run.witnesses?.size || run.failure?.code !== "unattributed_paths" ||
+		before.topologyFingerprint !== after.topologyFingerprint) return;
 	const excluded = run.manualExcludedRoots ?? [];
 	const paths = [...new Set([...run.witnesses.keys(), ...run.files.keys()])].filter((p) => !sortedPathOverlaps(excluded, p)).sort();
+	if (!coversPaths(before, paths) || !coversPaths(after, paths)) return;
 	const owned = await ownership.ownedPaths(paths), scope = new Set(owned);
 	const ignored = [...before.roots, ...after.roots].flatMap((r) => r.ignoredPresentPaths.map((p) =>
 		r.relativeRoot === "." ? p : r.relativeRoot + "/" + p)).sort();

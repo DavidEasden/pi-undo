@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { readLeafEntries } from "./diff-view.ts";
-import { checksum, standaloneRootChanges } from "./encoding.ts";
+import { readLeafEntries, readScopedEntries } from "./diff-view.ts";
+import { checksum, coversPaths, standaloneRootChanges } from "./encoding.ts";
 import { FILES_IGNORE_POLICY, type CheckpointRecord, type ManifestId, type PathVersion, type RestorePath, type SnapshotManifest } from "./model.ts";
 import { sortedPathOverlaps } from "./path-safety.ts";
+import { ignoredWorkspacePaths, sameEntry } from "./restore-plan.ts";
 import type { RootTopology } from "./root-discovery.ts";
 import { sameImage, type FileImage, type RunWrites } from "./session-file-writes.ts";
-import type { SnapshotStore } from "./snapshot-store.ts";
+import type { SnapshotImage, SnapshotStore } from "./snapshot-store.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 
@@ -23,6 +24,40 @@ export function matches(image: FileImage | null, entry: RestorePath | undefined,
 	return id === entry.blobId;
 }
 
+/** 扩展轮前范围和跨轮导航共用。只从已覆盖的路径取版本，不用现场反推旧内容。 */
+export async function overlayVersions(store: SnapshotStore, topology: RootTopology, base: SnapshotManifest,
+	versions: ReadonlyMap<string, ManifestId>, expanding = false): Promise<SnapshotManifest> {
+	const groups = new Map<ManifestId, string[]>(), images = new Map<string, SnapshotImage>();
+	if (!coversPaths(base, versions.keys())) throw new Error("合成目标超出快照范围");
+	for (const [path, id] of versions) {
+		const paths = groups.get(id) ?? [];
+		paths.push(path);
+		groups.set(id, paths);
+	}
+	const live = await readScopedEntries(store, base, new Set(versions.keys()), true);
+	const ignored = [...ignoredWorkspacePaths(base)].sort();
+	for (const [id, paths] of groups) {
+		const source = await store.loadManifest(id, { immutable: true });
+		if (source.workspaceIdentity !== base.workspaceIdentity || source.topologyFingerprint !== base.topologyFingerprint ||
+			!coversPaths(source, paths)) throw new Error("无法核验路径版本的来源");
+		const previous = await readScopedEntries(store, source, new Set(paths), true);
+		const excluded = [...ignoredWorkspacePaths(source)].sort();
+		for (const path of paths) {
+			const old = previous.get(path), current = live.get(path);
+			if (sortedPathOverlaps(ignored, path) || sortedPathOverlaps(excluded, path)) {
+				if (expanding && !old && !current) continue;
+				throw new WriteConflict([path]);
+			}
+			if (!old && !current || old && current && sameEntry(old.entry, current.entry)) continue;
+			if (current && current.entry.kind !== "file" || old && old.entry.kind !== "file") throw new WriteConflict([path]);
+			if (!old) { images.set(path, null); continue; }
+			if (!old.entry.blobId) throw new Error("缺少原始文件对象");
+			images.set(path, { mode: old.entry.mode, size: old.entry.size, blobId: old.entry.blobId });
+		}
+	}
+	return images.size ? store.patchFileImages(topology, base, images) : base;
+}
+
 export async function settleToolWrites(store: SnapshotStore, ownership: WorkspaceOwnership,
 	topology: RootTopology, before: SnapshotManifest, after: SnapshotManifest, run: RunWrites,
 	diff: () => Promise<readonly string[]>) {
@@ -36,6 +71,7 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 			!sortedPathOverlaps(excluded, p));
 		if (unexplained.length) throw new WriteProofError("unattributed_paths", unexplained);
 	}
+	if (!coversPaths(before, paths) || !coversPaths(after, paths)) throw new WriteProofError("unattributed_paths", paths);
 	const owned = await ownership.ownedPaths(paths);
 	const ignored = [...before.roots, ...after.roots].flatMap((root) => root.ignoredPresentPaths.map((path) =>
 		root.relativeRoot === "." ? path : root.relativeRoot + "/" + path)).sort();
@@ -65,7 +101,8 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 /** 树导航只跨越当前会话的检查点差量。跨多轮时也要证明同一路径的相邻版本连续。 */
 export async function treeWriteScope(store: SnapshotStore, ownership: WorkspaceOwnership,
 	current: SnapshotManifest, target: SnapshotManifest, origin: readonly CheckpointRecord[], destination: readonly CheckpointRecord[],
-	conflicts: (a: SnapshotManifest, b: SnapshotManifest, paths: readonly string[]) => Promise<readonly string[]>) {
+	conflicts: (a: SnapshotManifest, b: SnapshotManifest, paths: readonly string[]) => Promise<readonly string[]>,
+	topology?: RootTopology) {
 	let common = 0;
 	while (common < origin.length && common < destination.length && origin[common]!.checkpointId === destination[common]!.checkpointId) common++;
 	const versions = new Map<string, ManifestId>();
@@ -92,7 +129,11 @@ export async function treeWriteScope(store: SnapshotStore, ownership: WorkspaceO
 		}
 	}
 	const owned = new Set(await ownership.ownedPaths([...versions.keys()].sort()));
-	for (const [p, id] of versions) check(id, target.manifestId, p);
+	// 目标叶只记录该轮覆盖的路径；其他路径沿已核对的版本链取最后一条边。
+	const compose = target.scopePaths && !coversPaths(target, owned);
+	for (const [p, id] of versions) {
+		if (!compose || coversPaths(target, [p])) check(id, target.manifestId, p);
+	}
 	for (const { a, b, paths } of checks.values()) {
 		const scope = [...new Set(paths.filter((p) => owned.has(p)))].sort();
 		if (!scope.length) continue;
@@ -103,5 +144,8 @@ export async function treeWriteScope(store: SnapshotStore, ownership: WorkspaceO
 	const writeVersions = paths.map((p) => transitions.get(p)!);
 	const invalid = await ownership.versions.conflicts(writeVersions);
 	if (invalid.length) throw new WriteConflict(invalid);
-	return { paths, writeVersions };
+	if (!compose) return { paths, writeVersions };
+	if (!topology) throw new Error("缺少树导航的工作区拓扑");
+	const selected = new Map(paths.map((p) => [p, versions.get(p)!]));
+	return { paths, writeVersions, target: await overlayVersions(store, topology, current, selected) };
 }

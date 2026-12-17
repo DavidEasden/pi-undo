@@ -9,6 +9,7 @@ import {
 	assertManifest,
 	canonicalJson,
 	checksum,
+	coversPaths,
 	ignoredPresentClosure,
 	sameWorkspaceSnapshot,
 	topologyFingerprint,
@@ -282,6 +283,8 @@ export interface CaptureOptions {
 	 * 进程重启后由下一次完整 capture 重建。
 	 */
 	readonly persistLeafCache?: boolean;
+	/** 工具路径由调用方在写入前确定，允许后续只恢复已确认的路径子集。 */
+	readonly recordScope?: boolean;
 	/** 结算发布后由空闲维护统一刷新缓存与整理对象，不阻塞检查点。 */
 	readonly deferMaintenance?: boolean;
 	/** 只报告数量和错误类型，不包含路径、文件内容或异常消息。 */
@@ -326,6 +329,10 @@ export interface SnapshotMutationPath {
 	readonly removing: boolean;
 	readonly fileModes: readonly number[];
 }
+
+/** 同一快照库的树合成直接引用已存在的普通文件对象，避免把大文件读入内存再写回。 */
+export type SnapshotImage = import("./session-file-writes.ts").FileImage |
+	{ readonly blobId: string; readonly size: number; readonly mode: number } | null;
 
 export interface SnapshotStore {
 	readonly exactFileModes?: boolean;
@@ -489,10 +496,11 @@ export class SnapshotStore {
 
 	/** 仅在工具执行时的文件版本与整轮快照不同时使用。只重建私有树，不读写用户 index 或工作树。 */
 	async patchFileImages(topology: RootTopology, baseline: SnapshotManifest,
-		images: ReadonlyMap<string, import("./session-file-writes.ts").FileImage | null>): Promise<SnapshotManifest> {
+		images: ReadonlyMap<string, SnapshotImage>): Promise<SnapshotManifest> {
 		if (images.size === 0) return baseline;
-		if (baseline.coverage !== COMPLETE_COVERAGE || baseline.workspaceIdentity !== topology.workspaceIdentity ||
-			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据没有相容的完整基线");
+		SnapshotStore.validateManifest(this, baseline);
+		if (!coversPaths(baseline, images.keys()) || baseline.workspaceIdentity !== topology.workspaceIdentity ||
+			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据超出快照范围");
 		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
 			const checked = await this.loadManifest(baseline.manifestId, { immutable: true });
 			const directory = this.storeDirectory(topology);
@@ -510,6 +518,11 @@ export class SnapshotStore {
 						const image = images.get(root.relativeRoot === "." ? path : root.relativeRoot + "/" + path);
 						if (image === undefined) throw new Error("缺少文件写入凭据");
 						if (image === null) { entries.delete(path); continue; }
+						if ("blobId" in image) {
+							if (!isObjectId(image.blobId)) throw new Error("引用的文件对象 ID 无效");
+							entries.set(path, { relativePath: path, mode: image.mode, size: image.size, objectId: image.blobId });
+							continue;
+						}
 						const objectId = (await this.runGit(["hash-object", "-w", "--stdin"], { cwd: temp, env, stdin: image.bytes })).trim();
 						if (!isObjectId(objectId)) throw new Error("写入凭据 blob ID 无效");
 						entries.set(path, { relativePath: path, mode: image.mode, size: image.bytes.length, objectId });
@@ -522,7 +535,7 @@ export class SnapshotStore {
 					await this.checkStoredObjects(git, treeId, actual);
 					return { ...root, treeId, objectClosure };
 				});
-				return await this.publishManifest(topology, roots, COMPLETE_COVERAGE);
+				return await this.publishManifest(topology, roots, checked.coverage, undefined, true, checked.scopePaths);
 			} finally { await rm(temp, { recursive: true, force: true }); }
 		});
 	}
@@ -660,7 +673,8 @@ export class SnapshotStore {
 			checkOperation();
 			options.onWorkspaceObserved?.();
 			// 基线探测失效和异步增量结算都要求独立的发布结果，不能把旧 ID 当成新证明。
-			const manifest = await this.publishManifest(topology, roots, coverage, undefined, diagnostic?.strategy === "full");
+			const manifest = await this.publishManifest(topology, roots, coverage, undefined, diagnostic?.strategy === "full",
+				options.recordScope && !incremental ? scope : undefined);
 			for (const { root, cacheUpdate } of capturedRoots) {
 				if (cacheUpdate !== undefined) this.rememberVisibleLeaves(cacheUpdate, root.treeId);
 			}
@@ -3028,10 +3042,11 @@ export class SnapshotStore {
 	}
 
 	protected async publishManifest(topology: RootTopology, roots: SnapshotRoot[], coverage: string,
-		persistObjects?: () => Promise<void>, reuse = true): Promise<SnapshotManifest> {
+		persistObjects?: () => Promise<void>, reuse = true, scope?: readonly string[]): Promise<SnapshotManifest> {
 		const storeDirectory = this.storeDirectory(topology);
+		const scopePaths = scope?.length && coverage !== COMPLETE_COVERAGE ? Object.freeze([...new Set(scope)].sort()) : undefined;
 		// 摘要仅查找近期候选。仍须重读磁盘、比较完整路径并完成这次捕获的对象持久化。
-		const key = checksum(canonicalJson({ workspace: topology.workspaceIdentity, topology: topology.fingerprint, coverage,
+		const key = checksum(canonicalJson({ workspace: topology.workspaceIdentity, topology: topology.fingerprint, coverage, recorded: !!scopePaths,
 			roots: roots.map(({ ignoredPresentPaths: _, ...metadata }) => metadata) }));
 		const previous = reuse ? this.recentManifestIds.get(key) : undefined;
 		if (previous) {
@@ -3050,6 +3065,7 @@ export class SnapshotStore {
 			workspaceIdentity: topology.workspaceIdentity,
 			topologyFingerprint: topology.fingerprint,
 			coverage,
+			...(scopePaths && { scopePaths }),
 			roots,
 			createdAt: new Date(this.clock()).toISOString(),
 		};

@@ -844,7 +844,7 @@ it.each([
 		const h = await t.open();
 		const original = FilesystemSnapshotStore.prototype.capture, seen: string[] = [];
 		vi.spyOn(FilesystemSnapshotStore.prototype, "capture").mockImplementation(async function (this: FilesystemSnapshotStore, topology, scope, options) {
-			if (scope === undefined && !options?.onWorkspaceObserved) {
+			if (!options?.onWorkspaceObserved && (scope === undefined || (scope.length === 1 && scope[0] === "A"))) {
 				const value = await t.disk("A");
 				seen.push(value);
 				if (stage === "before" || (stage === "after" && value !== "0")) {

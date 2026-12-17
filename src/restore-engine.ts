@@ -2151,7 +2151,8 @@ export class RestoreEngine {
 		mutationJournal: MutationJournal | undefined,
 		check: VisibleSubsetCheck,
 	): Promise<void> {
-		if (allowedManifests.some((manifest) => manifest.coverage !== "complete")) {
+		if (allowedManifests.some((manifest) => manifest.coverage !== "complete" &&
+			(!manifest.scopePaths || !check.scopePaths))) {
 			return;
 		}
 		const allowedPaths = new Set<string>();

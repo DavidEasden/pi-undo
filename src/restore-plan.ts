@@ -1,4 +1,4 @@
-import { canonicalJson, checksum } from "./encoding.ts";
+import { canonicalJson, checksum, coversPaths } from "./encoding.ts";
 import { FILES_IGNORE_POLICY, GIT_DEPENDENCY_IGNORE_POLICY, isDependencyBoundary, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import { sortedPathIsCovered, sortedPathOverlaps, sortDeletePaths, sortWritePaths } from "./path-safety.ts";
 
@@ -116,6 +116,8 @@ export function assertCompatibleManifests(
 	const scopedCoverage = scope === undefined
 		? undefined
 		: `paths:${checksum(canonicalJson([...scope]))}`;
+	if (scope && (current.scopePaths || target.scopePaths) &&
+		[current, target].every((m) => m.coverage === scopedCoverage || coversPaths(m, scope))) return;
 	if (current.coverage === target.coverage) {
 		if (
 			scopedCoverage !== undefined && current.coverage !== "complete" &&

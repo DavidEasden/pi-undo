@@ -1,0 +1,121 @@
+import { randomBytes } from "node:crypto";
+import { lstat, readdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { afterEach, expect, it, vi } from "vitest";
+
+import { assertManifest, canonicalJson, checksum } from "../src/encoding.ts";
+import { assertCompatibleManifests } from "../src/restore-plan.ts";
+import { closeHarness, createFreshHarness, createHarness, readValue, setUpRun, type SdkHarness } from "./pi-sdk.fixture.ts";
+
+afterEach(() => { vi.unstubAllEnvs(); });
+const tools = ["write", "edit", "bash"];
+const invoke = (tool: string, input: Parameters<typeof fauxToolCall>[1]) =>
+	fauxAssistantMessage(fauxToolCall(tool, input), { stopReason: "toolUse" });
+
+async function snapshot(h: SdkHarness) {
+	const cp = h.runtime().controller.listCheckpoints().at(-1)!;
+	expect(cp, JSON.stringify(h.notices)).toBeDefined();
+	const source = h.runtime().diffSource!;
+	return { cp, before: await source.loadManifest(cp.beforeManifestId), after: await source.loadManifest(cp.afterManifestId) };
+}
+
+async function storedBytes(sessionDir: string, backend: string) {
+	const root = join(sessionDir, ".pi-undo", backend === "git" ? "" : "files-v1", "stores");
+	let bytes = 0;
+	for (const file of await readdir(root, { recursive: true })) {
+		const st = await lstat(join(root, file));
+		if (st.isFile()) bytes += st.size;
+	}
+	return bytes;
+}
+
+it.for(["git", "files"])("%s 连续扩展写入范围，保留首个版本；重启撤销重做和清理都不保存无关大文件", async (backend) => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
+	let next: SdkHarness | undefined;
+	const other = join(temp.workspace, "大型资源.zip"), created = join(temp.workspace, "new.txt");
+	const bytes = randomBytes(4 * 1024 * 1024);
+	try {
+		await writeFile(other, bytes);
+		h.faux.setResponses([
+			invoke("edit", { path: "value.txt", edits: [{ oldText: "before", newText: "中间" }] }),
+			invoke("write", { path: "new.txt", content: "新增" }),
+			invoke("write", { path: "value.txt", content: "最终" }),
+			fauxAssistantMessage("完成"),
+		]);
+		await h.session.prompt("修改多个文件");
+		const { cp, before, after } = await snapshot(h);
+		expect(cp.changedPaths).toEqual(["new.txt", "value.txt"]);
+		expect(before.scopePaths).toEqual(cp.changedPaths);
+		expect(after.scopePaths).toEqual(cp.changedPaths);
+		expect(() => assertCompatibleManifests(before, after, new Set(["new.txt"]))).not.toThrow();
+		expect(() => assertCompatibleManifests(before, after, new Set(["未捕获"]))).toThrow();
+		const { manifestId, ...bad } = { ...before, scopePaths: ["未捕获"] };
+		expect(() => assertManifest({ ...bad, manifestId: checksum(canonicalJson(bad)) })).toThrow();
+		await h.session.prompt("/diff");
+		await h.session.prompt("/undo-gc");
+		expect(h.notices.at(-1)?.text).toContain("已清理");
+		const original = h.session.sessionFile!;
+		await closeHarness(h, temp.sessionDir);
+		next = await createHarness({ workspace: temp.workspace, agentDir: temp.agentDir, tools, sessionManager: SessionManager.open(original) });
+		await next.session.prompt("/undo");
+		expect(await readValue(temp.workspace)).toBe("before\n");
+		await expect(lstat(created)).rejects.toMatchObject({ code: "ENOENT" });
+		await next.session.prompt("/redo");
+		expect(await readValue(temp.workspace)).toBe("最终");
+		expect(await readFile(created, "utf8")).toBe("新增");
+		expect((await readFile(other)).equals(bytes)).toBe(true);
+		expect(await storedBytes(temp.sessionDir, backend)).toBeLessThan(bytes.length / 4);
+	} finally {
+		if (next) await closeHarness(next, temp.sessionDir);
+		await closeHarness(h, temp.sessionDir);
+	}
+});
+
+it.for(["git", "files"])("%s 只采集可核验 Bash 目标，删除可恢复；动态脚本执行前升级为完整范围", async (backend) => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
+	try {
+		await writeFile(join(temp.workspace, "large.bin"), randomBytes(2 * 1024 * 1024));
+		h.faux.setResponses([invoke("bash", { command: "rm value.txt" }), fauxAssistantMessage("完成")]);
+		await h.session.prompt("删除");
+		const first = await snapshot(h);
+		expect(first.cp.changedPaths).toEqual(["value.txt"]);
+		expect(first.before.scopePaths).toEqual(["value.txt"]);
+		await h.session.prompt("/undo");
+		expect(await readValue(temp.workspace)).toBe("before\n");
+		expect(await storedBytes(temp.sessionDir, backend)).toBeLessThan(1024 * 1024);
+		h.faux.setResponses([invoke("write", { path: "value.txt", content: "修改" }),
+			invoke("bash", { command: "test -f value.txt && wc -c < value.txt" }), fauxAssistantMessage("完成")]);
+		await h.session.prompt("修改后执行未知命令");
+		const second = await snapshot(h);
+		expect(second.before.coverage).toBe("complete");
+		expect(second.cp.changedPaths).toEqual(["value.txt"]);
+		expect(await storedBytes(temp.sessionDir, backend)).toBeGreaterThan(2 * 1024 * 1024);
+		await h.session.prompt("/undo");
+		expect(await readValue(temp.workspace)).toBe("before\n");
+	} finally { await closeHarness(h, temp.sessionDir); }
+});
+
+it.for(["git", "files"])("%s 跨多轮树导航按各路径最后版本合成，不覆盖范围外文件", async (backend) => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+	const { temp, harness: h } = await createFreshHarness();
+	try {
+		const unrelated = join(temp.workspace, "unrelated"), second = join(temp.workspace, "second");
+		for (const [name, value] of [["value.txt", "第一轮"], ["second", "第二轮"], ["value.txt", "第三轮"]] as const) {
+			setUpRun(h.faux, name, value, "完成");
+			await h.session.prompt("修改 " + name);
+		}
+		const [first, , last] = h.runtime().controller.listCheckpoints();
+		await writeFile(unrelated, "其他窗口");
+		expect((await h.session.navigateTree(first!.userEntryId, { summarize: false })).cancelled).toBe(false);
+		expect(await readValue(temp.workspace)).toBe("before\n");
+		await expect(lstat(second)).rejects.toMatchObject({ code: "ENOENT" });
+		expect((await h.session.navigateTree(last!.endLeafId, { summarize: false })).cancelled).toBe(false);
+		expect(await readValue(temp.workspace)).toBe("第三轮");
+		expect(await readFile(second, "utf8")).toBe("第二轮");
+		expect(await readFile(unrelated, "utf8")).toBe("其他窗口");
+	} finally { await closeHarness(h, temp.sessionDir); }
+});

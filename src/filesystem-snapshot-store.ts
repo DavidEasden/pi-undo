@@ -3,7 +3,7 @@ import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
-import { canonicalJson, checksum, ignoredPresentClosure, topologyFingerprint } from "./encoding.ts";
+import { canonicalJson, checksum, coversPaths, ignoredPresentClosure, topologyFingerprint } from "./encoding.ts";
 import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, captureWorkspaceLeaves, readWorkspaceLeaf, safeFilePath, scanFileWorkspace } from "./filesystem-workspace.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import { NativeSmallObjectPublisher } from "./native-small-objects.ts";
@@ -13,7 +13,7 @@ import type { RootTopology } from "./root-discovery.ts";
 import { directoryNames, type StorageSweep } from "./storage-maintenance.ts";
 import {
 	captureCoverage, captureExclusions, isWithin, mapConcurrentOrdered, SnapshotStore, SnapshotStoreError,
-	type CaptureOptions, type SnapshotBlobRequest, type SnapshotMutationPath, type VisibleLeafOptions,
+	type CaptureOptions, type SnapshotBlobRequest, type SnapshotImage, type SnapshotMutationPath, type VisibleLeafOptions,
 } from "./snapshot-store.ts";
 
 type FileLeaf = Omit<RestorePath, "rootHash" | "kind" | "blobId"> & { kind: "file" | "symlink"; blobId: string };
@@ -265,15 +265,16 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				}
 			}
 			checkOperation();
-			return this.publishManifest(topology, [root], coverage, persistObjects);
+			return this.publishManifest(topology, [root], coverage, persistObjects, true, options.recordScope ? scope : undefined);
 		});
 	}
 
 	override async patchFileImages(topology: RootTopology, baseline: SnapshotManifest,
-		images: ReadonlyMap<string, import("./session-file-writes.ts").FileImage | null>): Promise<SnapshotManifest> {
+		images: ReadonlyMap<string, SnapshotImage>): Promise<SnapshotManifest> {
 		if (images.size === 0) return baseline;
-		if (baseline.coverage !== "complete" || baseline.workspaceIdentity !== topology.workspaceIdentity ||
-			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据没有相容的完整基线");
+		SnapshotStore.validateManifest(this, baseline);
+		if (!coversPaths(baseline, images.keys()) || baseline.workspaceIdentity !== topology.workspaceIdentity ||
+			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据超出快照范围");
 		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
 			const { root, directory, leaves } = await this.tree(baseline.manifestId);
 			const result = new Map(leaves.map((e) => [e.relativePath, e]));
@@ -282,6 +283,12 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			for (const [path, image] of images) {
 				safeFilePath(topology.workspaceIdentity, path);
 				if (image === null) { result.delete(path); continue; }
+				if ("blobId" in image) {
+					if (!DIGEST.test(image.blobId)) fail("文件对象摘要无效");
+					await readObject(join(blobs, image.blobId), image.blobId, image.size);
+					result.set(path, { relativePath: path, kind: "file", mode: image.mode, size: image.size, blobId: image.blobId });
+					continue;
+				}
 				const blobId = checksum(image.bytes);
 				await writer.add(blobId, image.bytes);
 				result.set(path, { relativePath: path, kind: "file", mode: image.mode, size: image.bytes.length, blobId });
@@ -289,9 +296,9 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			const sorted = validateLeaves([...result.values()].sort((a, b) => a.relativePath < b.relativePath ? -1 : 1), topology.workspaceIdentity);
 			const tree = Buffer.from(canonicalJson(sorted)), treeId = checksum(tree);
 			const trees = join(directory, "trees");
-			return this.publishManifest(topology, [{ ...root, treeId, objectClosure: treeId }], "complete", async () => {
+			return this.publishManifest(topology, [{ ...root, treeId, objectClosure: treeId }], baseline.coverage, async () => {
 				await allCompleted([writer.flush().then(() => fsyncDirectory(blobs)), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
-			});
+			}, true, baseline.scopePaths);
 		});
 	}
 

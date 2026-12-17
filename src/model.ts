@@ -68,6 +68,8 @@ export interface SnapshotManifest {
 	readonly workspaceIdentity: WorkspaceFingerprint;
 	readonly topologyFingerprint: TopologyFingerprint;
 	readonly coverage: string;
+	/** 工具快照额外保存已核验的路径全集；未列出的路径既不证明存在，也不证明缺失。 */
+	readonly scopePaths?: readonly string[];
 	readonly roots: readonly SnapshotRoot[];
 	readonly createdAt: string;
 }

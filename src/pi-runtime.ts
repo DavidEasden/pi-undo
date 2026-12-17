@@ -26,7 +26,7 @@ import {
 	type SettlementDiagnostic,
 } from "./controller.ts";
 import { finalizeDurablePack, hasDurablePack, loadDurablePack } from "./durable-pack.ts";
-import { canonicalJson, checksum, sameWorkspaceSnapshot } from "./encoding.ts";
+import { canonicalJson, checksum, coversPaths, sameWorkspaceSnapshot } from "./encoding.ts";
 import { projectHistory } from "./history-projection.ts";
 import {
 	applyResolvedAfter, entryParent, findLastIndex, findUserEntryAfter, historyView, isRecord, logicalLeafAt,
@@ -55,7 +55,7 @@ import { COMMAND_LOCK_WAIT_MS, WorkspaceLock, WorkspaceLockError } from "./works
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites, type FileImage } from "./session-file-writes.ts";
 import { reconcileToolChanges, verifyWorktreeMerge } from "./worktree-checkpoint.ts";
-import { settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
+import { overlayVersions, settleToolWrites, treeWriteScope, WriteConflict } from "./write-checkpoint.ts";
 import { admitManualFiles, fileStamp, freezeManualDraft, manualObservationConflicts } from "./manual-checkpoint.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -129,11 +129,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		: new SnapshotStore({ storeRoot: privateRoot, discovery });
 	// 工具窗口内每侧的真实 HEAD 独立绑定快照，不能从当前 HEAD 或按拓扑 fingerprint 覆盖的缓存倒推。
 	const toolTopologies = new WeakMap<SnapshotManifest, RootTopology>();
-	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, () => capture(),
+	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, (paths) => capture(paths),
 		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths, excluded) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
 			return manualObservationConflicts(restore, left, right, paths, excluded);
-		}, (signal) => controller!.beforeFileTool(signal), backend === "git"
+		}, (signal, paths) => controller!.beforeFileTool(signal, paths), backend === "git"
 			? (run, a, b, unknown, sibling) => verifyWorktreeMerge(discovery, store, ownership, run, a, b, toolTopologies.get(a), toolTopologies.get(b), unknown, sibling)
 			: undefined, backend === "git" ? discovery : undefined, backend === "git" ? {
 			path: join(privateRoot, "worktree-receipts", checksum(canonicalJson(sessionIdentity)) + ".json"),
@@ -171,7 +171,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
 		const manifest = await store.capture(topology, scopePaths, {
-			onWorkspaceObserved, topologyAlreadyValidated: true,
+			onWorkspaceObserved, topologyAlreadyValidated: true, recordScope: true,
 			// 此处刚完成 discover；工具链结算另按实际写入凭据核对范围，
 			// post-capture topology 校验在锁内是冗余的，跳过以节省一次全量目录扫描。
 			skipPostTopologyCheck: true,
@@ -210,8 +210,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
 		rememberTopology(topology);
-		return store.captureBaseline(topology, baseline, undefined, {
-			onWorkspaceObserved, topologyAlreadyValidated: true,
+		const scope = onWorkspaceObserved ? undefined : baseline.scopePaths;
+		return store.captureBaseline(topology, baseline, scope, {
+			onWorkspaceObserved, topologyAlreadyValidated: true, recordScope: true,
 			deferMaintenance: true,
 			...(options.skipBaselineProbe === true ? { skipBaselineProbe: true } : {}),
 			// captureBaselineWithWorkspaceLock 已持有工作区独占锁，且此处刚完成 discover；
@@ -517,7 +518,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		try {
 			const images = await allCompleted([edge.left, edge.right].map(async id => {
 				const manifest = await data.loadManifest(id, { immutable: true });
-				if (manifest.workspaceIdentity !== ownership.workspace || manifest.coverage !== "complete") return;
+				if (manifest.workspaceIdentity !== ownership.workspace || !coversPaths(manifest, [edge.path])) return;
 				const leaf = (await readLeafEntries(data, manifest, new Set([edge.path]))).get(edge.path);
 				if (!leaf || leaf.entry.kind !== "file" || !leaf.entry.blobId || leaf.entry.size > FRAGMENT_BYTES) return;
 				const bytes = await data.readBlob(id, leaf.rootPath, leaf.entry.blobId, leaf.entry.relativePath);
@@ -569,8 +570,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return boundary < 0 ? [] : sessionStateFor(session, branch[boundary]!.id as string).getCheckpoints(sessionIdentity);
 		},
 		reviewOpaque: async (before, run) => {
-			const after = await withCaptureRetry(() => capture());
-			if (before.coverage !== "complete" || after.coverage !== "complete" || before.topologyFingerprint !== after.topologyFingerprint) return { after };
+			const after = await withCaptureRetry(() => capture(before.scopePaths));
+			if (before.coverage !== after.coverage || (!before.scopePaths && before.coverage !== "complete") ||
+				before.topologyFingerprint !== after.topologyFingerprint) return { after };
 			const delta = await dependencies.changedPaths(before, after);
 			// 轮后无须恢复文件，保留对话和历史，不复活已失效的文件版本头。
 			if (!delta.length) return { after, versions: [] };
@@ -614,8 +616,13 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (!await manualSessionBound()) throw new Error("无法核验补点会话身份");
 			return admitManualFiles(store, ownership, restore, before, after, await capture(files.map((f) => f.path)), files, undefined, claimBudgetMs);
 		},
-		captureObservedInput: (baseline, observed) =>
-			baseline ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(undefined, observed),
+		captureObservedInput: (baseline, observed, paths) =>
+			baseline && !paths ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(paths, observed),
+		expandInput: async (before, paths) => {
+			const current = await capture(paths);
+			const topology = toolTopologies.get(current)!;
+			return overlayVersions(store, topology, current, new Map(before.scopePaths!.map((p) => [p, before.manifestId])), true);
+		},
 		settleToolWrites: async (before, after, run) => {
 			const topology = captureTopologies.get(after.topologyFingerprint);
 			if (topology === undefined) throw new Error("结算拓扑已失效");
@@ -632,9 +639,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return settled;
 		},
 		treeWriteScope: (current, target, origin, destination) => treeWriteScope(store, ownership, current, target, origin, destination,
-			(a, b, paths) => restore.manifestConflicts(a, b, paths)),
+			(a, b, paths) => restore.manifestConflicts(a, b, paths), toolTopologies.get(current)),
 		fragmentRestore: async (versions, sourceId, targetId, conflicts, action, partial) => {
-			const [rollback, source, target] = await allCompleted([capture(), store.loadManifest(sourceId, { immutable: true }),
+			const [rollback, source, target] = await allCompleted([capture(versions.map((v) => v.path)), store.loadManifest(sourceId, { immutable: true }),
 				store.loadManifest(targetId, { immutable: true })]);
 			const topology = toolTopologies.get(rollback);
 			if (!topology || [source, target].some(m => m.topologyFingerprint !== rollback.topologyFingerprint)) return;

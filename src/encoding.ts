@@ -71,6 +71,15 @@ export function sameWorkspaceSnapshot(left: SnapshotManifest, right: SnapshotMan
 	});
 }
 
+/** 原有局部清单只有范围摘要，仍需完整匹配；新工具清单可证明精确子集。 */
+export function coversPaths(manifest: SnapshotManifest, paths: Iterable<string>): boolean {
+	if (manifest.coverage === "complete") return true;
+	if (!manifest.scopePaths) return false;
+	const covered = new Set(manifest.scopePaths);
+	for (const path of paths) if (!covered.has(path)) return false;
+	return true;
+}
+
 export function ignoredPresentClosure(
 	root: Pick<SnapshotRoot, "coverage" | "ignorePolicy" | "ignoredPresentPaths">,
 ): string {
@@ -100,8 +109,10 @@ export function topologyFingerprint(
 
 /** 补记可排除工具窗口中新建或移除的独立子根；既有根身份、子模块或覆盖范围变化都不能这样解释。 */
 export function standaloneRootChanges(left: SnapshotManifest, right: SnapshotManifest): readonly string[] | undefined {
-	if (left.workspaceIdentity !== right.workspaceIdentity || left.coverage !== "complete" || right.coverage !== "complete") return;
-	if (left.topologyFingerprint === right.topologyFingerprint) return [];
+	if (left.workspaceIdentity !== right.workspaceIdentity) return;
+	if (left.topologyFingerprint === right.topologyFingerprint && (left.coverage === "complete" || left.scopePaths) &&
+		(right.coverage === "complete" || right.scopePaths)) return [];
+	if (left.coverage !== "complete" || right.coverage !== "complete") return;
 	const a = new Set(left.roots.map((r) => r.relativeRoot)), b = new Set(right.roots.map((r) => r.relativeRoot));
 	const changes = [...left.roots.filter((r) => !b.has(r.relativeRoot)), ...right.roots.filter((r) => !a.has(r.relativeRoot))];
 	if (changes.some((r) => r.parentRoot === null || r.state !== "active" || r.gitlinkOid !== undefined) ||
@@ -114,6 +125,14 @@ export function assertManifest(value: unknown): SnapshotManifest {
 	const record = assertRecord(value, "invalid_manifest", "manifest 必须是对象");
 	assertSchemaVersion(record, "manifest");
 	assertManifestFields(record);
+	if (record.scopePaths !== undefined) {
+		const paths = record.scopePaths;
+		if (!record.coverage.startsWith("paths:") || !Array.isArray(paths) || !paths.length ||
+			paths.some((p) => typeof p !== "string" || p === "." || /(?:^|\/)\.git(?:\/|$)/i.test(p))) {
+			fail("invalid_manifest", "工具清单作用域无效");
+		}
+		assertScopePaths(paths, record.coverage);
+	}
 
 	assertRoots(record.roots);
 	if (record.topologyFingerprint !== topologyFingerprint(record.workspaceIdentity, record.roots)) {

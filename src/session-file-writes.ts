@@ -12,6 +12,7 @@ import { fileStamp } from "./manual-checkpoint.ts";
 import type { RootDiscovery, SiblingCheckout } from "./root-discovery.ts";
 import { SiblingWrites, type SiblingHistory, type SiblingMerge, type SiblingWindow } from "./sibling-worktree.ts";
 import { FRAGMENT_BYTES } from "./text-fragments.ts";
+import { changesNeedFullCapture } from "./settlement-scope.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { allCompleted, configuredTimeout, withCaptureRetry } from "./operation-context.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
@@ -98,10 +99,10 @@ export class SessionFileWrites {
 	private enabled = false;
 
 	constructor(private readonly ownership: WorkspaceOwnership, private readonly exactModes: boolean,
-		private readonly snapshot: () => Promise<SnapshotManifest>,
+		private readonly snapshot: (paths?: readonly string[]) => Promise<SnapshotManifest>,
 		private readonly changed: (a: SnapshotManifest, b: SnapshotManifest) => Promise<readonly string[]>,
 		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[], excludedRoots: readonly string[]) => Promise<readonly string[]>,
-		private readonly beforeFileTool?: (signal?: AbortSignal) => Promise<void>,
+		private readonly beforeFileTool?: (signal?: AbortSignal, paths?: readonly string[]) => Promise<void>,
 		private readonly verifyMerge?: (run: RunWrites, before: SnapshotManifest, after: SnapshotManifest,
 			unknown: ReadonlySet<string>, sibling?: SiblingMerge) => Promise<ReadonlyMap<string, MergeReceipt> | undefined>,
 		private readonly siblingDiscovery?: RootDiscovery,
@@ -128,14 +129,27 @@ export class SessionFileWrites {
 		return { sibling, path };
 	}
 
-	private async observeOpaque(run: RunWrites, workspaceWide = false, signal?: AbortSignal, observedDelegation = false) {
+	/** 只信任宿主已核对的整批内置工具参数，不能用命令片段推断范围，也不缩小写入栅栏。 */
+	private async capturePaths(event: ToolCallEvent, builtin: boolean, scope?: ToolScope) {
+		if (!builtin || !scope || process.env.PI_UNDO_FULL_CAPTURE === "1") return;
+		const requested = "workspacePaths" in scope
+			? event.toolName === "bash" && !event.parentToolCallId && !scope.workspacePaths.length ? scope.bashTargets : undefined
+			: scope;
+		if (!requested?.length || requested.length > 512) return;
+		const local = await this.ownership.localTargets(requested);
+		if (!local || changesNeedFullCapture(local)) return;
+		return [...new Set(local)].sort();
+	}
+
+	private async observeOpaque(run: RunWrites, workspaceWide = false, signal?: AbortSignal, observedDelegation = false,
+		paths?: readonly string[]) {
 		const previous = this.opaqueRuns.get(run);
 		this.opaqueRuns.set(run, {
 			workspaceWide: workspaceWide && previous?.workspaceWide !== false,
 			observedDelegation: observedDelegation && (previous?.observedDelegation ?? true),
 		});
 		// 同批工具共用一次预检。失败不阻止工具执行，但保留原始拒绝，结算时不能用新现场补采 before。
-		this.opaqueBefore ??= withCaptureRetry(this.snapshot, { signal });
+		this.opaqueBefore ??= withCaptureRetry(() => this.snapshot(paths), { signal });
 		await this.opaqueBefore.catch(() => {});
 	}
 
@@ -228,7 +242,8 @@ export class SessionFileWrites {
 		// Pi 逐项预检。一次争用失败后，同一条助手消息的其余写入不能各自再排一轮队。
 		if (batchId && this.failedBatch?.id === batchId) return { block: true, reason: this.failedBatch.reason };
 		// 不能先取工具栅栏再等输入快照的工作区锁：恢复事务使用相反的取锁顺序。
-		await this.beforeFileTool?.(signal);
+		const paths = await this.capturePaths(event, builtin, scope);
+		await this.beforeFileTool?.(signal, paths);
 		await this.resumeSibling;
 		if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };
 		const run = this.run ?? { files: new Map(), versions: new Map(), opaque: false } as RunWrites;
@@ -313,7 +328,7 @@ export class SessionFileWrites {
 		} else if (!independent) this.mergeShell = undefined;
 		if (!builtin || (event.toolName !== "write" && event.toolName !== "edit")) {
 			await this.observeOpaque(run, held.workspaceWide || exclusiveObservation, signal,
-				observedDelegation && exclusiveObservation);
+				observedDelegation && exclusiveObservation, paths);
 			if (process.env.PI_UNDO_BASH_REVIEW !== "1" && builtin && held.workspaceWide && event.toolName === "bash") {
 				call.input = checksum(canonicalJson(event.input));
 				call.outputs = await prepareBashOutputs(this.ownership.workspace, event.input.command);
@@ -352,7 +367,7 @@ export class SessionFileWrites {
 				return { block: true, reason: "pi-undo：无法核验嵌套写入目标，未执行工具。" };
 			}
 			this.bashReceipts = null;
-			await this.observeOpaque(run, false, signal);
+			await this.observeOpaque(run, false, signal, false, paths);
 		}
 	}
 
@@ -528,7 +543,7 @@ export class SessionFileWrites {
 				try {
 					const before = await baseline;
 					stage = "after";
-					const after = await withCaptureRetry(this.snapshot);
+					const after = await withCaptureRetry(() => this.snapshot(before.scopePaths));
 					stage = "compare";
 					// 局部工具取证失败也不能使并行窗口的目标失效或进入本窗口的补记列表。
 					const scope = (await lease)?.localPaths;

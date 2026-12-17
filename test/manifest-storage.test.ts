@@ -149,6 +149,8 @@ it("迁移最后一步清单发生变化则停止；失败不破坏旧格式，�
 });
 
 async function legacyRound(temp: TempRoot, h: SdkHarness, backend: string) {
+	// 模拟升级前包含整个工作区忽略列表的清单。
+	vi.stubEnv("PI_UNDO_FULL_CAPTURE", "1");
 	await ignored(temp.workspace);
 	setUpRun(h.faux, "value.txt", "新版", "完成");
 	await h.session.prompt("改文件");

@@ -62,7 +62,7 @@ export interface ControllerDependencies {
 		before: SnapshotManifest; after: SnapshotManifest; changedPaths: readonly string[]; skippedNestedPaths: number;
 	}>;
 	readonly treeWriteScope?: (current: SnapshotManifest, target: SnapshotManifest, origin: readonly CheckpointRecord[],
-		destination: readonly CheckpointRecord[]) => Promise<{ paths: readonly string[]; writeVersions: readonly PathVersion[] }>;
+		destination: readonly CheckpointRecord[]) => Promise<{ paths: readonly string[]; writeVersions: readonly PathVersion[]; target?: SnapshotManifest }>;
 	/** 仅在文件版本不同且检查点有工具凭据时准备片段事务；不能证明独立则不移动会话。 */
 	readonly fragmentRestore?: (versions: readonly PathVersion[], source: ManifestId, target: ManifestId, conflicts: readonly string[], action: "undo" | "redo", partial?: boolean) =>
 		Promise<{ rollback: SnapshotManifest; target: SnapshotManifest; versions: PathVersion[] } | undefined>;
@@ -92,7 +92,8 @@ export interface ControllerDependencies {
 	/** 写入凭据模式下，尚未调用可写工具的轮次只需一份持久的空作用域清单。 */
 	readonly captureSessionOnly?: () => Promise<SnapshotManifest>;
 	/** 能证明不再读取工作区的后端，可在私有快照落盘期间让模型开始输出。 */
-	readonly captureObservedInput?: (baseline: SnapshotManifest | undefined, observed: () => void) => Promise<SnapshotManifest>;
+	readonly captureObservedInput?: (baseline: SnapshotManifest | undefined, observed: () => void, paths?: readonly string[]) => Promise<SnapshotManifest>;
+	readonly expandInput?: (before: SnapshotManifest, paths?: readonly string[]) => Promise<SnapshotManifest>;
 	readonly captureBaseline?: (
 		baseline: SnapshotManifest,
 		onDiagnostics?: (diagnostic: CaptureDiagnostic) => void,
@@ -365,6 +366,7 @@ export class UndoControllerImpl implements UndoController {
 		readonly token: symbol;
 		readonly promise: Promise<void>;
 		readonly observed?: Promise<void>;
+		readonly paths?: readonly string[];
 	} | undefined;
 	private readonly inputRun: InputRun;
 	private deferAgentStartUntilMessageEnd = false;
@@ -586,33 +588,46 @@ export class UndoControllerImpl implements UndoController {
 	}
 
 	/** 并行工具共用同一基线；现场读取结束后可执行，私有发布仍由结算等待。 */
-	async beforeFileTool(signal?: AbortSignal): Promise<void> {
+	async beforeFileTool(signal?: AbortSignal, paths?: readonly string[]): Promise<void> {
 		if (signal?.aborted) return;
 		const run = this.runCompletion;
 		if (run?.deferredInput !== undefined) {
 			const text = run.deferredInput;
 			delete run.deferredInput;
-			this.startInputCapture(text);
+			this.startInputCapture(text, paths);
 		}
-		const pending = this.pendingInputCapture;
-		if (!pending) return;
-		const observed = pending.observed ? Promise.race([pending.observed, pending.promise]) : pending.promise;
-		if (!signal) return observed;
-		// Esc 放弃本次工具，不放弃尚在落盘的检查点。不要让 SDK 等到整棵树读完才确认中断。
-		let stop!: () => void;
-		const aborted = new Promise<void>((resolve) => { stop = resolve; signal.addEventListener("abort", stop, { once: true }); });
-		try { await Promise.race([observed, aborted]); }
-		finally { signal.removeEventListener("abort", stop); }
+		const includes = (held?: readonly string[]) => !held || paths?.every((p) => held.includes(p));
+		// 后续批次和并行嵌套调用可能扩大范围。串行扩展，只在原基线已落盘后合成。
+		while (!signal?.aborted && this.runCompletion === run && !this.disposed) {
+			if (!this.pendingInputCapture) {
+				const staged = this.staged, held = staged?.before.scopePaths;
+				if (!staged || !held || includes(held) || !this.dependencies.expandInput) return;
+				const union = paths && [...new Set([...held, ...paths])].sort();
+				this.startInputCapture(staged.rawPrompt, union && union.length <= 512 ? union : undefined, staged.before);
+			}
+			const pending = this.pendingInputCapture!;
+			const covered = includes(pending.paths);
+			const ready = covered && pending.observed ? Promise.race([pending.observed, pending.promise]) : pending.promise;
+			if (!signal) await ready;
+			else {
+				// Esc 放弃本次工具，不放弃尚在落盘的检查点。
+				let stop!: () => void;
+				const aborted = new Promise<void>((resolve) => { stop = resolve; signal.addEventListener("abort", stop, { once: true }); });
+				try { await Promise.race([ready, aborted]); }
+				finally { signal.removeEventListener("abort", stop); }
+			}
+			if (covered) return;
+		}
 	}
 
-	private startInputCapture(text: string): void {
+	private startInputCapture(text: string, paths?: readonly string[], previous?: SnapshotManifest): void {
 		this.inputRun.startKeepAlive();
 		const token = Symbol("input-capture");
 		let notifyObserved: (() => void) | undefined;
-		const observed = this.dependencies.captureObservedInput && this.dependencies.requiresToolProof?.()
+		const observed = !previous && this.dependencies.captureObservedInput && this.dependencies.requiresToolProof?.()
 			? new Promise<void>((resolve) => { notifyObserved = resolve; }) : undefined;
-		const promise = this.runBackground(() => this.captureInputForToken(text, token, notifyObserved), true);
-		this.pendingInputCapture = { token, promise, observed };
+		const promise = this.runBackground(() => this.captureInputForToken(text, token, notifyObserved, paths, previous), true);
+		this.pendingInputCapture = { token, promise, observed, paths };
 		void promise.then(() => {
 			if (this.pendingInputCapture?.token === token) this.pendingInputCapture = undefined;
 		});
@@ -732,7 +747,7 @@ export class UndoControllerImpl implements UndoController {
 		}
 	}
 
-	private async captureInputBaseline(onObserved?: () => void): Promise<{ manifest: SnapshotManifest; changeCursor?: SettledChangeCursor }> {
+	private async captureInputBaseline(onObserved?: () => void, paths?: readonly string[]): Promise<{ manifest: SnapshotManifest; changeCursor?: SettledChangeCursor }> {
 		checkOperation();
 		// 新 run 的输入快照必须在 pending after 物化之后执行，避免把下一轮修改误当成上一轮 after。
 		await this.materializePendingBeforeCapture();
@@ -751,7 +766,7 @@ export class UndoControllerImpl implements UndoController {
 			if (onObserved && this.dependencies.captureObservedInput) {
 				return this.withCaptureLock(() => this.dependencies.captureObservedInput!(warmUpManifest, () => {
 					observed = true; onObserved();
-				}));
+				}, paths));
 			}
 			return warmUpManifest !== undefined && this.dependencies.captureBaseline !== undefined
 				? this.captureBaselineWithWorkspaceLock(warmUpManifest) : this.captureWithWorkspaceLock();
@@ -765,9 +780,15 @@ export class UndoControllerImpl implements UndoController {
 		return completed(await withCaptureRetry(capture, { canRetry: () => !observed }));
 	}
 
-	private async captureInputForToken(text: string, token: symbol, onObserved?: () => void): Promise<void> {
+	private async captureInputForToken(text: string, token: symbol, onObserved?: () => void,
+		paths?: readonly string[], previous?: SnapshotManifest): Promise<void> {
 		try {
-			const captured = await this.captureInputBaseline(onObserved);
+			if (previous) {
+				const before = await withCaptureRetry(() => this.withCaptureLock(() => this.dependencies.expandInput!(previous, paths)));
+				if (this.pendingInputCapture?.token === token && this.staged?.before === previous) this.staged = { ...this.staged, before };
+				return;
+			}
+			const captured = await this.captureInputBaseline(onObserved, paths);
 			if (this.pendingInputCapture?.token !== token) return;
 			this.stageInput(text, captured.manifest, captured.changeCursor);
 		} catch (error) {
@@ -969,7 +990,7 @@ export class UndoControllerImpl implements UndoController {
 				after = await measure("settled.capture", () =>
 					this.captureSettledBaselineWithRetry(
 						appliedTargetManifest !== undefined && appliedTargetAt !== undefined &&
-							!appliedTargetInRacyWindow
+							!appliedTargetInRacyWindow && !staged.before.scopePaths && !appliedTargetManifest.scopePaths
 							? appliedTargetManifest
 							: staged.before,
 						(diagnostic) => captureDiagnostics.push(diagnostic),
@@ -1180,26 +1201,35 @@ export class UndoControllerImpl implements UndoController {
 				this.conversationLease = lease;
 				return undefined;
 			}
-			const rollback = await this.dependencies.capture();
-			checkOperation();
 			const targetState = await this.dependencies.resolveTreeTarget(event.targetLeafId);
 			let loadedTarget = await this.dependencies.loadManifest(targetState.targetManifestId);
+			checkOperation();
 			// 空作用域只证明对话边界，不能把没拍到的文件解读为不存在。沿实际跨越的
 			// 检查点找到离目标最近的文件版本，后续仍逐路径核验全部版本链和现场。
-			if (scoped && loadedTarget.workspaceIdentity === rollback.workspaceIdentity && loadedTarget.coverage === EMPTY_SCOPE_COVERAGE) {
+			const empty = scoped && loadedTarget.workspaceIdentity === this.dependencies.workspaceIdentity && loadedTarget.coverage === EMPTY_SCOPE_COVERAGE;
+			if (empty) {
 				const edge = nearestFileBoundary(this.undoStack, targetState.undoStack);
-				loadedTarget = edge === undefined ? rollback : await this.dependencies.loadManifest(edge);
-				if (loadedTarget.coverage !== "complete") throw new Error("tree_target_scoped_history_unsupported");
+				if (edge) loadedTarget = await this.dependencies.loadManifest(edge);
 			}
+			let treePaths: string[] | undefined;
+			if (scoped && loadedTarget.scopePaths) {
+				let common = 0;
+				const dest = targetState.undoStack;
+				while (common < this.undoStack.length && this.undoStack[common]!.checkpointId === dest[common]?.checkpointId) common++;
+				treePaths = [...new Set([...this.undoStack.slice(common), ...dest.slice(common)].flatMap((cp) => cp.changedPaths))].sort();
+			}
+			const rollback = await this.dependencies.capture(treePaths?.length ? treePaths : undefined);
+			if (empty && loadedTarget.coverage === EMPTY_SCOPE_COVERAGE) loadedTarget = rollback;
+			checkOperation();
 			// 作用域 after 只包含该 run 的 changedPaths；仅当它是最新 undo 栈顶时，
 			// 当前 rollback 仍代表该叶子的文件状态，可直接做 session 导航。
-			const latestScopedTarget = loadedTarget.coverage !== "complete" &&
-				this.undoStack.at(-1)?.afterManifestId === loadedTarget.manifestId;
-			if (loadedTarget.coverage !== "complete" && !latestScopedTarget) {
+			const legacyScope = loadedTarget.coverage !== "complete" && !(scoped && loadedTarget.scopePaths);
+			if (legacyScope && this.undoStack.at(-1)?.afterManifestId !== loadedTarget.manifestId) {
 				throw new Error("tree_target_scoped_history_unsupported");
 			}
-			const target = latestScopedTarget ? rollback : loadedTarget;
-			const scope = scoped ? await this.dependencies.treeWriteScope!(rollback, target, this.undoStack, targetState.undoStack) : undefined;
+			const boundary = legacyScope ? rollback : loadedTarget;
+			const scope = scoped ? await this.dependencies.treeWriteScope!(rollback, boundary, this.undoStack, targetState.undoStack) : undefined;
+			const target = scope?.target ?? boundary;
 			const plan = await this.dependencies.planRestore(rollback, target, scope?.paths);
 			const descriptor = this.createDescriptor("tree", rollback, target, plan, targetState.logicalLeafId, scope?.writeVersions);
 			if (scoped) {
