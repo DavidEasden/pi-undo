@@ -1,16 +1,22 @@
 import { randomBytes } from "node:crypto";
 import { chmod, link, lstat, mkdir, readdir, readFile, rm, statfs, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import * as processes from "../src/git-runner.ts";
+import { deduplicateSessions } from "../src/global-history-dedup.ts";
+import { JournalStore } from "../src/journal.ts";
 import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { NativeObjectDedup } from "../src/native-object-dedup.ts";
 import { nativeExecutable } from "../src/native-restore.ts";
+import { withRecoveryBudget } from "../src/operation-context.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
-import { createTempRoot } from "./pi-sdk.fixture.ts";
+import { WorkspaceLock } from "../src/workspace-lock.ts";
+import { closeHarness, createHarness, createTempRoot, readValue, setUpRun } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
@@ -22,7 +28,7 @@ async function supported(root: string) {
 
 async function fixture(sessions: string, backend: string, project: string, data: Buffer) {
 	const root = join(sessions, "--" + project + "--", ".pi-undo"), workspace = join(dirname(sessions), project);
-	await mkdir(workspace); await mkdir(root, { recursive: true });
+	await mkdir(workspace, { recursive: true }); await mkdir(root, { recursive: true });
 	await writeFile(join(workspace, "资源"), data);
 	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
 	const topology = await discovery.discover(workspace);
@@ -42,10 +48,158 @@ async function fixture(sessions: string, backend: string, project: string, data:
 		await fresh.assertComplete(manifest.manifestId);
 		expect(Buffer.from(await fresh.readBlob(manifest.manifestId, ".", id, "资源")).equals(data)).toBe(true);
 	};
-	return { root, path, objects, stores, store, topology, discovery, sweep, verify };
+	return { root, path, objects, stores, store, topology, discovery, sweep, verify, manifest, dir };
 }
 
+function mockSharing() {
+	vi.spyOn(NativeObjectDedup.prototype, "available").mockResolvedValue(true);
+	return vi.spyOn(NativeObjectDedup.prototype, "share").mockResolvedValue({ count: 1, size: 1024 });
+}
+
+it("一次命令覆盖同一配置的两个后端和多个会话目录；普通去重仍只处理当前项目", async () => {
+	const temp = await createTempRoot(), session = join(temp.sessionDir, "--caller--");
+	vi.stubEnv("PI_CODING_AGENT_DIR", temp.root);
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+	const a = await fixture(temp.sessionDir, "files", "old", Buffer.from("旧文件"));
+	const b = await fixture(temp.sessionDir, "git", "old", Buffer.from("旧文件"));
+	const c = await fixture(temp.sessionDir, "files", "other", Buffer.from("其他文件"));
+	await writeFile(join(dirname(a.root), "one.jsonl"), "多个会话");
+	await writeFile(join(dirname(a.root), "two.jsonl"), "共享一个目录");
+	await writeFile(join(temp.workspace, "value.txt"), "旧值");
+	const h = await createHarness({ ...temp, sessionManager: SessionManager.create(temp.workspace, session) });
+	try {
+		setUpRun(h.faux, "value.txt", "新值", "完成");
+		await h.session.prompt("写入文件");
+		await h.session.prompt("/undo");
+		expect(await readValue(temp.workspace)).toBe("旧值");
+		const share = mockSharing();
+		for (const args of ["--all", "--all --dry-run", "--temp --all", "--compact --all", "--dedup --all --all", "--all --dedup --invalid"]) {
+			await h.session.prompt("/undo-gc " + args);
+			expect(h.notices.at(-1)?.text).toContain("用法");
+		}
+		expect(share).not.toHaveBeenCalled();
+		await h.session.prompt("/undo-gc --dedup --dry-run");
+		const local = join(session, ".pi-undo", "stores");
+		expect(share.mock.calls.map(([root]) => root)).toEqual([local]);
+		share.mockClear();
+		await h.session.prompt("/undo-gc --dry-run --all --dedup");
+		expect(h.notices.at(-1)?.text).toContain("全局预演 · 3 个会话目录 · 已检查 4/4 个快照库 · 预计可共享 4 个对象，逻辑大小 4.0 KiB");
+		expect(share.mock.calls.map(([root, , apply]) => [root, apply])).toEqual([local, b.stores, a.stores, c.stores].map((p) => [p, false]));
+		share.mockClear();
+		await writeFile(join(c.dir, "pins", c.manifest.manifestId + ".json"), "{}");
+		await h.session.prompt("/undo-gc --dedup --all");
+		expect(h.notices.at(-1)?.text).toContain("已检查 3/4 个快照库 · 已共享 3 个对象");
+		expect(share.mock.calls.map(([root, , apply]) => [root, apply])).toEqual([local, b.stores, a.stores].map((p) => [p, true]));
+		await h.session.prompt("/redo");
+		expect(await readValue(temp.workspace)).toBe("新值");
+	} finally {
+		await closeHarness(h, session);
+		await Promise.all([a.discovery.dispose(), b.discovery.dispose(), c.discovery.dispose()]);
+	}
+});
+
+it("逐库跳过繁忙、待恢复、损坏、空库和重定向；健康库仍能去重", async () => {
+	const { sessionDir } = await createTempRoot();
+	const projects = await Promise.all(["busy", "pending", "broken", "valid"].map((p) => fixture(sessionDir, "files", p, Buffer.from(p))));
+	const [busy, pending, broken, valid] = projects;
+	const lock = new WorkspaceLock();
+	const lease = await lock.acquireGroup(busy.topology.workspaceIdentity, () => ["capture"]);
+	try {
+		const transactionsRoot = join(pending.root, "transactions");
+		const journal = new JournalStore({ transactionsRoot });
+		const payload = {
+			schemaVersion: 1 as const, opId: "pending", action: "undo" as const,
+			sessionIdentity: { path: join(dirname(pending.root), "session.jsonl"), headerChecksum: checksum("session") },
+			workspaceIdentity: pending.topology.workspaceIdentity, fromLogicalLeaf: "after", toLogicalLeaf: "before",
+			targetManifestId: pending.manifest.manifestId, rollbackManifestId: pending.manifest.manifestId,
+			coverage: "paths:" + checksum("[]"), scopePaths: [], planDigest: checksum("plan"),
+		};
+		await journal.prepare({ ...payload, checksum: checksum(canonicalJson(payload)) }, { planDigest: payload.planDigest });
+		await writeFile(join(broken.dir, "manifests", "f".repeat(64) + ".json"), "{}");
+		await symlink(dirname(valid.root), join(sessionDir, "--alias--"), "dir");
+		await symlink(valid.dir, join(broken.stores, "0".repeat(64)), "dir");
+		await mkdir(join(valid.stores, "0".repeat(64)));
+		await mkdir(join(sessionDir, "custom", ".pi-undo", "stores", "0".repeat(64)), { recursive: true });
+		const share = mockSharing();
+		const report = await deduplicateSessions(sessionDir, true, () => true);
+		expect(report).toContain("已检查 1/6 个快照库");
+		expect(report).toContain("繁忙 1，待恢复 1，空库 1，核验或处理失败 2");
+		expect(report).toContain("另有 1 个目录无法核验");
+		expect(share.mock.calls.map(([root]) => root)).toEqual([valid.stores]);
+		expect((await journal.load("pending")).state.phase).toBe("PREPARED");
+	} finally {
+		await lease.release();
+		await Promise.all(projects.map((p) => p.discovery.dispose()));
+	}
+});
+
+it("不存在会话目录时不创建；同一后端下逐库核验，争锁失败与坏清单均不会扩大写入范围", async () => {
+	const { agentDir, sessionDir, workspace } = await createTempRoot();
+	const empty = join(agentDir, "sessions");
+	expect(await deduplicateSessions(empty, true, () => true)).toContain("未发现快照库");
+	await expect(lstat(empty)).rejects.toMatchObject({ code: "ENOENT" });
+	const a = await fixture(sessionDir, "files", "old", Buffer.from("历史"));
+	const lock = new WorkspaceLock();
+	try {
+		const share = mockSharing();
+		const run = () => deduplicateSessions(sessionDir, true, () => true);
+		const lease = await lock.acquire("snapshot-store:" + a.stores);
+		try { expect(await run()).toContain("繁忙 1"); }
+		finally { await lease.release(); }
+		expect(share).not.toHaveBeenCalled();
+		await writeFile(join(workspace, "另一项目"), "有效对象");
+		await a.store.capture(await a.discovery.discover(workspace));
+		await writeFile(join(a.dir, "manifests", a.manifest.manifestId + ".json"), "{}");
+		expect(await run()).toContain("已检查 1/2 个快照库");
+		expect(share).toHaveBeenCalledTimes(1);
+		expect(share.mock.calls[0][1].has(a.objects)).toBe(false);
+	} finally { await a.discovery.dispose(); }
+});
+
+it("全局取消会归还锁且不启动下一库，助手未确认退出不作为单库跳过", async () => {
+	const { sessionDir } = await createTempRoot();
+	const a = await fixture(sessionDir, "files", "a", Buffer.from("一"));
+	const b = await fixture(sessionDir, "files", "b", Buffer.from("二"));
+	try {
+		const abort = new AbortController();
+		const share = mockSharing().mockImplementationOnce(async () => {
+			abort.abort();
+			return { count: 0, size: 0 };
+		});
+		const run = () => deduplicateSessions(sessionDir, true, () => true);
+		await expect(withRecoveryBudget(run, { signal: abort.signal })).rejects.toMatchObject({ code: "operation_cancelled" });
+		expect(share).toHaveBeenCalledTimes(1);
+		expect(await run()).toContain("已检查 2/2");
+		share.mockClear().mockRejectedValueOnce(new processes.GitRunError("git_termination_failed", "助手未退出"));
+		await expect(run()).rejects.toMatchObject({ code: "git_termination_failed" });
+		expect(share).toHaveBeenCalledTimes(1);
+	} finally { await Promise.all([a.discovery.dispose(), b.discovery.dispose()]); }
+});
+
 describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => {
+	it.for(["git", "files"])("%s 一次全局预演及执行覆盖三个库，原项目消失后仍可处理，重跑不重复替换", async (backend, ctx) => {
+		const { sessionDir } = await createTempRoot();
+		if (!await supported(sessionDir)) return ctx.skip();
+		const data = randomBytes(256 * 1024);
+		const a = await fixture(sessionDir, backend, "one", data), b = await fixture(sessionDir, backend, "two", data);
+		const c = await fixture(sessionDir, backend, "three", data);
+		try {
+			await rm(c.topology.workspaceIdentity, { recursive: true });
+			const inodes = () => Promise.all([a, b, c].map(async (p) => (await lstat(p.path)).ino));
+			const before = await inodes();
+			expect(await deduplicateSessions(sessionDir, false, () => true)).toContain("已检查 3/3 个快照库 · 预计可共享 2 个对象");
+			expect(await inodes()).toEqual(before);
+			expect(await deduplicateSessions(sessionDir, true, () => true)).toContain("已共享 2 个对象");
+			const after = await inodes();
+			expect(after.filter((ino, i) => ino !== before[i])).toHaveLength(2);
+			expect(new Set(after).size).toBe(3);
+			expect(await deduplicateSessions(sessionDir, true, () => true)).toContain("已共享 0 个对象");
+			expect(await inodes()).toEqual(after);
+			await expect(lstat(c.topology.workspaceIdentity)).rejects.toMatchObject({ code: "ENOENT" });
+			await Promise.all([a.verify(), b.verify(), c.verify()]);
+		} finally { await Promise.all([a.discovery.dispose(), b.discovery.dispose(), c.discovery.dispose()]); }
+	});
+
 	it.for(["git", "files"])("%s 预演不写，跨库并发去重保持独立 inode，改写及删除一库不影响另一库重启读取", async (backend, ctx) => {
 		const { sessionDir } = await createTempRoot();
 		if (!await supported(sessionDir)) return ctx.skip();
@@ -166,6 +320,7 @@ it("禁用助手时跳过去重，旧对象仍可验证，不建立硬链接或�
 	try {
 		const original = await lstat(t.path);
 		expect(await t.sweep(true)).toContain("已跳过去重");
+		expect(await deduplicateSessions(sessionDir, true, () => true)).toContain("已跳过去重");
 		await t.store.maintain(t.topology, async () => true);
 		expect((await lstat(t.path)).ino).toBe(original.ino);
 		expect((await lstat(t.path)).nlink).toBe(1);

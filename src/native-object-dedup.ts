@@ -12,6 +12,17 @@ const SKIPPED = "已跳过去重：需要启用支持写时复制的原生助手
 const MAX_IDLE_OBJECTS = 128;
 export const IDLE_MIN_BYTES = 128 * 1024;
 
+export interface DedupResult { readonly count: number; readonly size: number }
+
+function privateRoot(stores: string) {
+	const base = dirname(stores);
+	return basename(base) === "files-v1" ? dirname(base) : base;
+}
+
+export function dedupReport(result: DedupResult | undefined, execute: boolean) {
+	return result ? (execute ? "已共享 " : "预计可共享 ") + result.count + " 个对象，逻辑大小 " + bytes(result.size) : SKIPPED;
+}
+
 /** 只保留近期捕获的库内对象名。不保存全局索引、其他会话路径或引用计数。 */
 export class NativeObjectDedup {
 	private supported?: boolean;
@@ -48,14 +59,21 @@ export class NativeObjectDedup {
 
 	/** 执行与预演均由调用方持有当前库的写锁。只允许默认会话布局跨会话只读查找。 */
 	async run(stores: string, targets: ReadonlyMap<string, ReadonlySet<string> | undefined>, execute: boolean) {
+		return dedupReport(await this.share(stores, targets, execute), execute);
+	}
+
+	async available(stores: string) {
 		checkOperation();
 		if (process.platform !== "darwin" || !this.executable || process.env.PI_UNDO_DISABLE_NATIVE === "1" ||
-			(await statfs(stores).catch(() => undefined))?.type !== 0x1a) return SKIPPED;
-		const base = dirname(stores);
-		const root = basename(base) === "files-v1" ? dirname(base) : base;
-		if (basename(root) !== ".pi-undo") return SKIPPED;
+			(await statfs(stores).catch(() => undefined))?.type !== 0x1a) return false;
+		if (basename(privateRoot(stores)) !== ".pi-undo") return false;
 		await checkDirectory(stores);
-		if (!(this.supported ??= await probeNativeCapability(this.executable, CAPABILITY, stores))) return SKIPPED;
+		return this.supported ??= await probeNativeCapability(this.executable, CAPABILITY, stores);
+	}
+
+	async share(stores: string, targets: ReadonlyMap<string, ReadonlySet<string> | undefined>, execute: boolean): Promise<DedupResult | undefined> {
+		if (!await this.available(stores) || !this.executable) return;
+		const root = privateRoot(stores);
 		const siblings = this.sessionsRoot && dirname(dirname(root)) === await realpath(this.sessionsRoot).catch(() => undefined);
 		let count = 0, size = 0, index = 0;
 		for (const [directory, ids] of targets) {
@@ -86,12 +104,12 @@ export class NativeObjectDedup {
 			if (result.outcome === "cancelled") throw new OperationError("operation_cancelled", "去重已取消");
 			if (result.outcome !== "exit" || result.code !== 0) throw new Error("私有对象去重失败");
 			const reply = JSON.parse(result.stdout.toString("utf8"));
-			if (reply?.ok === true && reply.unsupported === true) return SKIPPED;
+			if (reply?.ok === true && reply.unsupported === true) return;
 			if (reply?.ok !== true || !Number.isSafeInteger(reply.count) || reply.count < 0 ||
 				!Number.isSafeInteger(reply.bytes) || reply.bytes < 0) throw new Error("去重助手回执无效");
 			count += reply.count;
 			size += reply.bytes;
 		}
-		return (execute ? "已共享 " : "预计可共享 ") + count + " 个对象，逻辑大小 " + bytes(size);
+		return { count, size };
 	}
 }

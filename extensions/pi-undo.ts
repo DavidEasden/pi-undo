@@ -20,7 +20,7 @@ import { LocalToolDispatch } from "../src/local-tool-dispatch.ts";
 import { toolPolicy } from "../src/tool-policy.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLockError } from "../src/workspace-lock.ts";
 import type { ToolScope } from "../src/workspace-ownership.ts";
-import type { StorageAction, StorageMode } from "../src/storage-maintenance.ts";
+import type { StorageAction, StorageCommandMode } from "../src/storage-maintenance.ts";
 
 export interface PiUndoRuntime {
 	readonly controller: UndoController;
@@ -37,7 +37,7 @@ export interface PiUndoRuntime {
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
 	readonly recoveryBackups?: readonly string[];
 	reclaim?(path: string): Promise<void>;
-	storage?(action: StorageAction, mode?: StorageMode, signal?: AbortSignal): Promise<string>;
+	storage?(action: StorageAction, mode?: StorageCommandMode, signal?: AbortSignal): Promise<string>;
 	readonly preservedCurrent?: boolean;
 	setCommandContext?(context: ExtensionCommandContext | undefined): void;
 	isInternalNavigation?(): boolean;
@@ -430,7 +430,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				}
 			},
 		});
-		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageMode = "objects") => {
+		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageCommandMode = "objects") => {
 			const active = runtime;
 			if (!active?.storage || initializing || activeCommands.size || !context.isIdle() || active.controller.isCheckpointPending?.()) {
 				context.ui.notify("请在当前轮次和操作结束后检查存储。", "warning");
@@ -468,16 +468,19 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			},
 		});
 		pi.registerCommand("undo-gc", {
-			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup 写时复制去重，--dry-run 只预估",
+			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup 去重（加 --all 处理全部会话），--dry-run 只预估",
 			handler: async (args, context) => {
 				const argsList = args.trim().split(/\s+/).filter(Boolean);
 				const flags = new Set(argsList);
 				const preview = flags.delete("--dry-run");
-				if (flags.size + Number(preview) !== argsList.length || flags.size > 1 ||
+				const all = flags.delete("--all");
+				if (flags.size + Number(preview) + Number(all) !== argsList.length || flags.size > 1 ||
+					(all && !flags.has("--dedup")) ||
 					(flags.size && !flags.has("--compact") && !flags.has("--temp") && !flags.has("--dedup"))) {
-					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup] [--dry-run]", "warning"); return;
+					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all]] [--dry-run]", "warning"); return;
 				}
-				const mode = flags.has("--compact") ? "compact" : flags.has("--temp") ? "temp" : flags.has("--dedup") ? "dedup" : "objects";
+				const mode = all ? "dedup-all" : flags.has("--compact") ? "compact" : flags.has("--temp") ? "temp"
+					: flags.has("--dedup") ? "dedup" : "objects";
 				await runStorage(preview ? "preview" : "collect", context, mode);
 			},
 		});

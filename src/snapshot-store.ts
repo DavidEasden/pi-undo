@@ -30,11 +30,11 @@ import type {
 } from "./model.ts";
 import type { NativeMetadataEntry, NativeMetadataPort } from "./native-metadata.ts";
 import { NativeMetadataInspector } from "./native-metadata.ts";
-import { IDLE_MIN_BYTES, NativeObjectDedup } from "./native-object-dedup.ts";
+import { IDLE_MIN_BYTES, NativeObjectDedup, type DedupResult } from "./native-object-dedup.ts";
 import { allCompleted, checkOperation, configuredTimeout, OperationError, operationProcessOptions, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath, sortedPathOverlaps } from "./path-safety.ts";
 import { RootDiscovery, type RootDiscoveryReason, type RootTopology } from "./root-discovery.ts";
-import { WorkspaceLock } from "./workspace-lock.ts";
+import { COMMAND_LOCK_WAIT_MS, WorkspaceLock } from "./workspace-lock.ts";
 import { bytes, checkDirectory, directoryNames, regularFile, StorageSweep, type StorageMode } from "./storage-maintenance.ts";
 
 const SCHEMA_VERSION = 1;
@@ -1514,48 +1514,24 @@ export class SnapshotStore {
 					if (basename(this.storeDirectory(current)) === name) await this.markTemporary(current, stores, sweep);
 					continue;
 				}
-				// 不保留展开后的清单：几千份重复路径可能占用数十 GiB，回收只需 ID 和树。
-				const manifests = new Set<ManifestId>(), proofs = new Set<string>();
-				const trees = new Map<string, Set<string>>();
-				let foreign = false;
-				for (const [index, file] of entries.entries()) {
-					checkOperation();
-					const phase = mode !== "compact" ? "核对清单" : execute ? "压缩清单" : "预估清单";
-					reportOperationProgress(phase + " " + (index + 1) + "/" + entries.length);
-					if (!/^[a-f0-9]{64}\.json$/.test(file)) throw new Error("存在未完成或未知快照清单");
-					const path = join(directory, "manifests", file);
-					const id = file.slice(0, -5) as ManifestId;
-					if (mode === "compact") {
+				if (mode === "compact") {
+					for (const [index, file] of entries.entries()) {
+						checkOperation();
+						reportOperationProgress((execute ? "压缩清单 " : "预估清单 ") + (index + 1) + "/" + entries.length);
+						if (!/^[a-f0-9]{64}\.json$/.test(file)) throw new Error("存在未完成或未知快照清单");
+						const path = join(directory, "manifests", file);
 						const delta = await compactManifest(path, (value) => {
 							const m = this.validateStoredManifest(value);
-							if (m.manifestId !== id || basename(this.storeDirectory(m)) !== name) throw new Error("快照清单与路径不匹配");
+							if (m.manifestId !== file.slice(0, -5) || basename(this.storeDirectory(m)) !== name) throw new Error("快照清单与路径不匹配");
 							return m.workspaceIdentity === workspace ? m : undefined;
 						}, preview);
 						if (delta !== undefined) { count++; saved += delta; }
-						continue;
 					}
-					await regularFile(path);
-					const manifest = await this.loadManifestFromPath(id, path, false, proofs);
-					if (basename(this.storeDirectory(manifest)) !== name) throw new Error("快照清单与目录不匹配");
-					if (manifest.workspaceIdentity !== workspace) { foreign = true; break; }
-					manifests.add(id);
-					for (const root of manifest.roots) {
-						if (root.state !== "active" || !root.treeId) continue;
-						const key = rootStoreId(root);
-						const ids = trees.get(key) ?? new Set<string>();
-						ids.add(root.treeId);
-						trees.set(key, ids);
-					}
+					continue;
 				}
-				if (foreign || !manifests.size) continue;
-				if (files.includes("pins")) {
-					for (const file of await directoryNames(join(directory, "pins"))) {
-						const id = file.slice(0, -5) as ManifestId;
-						const path = join(directory, "pins", file);
-						await regularFile(path);
-						if (!file.endsWith(".json") || !manifests.has(id) || !await readPin(path, id)) throw new Error("快照引用无法核验");
-					}
-				}
+				const index = await this.inspectObjectStore(directory, workspace, entries, files.includes("pins"));
+				if (!index) continue;
+				const { trees, proofs } = index;
 				if (mode === "dedup") {
 					for (const db of await this.dedupDirectories(directory, trees.keys())) targets.set(db, undefined);
 					continue;
@@ -1572,6 +1548,74 @@ export class SnapshotStore {
 			if (mode === "dedup") return this.dedup.run(stores, targets, execute);
 			return finish();
 		}, { deadlineMs, label: "快照存储锁" });
+	}
+
+	private async readObjectManifest(directory: string, file: string, proofs?: Set<string>) {
+		if (!/^[a-f0-9]{64}\.json$/.test(file)) throw new Error("存在未完成或未知快照清单");
+		const path = join(directory, "manifests", file);
+		await regularFile(path);
+		const manifest = await this.loadManifestFromPath(file.slice(0, -5) as ManifestId, path, false, proofs);
+		if (basename(this.storeDirectory(manifest)) !== basename(directory)) throw new Error("快照清单与目录不匹配");
+		return manifest;
+	}
+
+	// 不保留展开后的清单：几千份重复路径可能占用数十 GiB，回收只需 ID 和树。
+	private async inspectObjectStore(directory: string, workspace: string, entries: string[], hasPins: boolean) {
+		const manifests = new Set<ManifestId>(), proofs = new Set<string>();
+		const trees = new Map<string, Set<string>>();
+		for (const [index, file] of entries.entries()) {
+			checkOperation();
+			reportOperationProgress("核对清单 " + (index + 1) + "/" + entries.length);
+			const manifest = await this.readObjectManifest(directory, file, proofs);
+			if (manifest.workspaceIdentity !== workspace) return;
+			manifests.add(manifest.manifestId);
+			for (const root of manifest.roots) {
+				if (root.state !== "active" || !root.treeId) continue;
+				const key = rootStoreId(root);
+				const ids = trees.get(key) ?? new Set<string>();
+				ids.add(root.treeId);
+				trees.set(key, ids);
+			}
+		}
+		if (!manifests.size) return;
+		if (hasPins) {
+			for (const file of await directoryNames(join(directory, "pins"))) {
+				checkOperation();
+				const id = file.slice(0, -5) as ManifestId;
+				const path = join(directory, "pins", file);
+				await regularFile(path);
+				if (!file.endsWith(".json") || !manifests.has(id) || !await readPin(path, id)) throw new Error("快照引用无法核验");
+			}
+		}
+		return { trees, proofs };
+	}
+
+	/** 首份清单只用来选锁。与空闲维护一样先独占工作区再锁后端，锁内重读，不打开或重建原项目。 */
+	async deduplicateHistoryStore(name: string, execute: boolean, ready: () => Promise<boolean>):
+		Promise<DedupResult | "empty" | "unsupported" | "pending"> {
+		if (!/^[a-f0-9]{64}$/.test(name)) throw new Error("快照库名无效");
+		const directory = join(this.storesRoot, name);
+		const manifests = join(directory, "manifests");
+		if (!(await directoryNames(directory)).includes("manifests")) return "empty";
+		const [first] = await directoryNames(manifests);
+		if (!first) return "empty";
+		if (!await this.dedup.available(this.storesRoot)) return "unsupported";
+		const { workspaceIdentity: workspace } = await this.readObjectManifest(directory, first);
+		if (!isAbsolute(workspace) || resolve(workspace) !== workspace || workspace.includes("\0") ||
+			isWithin(workspace, this.storesRoot) || isWithin(this.storesRoot, workspace)) throw new Error("工作区身份无效");
+		const deadlineMs = Date.now() + COMMAND_LOCK_WAIT_MS;
+		return this.lock.withLock(workspace, () => this.lock.withLock("snapshot-store:" + this.storesRoot, async () => {
+			const files = await directoryNames(directory);
+			if (!await ready()) return "pending";
+			const index = await this.inspectObjectStore(directory, workspace, await directoryNames(manifests), files.includes("pins"));
+			if (!index) throw new Error("快照库归属已变化");
+			const targets = new Map<string, undefined>();
+			for (const db of await this.dedupDirectories(directory, index.trees.keys())) {
+				await checkDirectory(db);
+				targets.set(db, undefined);
+			}
+			return await this.dedup.share(this.storesRoot, targets, execute) ?? "unsupported";
+		}, { deadlineMs, label: "快照存储锁" }), { deadlineMs, label: "工作区事务锁" }, true);
 	}
 
 	protected async dedupDirectories(directory: string, roots: Iterable<string>) {

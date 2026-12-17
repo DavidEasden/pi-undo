@@ -54,7 +54,8 @@ Use `/diff` to inspect the latest round, `/undo` to revert it and `/redo` to bri
 | `/undo-gc --dry-run`, `/undo-gc` | Estimate or remove unreferenced objects, leaf caches and stale Git temporary files for the current workspace and backend. |
 | `/undo-gc --compact [--dry-run]` | Compact older manifests without changing snapshot IDs. Add `--dry-run` to estimate savings first. |
 | `/undo-gc --temp [--dry-run]` | Check only stale temporary files in the current private Git stores. |
-| `/undo-gc --dedup [--dry-run]` | Preview or share identical objects across stores on local APFS. Only the current workspace and backend are updated. |
+| `/undo-gc --dedup [--dry-run]` | Share identical objects on local APFS for the current workspace and backend. |
+| `/undo-gc --dedup --all [--dry-run]` | Deduplicate both backends across all standard session directories in this Pi profile. |
 
 Pi's native `/tree` still works. Each window records only the files it has receipts for. When a merge cannot be proven, the default `write_conflict` result leaves files and conversation untouched.
 
@@ -79,7 +80,9 @@ History lives in `<sessionDir>/.pi-undo/`. With `--no-session`, pi-undo keeps a 
 
 Both backends now compress and share large lists of ignored paths within each store. Old manifests remain readable. **Upgrade all windows sharing a store before writing new snapshots or compacting history**: older versions cannot read the compact format. To reclaim space in an existing workspace, run `/undo-gc --compact --dry-run`, then `/undo-gc --compact`. Each manifest is replaced atomically; rerun after interruption to continue.
 
-On local APFS, idle maintenance can share the physical blocks of identical loose Git objects or filesystem blobs across stores. Each copy remains independent. To process existing objects in a workspace, run `/undo-gc --dedup --dry-run` and then `/undo-gc --dedup`. Git packs are not rewritten. Unsupported systems skip sharing. The report shows logical bytes, not guaranteed reclaimed space; `/undo-storage` may stay unchanged.
+On local APFS, idle maintenance can share the physical blocks of identical loose Git objects or filesystem blobs across stores. Each copy remains independent. Git packs are not rewritten. Unsupported systems skip sharing. The report shows logical bytes, not guaranteed reclaimed space; `/undo-storage` may stay unchanged.
+
+**Deduplicate existing history in one pass:** run `/undo-gc --dedup --all` from one Pi window. Add `--dry-run` to preview. This checks both backends under `<agentDir>/sessions/--*--/.pi-undo/` without opening projects or editing conversations. Busy, pending or invalid stores are skipped and counted. You can cancel with `/undo-cancel` and rerun safely. Custom session locations and `--no-session` stores are not scanned; use `/undo-gc --dedup` there.
 
 History has no size cap. Idle maintenance can remove private Git temporary files at least seven days old, not ordinary snapshots. Manual cleanup is optional; preview it with `/undo-gc --dry-run`. It preserves published manifests, referenced objects, transactions, recovery backups and completed Git packs.
 

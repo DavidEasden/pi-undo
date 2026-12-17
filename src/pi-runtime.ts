@@ -50,7 +50,8 @@ import { DurableCursorWriter } from "./session-state.ts";
 import { SessionlessSession } from "./sessionless-session.ts";
 import { prospectiveCanonicalPath, isWithin, SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
-import { storageUsage, type StorageAction, type StorageMode } from "./storage-maintenance.ts";
+import { deduplicateSessions } from "./global-history-dedup.ts";
+import { storageUsage, type StorageAction, type StorageCommandMode } from "./storage-maintenance.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { SessionFileWrites, type FileImage } from "./session-file-writes.ts";
@@ -965,20 +966,31 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const activeController = controller;
 	return {
 		controller: activeController,
-		async storage(action: StorageAction, mode: StorageMode = "objects", signal?: AbortSignal): Promise<string> {
+		async storage(action: StorageAction, mode: StorageCommandMode = "objects", signal?: AbortSignal): Promise<string> {
 			// 按清单核验几十 GiB 的历史可能远超普通撤销的五分钟预算；不延长争锁等待。
 			const scanHistory = action !== "usage" && mode !== "temp";
+			let progressPrefix = "";
 			return withRecoveryBudget(async () => {
 				checkOperation();
 				if (await realpath(privateRoot) !== originRoot) throw new Error("私有目录已变化");
 				if (action === "usage") return storageUsage(originRoot);
 				const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
 				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
-				const lease = await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
+				// 全局命令在每个目标库内单独取锁，不跨项目持有发起窗口的工作区锁。
+				const lease = mode === "dedup-all" ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
 				try {
 					await ownership.checkIdentity();
-					if (activeController.history().locked || (await journal.loadPending()).length) throw new Error("请先完成恢复事务");
 					if (activeController.isCheckpointPending() || !context.isIdle()) throw new Error("检查点仍在结算");
+					if (mode === "dedup-all") {
+						const sessions = await prospectiveCanonicalPath(sessionsRoot);
+						if (isWithin(ownership.workspace, sessions) || isWithin(sessions, ownership.workspace)) {
+							throw new Error("会话目录与工作区重叠");
+						}
+						return await deduplicateSessions(sessionsRoot, action === "collect",
+							(root) => root !== originRoot || (!activeController.history().locked && !activeController.isCheckpointPending() && context.isIdle()),
+							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; });
+					}
+					if (activeController.history().locked || (await journal.loadPending()).length) throw new Error("请先完成恢复事务");
 					const expected = backend === "files" ? join(originRoot, "files-v1") : originRoot;
 					if (await realpath(privateRoot) !== originRoot || await prospectiveCanonicalPath(expected) !== expected) {
 						throw new Error("快照目录已变化");
@@ -986,12 +998,12 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 					return backend + " · " + await store.sweepObjects(ownership.workspace, action === "collect", deadline, mode);
 				} finally {
 					if (operationHasUnconfirmedExit()) activeController.markRecoveryRequired("maintenance_process_exit_unconfirmed");
-					else await lease.release();
+					else await lease?.release();
 				}
 			}, {
 				signal,
 				timeoutMs: configuredTimeout("PI_UNDO_OPERATION_TIMEOUT_MS", scanHistory ? 3_600_000 : 300_000),
-				onProgress: (phase) => reporter.setOperationPhase(phase),
+				onProgress: (phase) => reporter.setOperationPhase(progressPrefix + phase),
 			});
 		},
 		async reclaim(path: string): Promise<void> {
