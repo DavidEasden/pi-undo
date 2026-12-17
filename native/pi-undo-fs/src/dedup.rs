@@ -1,0 +1,401 @@
+use crate::directory::Directory;
+use crate::file_batch::{ParentDirectory, open_parent};
+use crate::small_objects::{data_sync, hex, local_apfs, named_meta, unchanged};
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, Metadata};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+const MIN_BYTES: u64 = 16 * 1024;
+const READ: i32 = libc::O_RDONLY | libc::O_NONBLOCK;
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+// 克隆 ID 只用于判断是否已共享和确定单向合并顺序，不是内容证明。
+fn clone_id(file: &File) -> io::Result<u64> {
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_EXTENDED_SECURITY,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: libc::ATTR_CMNEXT_CLONEID,
+    };
+    // 4 字节长度、8 字节 ACL 引用、8 字节克隆 ID。非空 ACL 不参与替换。
+    let mut result = [0u8; 20];
+    let status = unsafe {
+        libc::fgetattrlist(
+            file.as_raw_fd(),
+            (&raw mut attrs).cast(),
+            result.as_mut_ptr().cast(),
+            result.len(),
+            libc::FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    let id = u64::from_ne_bytes(result[12..].try_into().unwrap());
+    if status != 0
+        || u32::from_ne_bytes(result[..4].try_into().unwrap()) != 20
+        || result[8..12] != [0; 4]
+        || id == 0
+    {
+        return Err(invalid("文件系统没有可核验的克隆 ID"));
+    }
+    Ok(id)
+}
+
+fn regular(dir: &Directory, name: &str, device: u64) -> io::Result<(File, Metadata)> {
+    let entry = dir.stat(OsStr::new(name))?;
+    if entry.st_mode & libc::S_IFMT != libc::S_IFREG
+        || entry.st_size < MIN_BYTES as i64
+        || entry.st_flags != 0
+    {
+        return Err(invalid("对象条目不适合去重"));
+    }
+    let file = dir.open_file(OsStr::new(name), READ, 0)?;
+    let m = file.metadata()?;
+    if !m.is_file()
+        || m.ino() != entry.st_ino
+        || m.nlink() != 1
+        || m.dev() != device
+        || m.len() < MIN_BYTES
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o7022 != 0
+        || unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0, 0) } != 0
+    {
+        return Err(invalid("不是单链接的私有普通对象"));
+    }
+    Ok((file, m))
+}
+
+fn identical(left: &File, right: &File, size: u64) -> io::Result<bool> {
+    let mut a = vec![0; 128 * 1024];
+    let mut b = vec![0; a.len()];
+    let mut offset = 0;
+    while offset < size {
+        let n = (size - offset).min(a.len() as u64) as usize;
+        left.read_exact_at(&mut a[..n], offset)?;
+        right.read_exact_at(&mut b[..n], offset)?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        offset += n as u64;
+    }
+    Ok(true)
+}
+
+fn bound(parent: &ParentDirectory, name: &str, original: &Metadata) -> io::Result<()> {
+    parent.assert_bound().map_err(io::Error::other)?;
+    if !unchanged(original, &named_meta(&parent.directory, name)?) {
+        return Err(invalid("去重期间私有对象已变化"));
+    }
+    Ok(())
+}
+
+struct Stage<'a> {
+    base: &'a ParentDirectory,
+    name: String,
+}
+
+// 对端只读，不依赖对端的锁或存活。先克隆到本库，再逐字节比对克隆与本库原件。
+// 最后一步前失败时原件仍在；不把源文件的硬链接或跨库路径发布到快照中。
+fn replace(
+    target: &ParentDirectory,
+    name: &str,
+    original: &File,
+    before: &Metadata,
+    source: &File,
+    source_id: u64,
+    stage: &Stage,
+) -> io::Result<()> {
+    let dir = &stage.base.directory;
+    let fd = dir.file.as_raw_fd();
+    let tmp = CString::new(stage.name.as_str())?;
+    let leaf = CString::new(name)?;
+    if unsafe { libc::fclonefileat(source.as_raw_fd(), fd, tmp.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let install = || -> io::Result<()> {
+        let (copy, staged) = regular(dir, &stage.name, before.dev())?;
+        if staged.mode() != before.mode()
+            || staged.gid() != before.gid()
+            || staged.len() != before.len()
+            || staged.ino() == before.ino()
+            || clone_id(&copy)? != source_id
+            || !identical(&copy, original, before.len())?
+        {
+            return Err(invalid("克隆与原件不一致"));
+        }
+        data_sync(&copy)?;
+        bound(stage.base, &stage.name, &staged)?;
+        bound(target, name, before)?;
+        if unsafe {
+            libc::renameat(
+                fd,
+                tmp.as_ptr(),
+                target.directory.file.as_raw_fd(),
+                leaf.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    if let Err(error) = install() {
+        unsafe { libc::unlinkat(fd, tmp.as_ptr(), 0) };
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn children(dir: &Path, accept: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    if fs::canonicalize(dir).as_deref().ok() != Some(dir) {
+        return vec![];
+    }
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|item| {
+            item.file_type().is_ok_and(|t| t.is_dir())
+                && item.file_name().to_str().is_some_and(&accept)
+        })
+        .map(|item| item.path())
+        .collect()
+}
+
+fn is_id(name: &str) -> bool {
+    hex(name, 64)
+}
+
+fn session_name(name: &str) -> bool {
+    name.starts_with("--") && name.ends_with("--")
+}
+
+/// 仅在 Pi 默认会话布局中读取平级私有库。自定义会话目录绝不向上搜索。
+fn peers(path: &Path, siblings: bool) -> Result<Vec<PathBuf>, String> {
+    let files = path.ends_with("blobs");
+    let ancestor = |n| path.ancestors().nth(n).ok_or("对象库路径无效");
+    let store = ancestor(if files { 1 } else { 4 })?;
+    let private = ancestor(if files { 4 } else { 6 })?;
+    if !private.ends_with(".pi-undo")
+        || !store.file_name().and_then(OsStr::to_str).is_some_and(is_id)
+        || (files && !ancestor(2)?.ends_with("files-v1/stores"))
+        || (!files
+            && (!path.ends_with("git/objects")
+                || !ancestor(3)?.ends_with("roots")
+                || !ancestor(2)?
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(is_id)
+                || !ancestor(5)?.ends_with("stores")))
+    {
+        return Err("不是私有对象目录".into());
+    }
+    let session = private.parent().ok_or("缺少会话目录")?;
+    let mut roots = vec![private.to_owned()];
+    if siblings
+        && session
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(session_name)
+        && let Some(parent) = session.parent().filter(|dir| dir.ends_with("sessions"))
+    {
+        roots.extend(
+            children(parent, session_name)
+                .into_iter()
+                .filter(|p| p != session)
+                .map(|p| p.join(".pi-undo")),
+        );
+    }
+    let mut result = Vec::new();
+    for root in roots {
+        if files {
+            result.extend(
+                children(&root.join("files-v1/stores"), is_id)
+                    .into_iter()
+                    .map(|s| s.join("blobs")),
+            );
+        } else {
+            for s in children(&root.join("stores"), is_id) {
+                result.extend(
+                    children(&s.join("roots"), is_id)
+                        .into_iter()
+                        .map(|r| r.join("git/objects")),
+                );
+            }
+        }
+    }
+    result.retain(|p| p != path && fs::canonicalize(p).as_ref().ok() == Some(p));
+    result.sort();
+    Ok(result)
+}
+
+fn share(
+    target: &ParentDirectory,
+    peers: &[PathBuf],
+    shard: &str,
+    name: &str,
+    device: u64,
+    stage: Option<&Stage>,
+) -> io::Result<u64> {
+    let (original, before) = regular(&target.directory, name, device)?;
+    let mut lowest = clone_id(&original)?;
+    let mut selected = None;
+    for base in peers {
+        let dir = if shard.is_empty() {
+            base.clone()
+        } else {
+            base.join(shard)
+        };
+        let path = dir.join(name);
+        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == before.len()) {
+            continue;
+        }
+        let Ok(parent) = ParentDirectory::root(&dir) else {
+            continue;
+        };
+        let Ok((source, meta)) = regular(&parent.directory, name, device) else {
+            continue;
+        };
+        if meta.len() != before.len() || meta.mode() != before.mode() || meta.gid() != before.gid()
+        {
+            continue;
+        }
+        let Ok(id) = clone_id(&source) else { continue };
+        if id < lowest {
+            lowest = id;
+            selected = Some((source, meta));
+        }
+    }
+    let Some((source, meta)) = selected else {
+        return Ok(0);
+    };
+    if let Some(stage) = stage {
+        replace(target, name, &original, &before, &source, lowest, stage)?;
+    } else {
+        if !identical(&source, &original, before.len())? || !unchanged(&meta, &source.metadata()?) {
+            return Ok(0);
+        }
+        bound(target, name, &before)?;
+    }
+    Ok(before.len())
+}
+
+pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let path = PathBuf::from(args.next().ok_or("缺少目标目录")?);
+    let dev: u64 = args
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or("设备号无效")?;
+    let ino: u64 = args
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or("目录 inode 无效")?;
+    let apply = match args.next().as_deref() {
+        Some("apply") => true,
+        Some("preview") => false,
+        _ => return Err("无效的去重参数".into()),
+    };
+    let siblings = args.next().as_deref() == Some("siblings");
+    let salt = args
+        .next()
+        .filter(|s| hex(s, 32))
+        .ok_or("去重暂存标识无效")?;
+    let target = ParentDirectory::root(&path)?;
+    let stage = apply.then(|| Stage {
+        base: &target,
+        name: format!(".pi-undo-cow-{salt}"),
+    });
+    let root = &target.directory;
+    let m = root.file.metadata().map_err(|e| e.to_string())?;
+    if ino == 0 || ino != m.ino() || dev != m.dev() {
+        return Err("私有对象目录已替换".into());
+    }
+    if !local_apfs(&root.file).map_err(|e| e.to_string())? {
+        println!(r#"{{"ok":true,"unsupported":true}}"#);
+        return Ok(());
+    }
+    let sources = peers(&path, siblings)?;
+    let files = path.ends_with("blobs");
+    let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for id in args {
+        if !hex(&id, 64) && (files || !hex(&id, 40)) {
+            return Err("对象 ID 无效".into());
+        }
+        let (shard, name) = id.split_at(if files { 0 } else { 2 });
+        wanted
+            .entry(shard.to_owned())
+            .or_default()
+            .push(name.to_owned());
+    }
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    if !sources.is_empty() {
+        if wanted.is_empty() {
+            if files {
+                wanted.insert(String::new(), vec![]);
+            } else {
+                for (name, _) in root.entries().map_err(|e| e.to_string())? {
+                    if hex(&name, 2) {
+                        wanted.insert(name, vec![]);
+                    }
+                }
+            }
+        }
+        for (shard, mut names) in wanted {
+            let previous = count;
+            let dir = if files {
+                target.clone()
+            } else {
+                let Ok(dir) =
+                    open_parent(&target, &format!("{shard}/object"), &mut BTreeMap::new())
+                else {
+                    continue;
+                };
+                dir
+            };
+            if names.is_empty() {
+                names = dir
+                    .directory
+                    .entries()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .filter(|n| {
+                        if files {
+                            hex(n, 64)
+                        } else {
+                            hex(n, 38) || hex(n, 62)
+                        }
+                    })
+                    .collect();
+            }
+            for name in names {
+                // 竞争、缺失、权限或字节不匹配时不借用；目录绑定变化则中止整次维护。
+                if let Ok(size) = share(&dir, &sources, &shard, &name, dev, stage.as_ref())
+                    && size > 0
+                {
+                    count += 1;
+                    bytes += size;
+                }
+            }
+            if apply && count > previous {
+                data_sync(&dir.directory.file).map_err(|e| e.to_string())?;
+            }
+            dir.assert_bound()?;
+        }
+    }
+    if apply && !files && count > 0 {
+        data_sync(&root.file).map_err(|e| e.to_string())?;
+    }
+    target.assert_bound()?;
+    println!(r#"{{"ok":true,"count":{count},"bytes":{bytes}}}"#);
+    Ok(())
+}

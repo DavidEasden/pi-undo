@@ -5,7 +5,7 @@ import { fsyncDirectory } from "./atomic-fs.ts";
 import { checkOperation } from "./operation-context.ts";
 
 export type StorageAction = "usage" | "preview" | "collect";
-export type StorageMode = "objects" | "compact" | "temp";
+export type StorageMode = "objects" | "compact" | "temp" | "dedup";
 
 const GIT_TEMP_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 

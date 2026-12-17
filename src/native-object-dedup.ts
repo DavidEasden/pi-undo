@@ -1,0 +1,97 @@
+import { randomBytes } from "node:crypto";
+import { lstat, realpath, statfs, unlink } from "node:fs/promises";
+import { basename, dirname, join, sep } from "node:path";
+import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
+import { probeNativeCapability } from "./native-capabilities.ts";
+import { nativeExecutable } from "./native-restore.ts";
+import { checkOperation, OperationError, operationProcessOptions, reportOperationProgress } from "./operation-context.ts";
+import { bytes, checkDirectory } from "./storage-maintenance.ts";
+
+const CAPABILITY = "dedup-objects-v1";
+const SKIPPED = "已跳过去重：需要启用支持写时复制的原生助手和本地 APFS";
+const MAX_IDLE_OBJECTS = 128;
+export const IDLE_MIN_BYTES = 128 * 1024;
+
+/** 只保留近期捕获的库内对象名。不保存全局索引、其他会话路径或引用计数。 */
+export class NativeObjectDedup {
+	private supported?: boolean;
+	private readonly pending = new Map<string, Set<string>>();
+	private readonly recent = new Set<string>();
+	private queued = 0;
+
+	constructor(private readonly sessionsRoot?: string, private readonly executable = nativeExecutable()) {}
+
+	get hasPending() { return this.queued > 0; }
+
+	remember(directory: string, id: string) {
+		if (process.platform !== "darwin" || !this.executable || this.supported === false ||
+			process.env.PI_UNDO_DISABLE_NATIVE === "1" || this.queued >= MAX_IDLE_OBJECTS) return;
+		const key = join(directory, id);
+		if (this.recent.has(key)) return;
+		this.recent.add(key);
+		if (this.recent.size > 512) this.recent.delete(this.recent.values().next().value!);
+		const ids = this.pending.get(directory) ?? new Set();
+		ids.add(id);
+		this.pending.set(directory, ids);
+		this.queued++;
+	}
+
+	async flush(stores: string, store: string) {
+		const targets = new Map<string, ReadonlySet<string>>();
+		for (const [directory, ids] of this.pending) {
+			if (directory.startsWith(store + sep)) targets.set(join(stores, directory), ids);
+		}
+		this.pending.clear();
+		this.queued = 0;
+		if (targets.size) await this.run(stores, targets, true);
+	}
+
+	/** 执行与预演均由调用方持有当前库的写锁。只允许默认会话布局跨会话只读查找。 */
+	async run(stores: string, targets: ReadonlyMap<string, ReadonlySet<string> | undefined>, execute: boolean) {
+		checkOperation();
+		if (process.platform !== "darwin" || !this.executable || process.env.PI_UNDO_DISABLE_NATIVE === "1" ||
+			(await statfs(stores).catch(() => undefined))?.type !== 0x1a) return SKIPPED;
+		const base = dirname(stores);
+		const root = basename(base) === "files-v1" ? dirname(base) : base;
+		if (basename(root) !== ".pi-undo") return SKIPPED;
+		await checkDirectory(stores);
+		if (!(this.supported ??= await probeNativeCapability(this.executable, CAPABILITY, stores))) return SKIPPED;
+		const siblings = this.sessionsRoot && dirname(dirname(root)) === await realpath(this.sessionsRoot).catch(() => undefined);
+		let count = 0, size = 0, index = 0;
+		for (const [directory, ids] of targets) {
+			checkOperation();
+			if (ids?.size === 0) continue;
+			reportOperationProgress("核对重复对象库 " + (++index) + "/" + targets.size);
+			if (!directory.startsWith(stores + sep)) throw new Error("对象库不在当前快照目录");
+			await checkDirectory(directory);
+			const meta = await lstat(directory, { bigint: true });
+			const salt = randomBytes(16).toString("hex");
+			const result = await runSupervisedProcess({
+				command: this.executable, cwd: directory,
+				args: ["--" + CAPABILITY, directory, String(meta.dev), String(meta.ino), execute ? "apply" : "preview",
+					siblings ? "siblings" : "local", salt, ...(ids ?? [])],
+				...operationProcessOptions(3_600_000), outputLimitBytes: 8192, outputOverflow: "terminate",
+				diagnosticCommand: "native:dedup-objects",
+			});
+			if (!result.stopped) throw new GitRunError("git_termination_failed", "去重助手未能确认终止");
+			// 子进程在大对象比对中被中止时，只有本次随机暂存名可能遗留，不能扫描或删除其他运行的文件。
+			if (execute && (result.outcome !== "exit" || result.code !== 0)) {
+				const current = await lstat(directory, { bigint: true }).catch(() => undefined);
+				if (current?.dev === meta.dev && current.ino === meta.ino && await realpath(directory) === directory) {
+					await unlink(join(directory, ".pi-undo-cow-" + salt)).catch(() => {});
+				}
+			}
+			checkOperation();
+			if (result.outcome === "timeout") throw new OperationError("operation_timeout", "去重超时");
+			if (result.outcome === "cancelled") throw new OperationError("operation_cancelled", "去重已取消");
+			if (result.outcome !== "exit" || result.code !== 0) throw new Error("私有对象去重失败");
+			const reply = JSON.parse(result.stdout.toString("utf8"));
+			if (reply?.ok === true && reply.unsupported === true) return SKIPPED;
+			if (reply?.ok !== true || !Number.isSafeInteger(reply.count) || reply.count < 0 ||
+				!Number.isSafeInteger(reply.bytes) || reply.bytes < 0) throw new Error("去重助手回执无效");
+			count += reply.count;
+			size += reply.bytes;
+		}
+		return (execute ? "已共享 " : "预计可共享 ") + count + " 个对象，逻辑大小 " + bytes(size);
+	}
+}

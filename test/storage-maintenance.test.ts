@@ -129,10 +129,12 @@ it("仅回收匹配目录和名称的过期临时文件，预演、无效参数�
 		setUpRun(h.faux, "value.txt", "新版", "完成");
 		await h.session.prompt("改文件");
 		const t = await gitFiles(join(temp.sessionDir, ".pi-undo"));
-		for (const flags of ["--temp --compact", "--temp --temp", "--dry-run --dry-run"]) {
+		for (const flags of ["--temp --compact", "--temp --temp", "--dry-run --dry-run", "--dedup --temp", "--dedup --compact", "--dedup --dedup"]) {
 			await h.session.prompt("/undo-gc " + flags);
 			expect(h.notices.at(-1)?.text).toContain("用法");
 		}
+		await h.session.prompt("/undo-gc --dedup --dry-run");
+		expect(h.notices.at(-1)?.text).toMatch(/预计可共享 0 个对象|已跳过去重/);
 		await h.session.prompt("/undo-gc --temp --dry-run");
 		expect(h.notices.at(-1)?.text).toContain("Git 临时文件 2 项，6 B");
 		await h.session.prompt("/undo-gc --dry-run");

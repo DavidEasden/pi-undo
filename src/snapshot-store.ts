@@ -30,6 +30,7 @@ import type {
 } from "./model.ts";
 import type { NativeMetadataEntry, NativeMetadataPort } from "./native-metadata.ts";
 import { NativeMetadataInspector } from "./native-metadata.ts";
+import { IDLE_MIN_BYTES, NativeObjectDedup } from "./native-object-dedup.ts";
 import { allCompleted, checkOperation, configuredTimeout, OperationError, operationProcessOptions, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath, sortedPathOverlaps } from "./path-safety.ts";
 import { RootDiscovery, type RootDiscoveryReason, type RootTopology } from "./root-discovery.ts";
@@ -244,6 +245,7 @@ function publishCaptureDiagnostic(
 
 export interface SnapshotStoreOptions {
 	readonly storeRoot?: string;
+	readonly sessionsRoot?: string;
 	readonly git?: GitRunner;
 	readonly discovery?: RootDiscovery;
 	readonly lock?: WorkspaceLock;
@@ -366,6 +368,7 @@ export class SnapshotStore {
 	private readonly nativeMetadata: NativeMetadataPort;
 	private readonly preferLocalSmallStat: boolean;
 	private readonly compactor: GitObjectCompactor;
+	protected readonly dedup: NativeObjectDedup;
 	private readonly blobCacheMaxBytes: number;
 	private readonly manifestLocations = new Map<ManifestId, string>();
 	private readonly validatedManifestDigests = new Map<ManifestId, ValidatedManifestDigest>();
@@ -403,6 +406,7 @@ export class SnapshotStore {
 	constructor(options: SnapshotStoreOptions = {}) {
 		this.storeRoot = resolve(options.storeRoot ?? join(tmpdir(), "pi-undo-snapshot-store"));
 		this.storesRoot = join(this.storeRoot, "stores");
+		this.dedup = new NativeObjectDedup(options.sessionsRoot);
 		this.git = options.git ?? new GitRunner();
 		// 分区扫描是可选快路径，是否真的更快由 ignoredProofCost 的实测结果收敛；
 		// Windows 保留原查询。
@@ -576,8 +580,10 @@ export class SnapshotStore {
 			await this.persistLeafCache(this.storeDirectory(topology));
 			checkOperation();
 			await this.compactor.compact(this.storeDirectory(topology));
-			if (this.clock() < this.nextTemporarySweep || !canSweep || !await canSweep()) return;
+			if ((!this.dedup.hasPending && this.clock() < this.nextTemporarySweep) || !canSweep || !await canSweep()) return;
 			if (join(await realpath(this.storeRoot), "stores") !== stores) throw new Error("快照根目录已重定向");
+			if (this.dedup.hasPending) await this.dedup.flush(stores, basename(this.storeDirectory(topology)));
+			if (this.clock() < this.nextTemporarySweep) return;
 			const sweep = new StorageSweep();
 			await this.markTemporary(topology, stores, sweep);
 			await sweep.finish(true);
@@ -1478,6 +1484,7 @@ export class SnapshotStore {
 		const sweep = new StorageSweep();
 		let count = 0, saved = 0;
 		const preview = execute ? undefined : new Set<string>();
+		const targets = new Map<string, undefined>();
 		const finish = () => mode === "compact"
 			? (execute ? "已压缩 " : "预计可压缩 ") + count + " 份清单，节省 " + bytes(saved)
 			: sweep.finish(execute);
@@ -1501,7 +1508,7 @@ export class SnapshotStore {
 				const files = await directoryNames(directory);
 				const entries = files.includes("manifests") ? await directoryNames(join(directory, "manifests")) : [];
 				if (mode === "temp" || !entries.length) {
-					if (mode === "compact" || !files.includes("roots")) continue;
+					if (mode === "compact" || mode === "dedup" || !files.includes("roots")) continue;
 					current ??= await this.discovery.discover(workspace);
 					if (current.workspaceIdentity !== workspace) throw new Error("工作区身份已变化");
 					if (basename(this.storeDirectory(current)) === name) await this.markTemporary(current, stores, sweep);
@@ -1549,6 +1556,10 @@ export class SnapshotStore {
 						if (!file.endsWith(".json") || !manifests.has(id) || !await readPin(path, id)) throw new Error("快照引用无法核验");
 					}
 				}
+				if (mode === "dedup") {
+					for (const db of await this.dedupDirectories(directory, trees.keys())) targets.set(db, undefined);
+					continue;
+				}
 				await this.markOrphans(directory, workspace, trees, sweep);
 				if (files.includes(PROOF_DIRECTORY)) {
 					const dir = join(directory, PROOF_DIRECTORY);
@@ -1558,8 +1569,19 @@ export class SnapshotStore {
 				}
 				if (files.includes(LEAF_CACHE_FILE)) await sweep.consider(join(directory, LEAF_CACHE_FILE));
 			}
+			if (mode === "dedup") return this.dedup.run(stores, targets, execute);
 			return finish();
 		}, { deadlineMs, label: "快照存储锁" });
+	}
+
+	protected async dedupDirectories(directory: string, roots: Iterable<string>) {
+		const targets = [];
+		for (const root of roots) {
+			const git = join(directory, "roots", root, "git");
+			await this.assertNoAlternates(git);
+			targets.push(join(git, "objects"));
+		}
+		return targets;
 	}
 
 	/** 私有 Git 库没有 refs，全部已发布清单的根树都是保留起点。pack 始终原样保留。 */
@@ -2291,6 +2313,7 @@ export class SnapshotStore {
 		for (const leaf of staged.leaves) {
 			const objectId = staged.objectIds.get(leaf.relativePath);
 			if (objectId === undefined) continue;
+			if ((leaf.size ?? 0) >= IDLE_MIN_BYTES) this.dedup.remember(relative(this.storesRoot, join(gitDirectory, "objects")), objectId);
 			if (!leaf.cacheable) {
 				if (cache.delete(leaf.relativePath)) available += 1;
 				continue;

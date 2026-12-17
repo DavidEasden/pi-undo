@@ -1,11 +1,12 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum, coversPaths, ignoredPresentClosure, topologyFingerprint } from "./encoding.ts";
 import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, captureWorkspaceLeaves, readWorkspaceLeaf, safeFilePath, scanFileWorkspace } from "./filesystem-workspace.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
+import { IDLE_MIN_BYTES } from "./native-object-dedup.ts";
 import { NativeSmallObjectPublisher } from "./native-small-objects.ts";
 import { allCompleted, checkOperation, currentOperationContext, type OperationContext } from "./operation-context.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
@@ -106,8 +107,8 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	private readonly smallObjects = new NativeSmallObjectPublisher();
 	private readonly pendingBlobTrees = new Map<OperationContext | undefined, Map<ManifestId, Promise<BlobTree>>>();
 
-	constructor(private readonly privateRoot: string, private readonly workspace: FilesystemDiscovery) {
-		super({ storeRoot: join(privateRoot, "files-v1"), discovery: workspace });
+	constructor(private readonly privateRoot: string, private readonly workspace: FilesystemDiscovery, sessionsRoot?: string) {
+		super({ storeRoot: join(privateRoot, "files-v1"), discovery: workspace, sessionsRoot });
 	}
 
 	protected override validateStoredManifest(value: unknown): SnapshotManifest {
@@ -244,6 +245,9 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 					await writer.flush();
 					// 包含读取循环内已发布的对象。上次可能止于 link，重试时即便对象全在也要确认目录耐久。
 					if (leaves.length) await fsyncDirectory(blobs);
+					for (const leaf of leaves) if (leaf.size >= IDLE_MIN_BYTES) {
+						this.dedup.remember(join(basename(directory), "blobs"), leaf.blobId);
+					}
 				};
 				const trees = join(directory, "trees");
 				await allCompleted([persistBlobs(), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
@@ -307,7 +311,17 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		throw new SnapshotStoreError("capture_failed", "文件后端需要完整结算");
 	}
 
-	override async maintain(): Promise<void> { checkOperation(); }
+	override async maintain(topology: RootTopology, canSweep?: () => Promise<boolean>): Promise<void> {
+		checkOperation();
+		if (!this.dedup.hasPending || !canSweep) return;
+		await this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
+			if (!await canSweep()) return;
+			const directory = await this.directory(topology, false);
+			await this.dedup.flush(dirname(directory), basename(directory));
+		});
+	}
+
+	protected override async dedupDirectories(directory: string) { return [join(directory, "blobs")]; }
 
 	// 该后端没有私有 Git 库，即使出现同名目录也不能按 Git 规则清理。
 	protected override async markTemporary(): Promise<void> { checkOperation(); }
