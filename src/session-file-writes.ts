@@ -529,13 +529,16 @@ export class SessionFileWrites {
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
 					const rootChanges = standaloneRootChanges(before, after);
+					// 轮内新增或移除的独立子根不授予主会话认领权限，但这类拓扑变化不能让整轮失去撤销点。
+					const unexplained = rootChanges === undefined ? [...unknown]
+						: [...unknown].filter((path) => !sortedPathOverlaps(rootChanges, path));
 
 					for (const [run, workspaceWide] of opaque) {
 						excludeUnstableRoots(run, rootChanges);
-						if (unknown.size) {
+						if (unexplained.length) {
 							// 只按确有未解释差异的批次决定结算范围。无变化的外部调用不能让后续 Bash 重新等待全局锁。
 							run.workspaceReview = workspaceWide && run.workspaceReview !== false;
-							run.failure ??= new WriteProofError("unattributed_paths", [...unknown]);
+							run.failure ??= new WriteProofError("unattributed_paths", unexplained);
 						} else if (delta.length) run.opaque = true;
 					}
 					if (mergeShell?.succeeded && run && opaque.has(run) && (run.manualExcludedRoots?.length || mergeShell.source) &&

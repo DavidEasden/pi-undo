@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readLeafEntries } from "./diff-view.ts";
-import { checksum } from "./encoding.ts";
+import { checksum, standaloneRootChanges } from "./encoding.ts";
 import { FILES_IGNORE_POLICY, type CheckpointRecord, type ManifestId, type PathVersion, type RestorePath, type SnapshotManifest } from "./model.ts";
 import { sortedPathOverlaps } from "./path-safety.ts";
 import type { RootTopology } from "./root-discovery.ts";
@@ -28,15 +28,18 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 	diff: () => Promise<readonly string[]>) {
 	if (run.failure !== undefined) throw run.failure;
 	const paths = [...run.files].filter(([, write]) => !sameImage(write.before, write.after)).map(([path]) => path).sort();
+	// 独立子根的增删不授予认领权；不依赖批次是否来得及记录，直接从两份清单复核。
+	const excluded = [...new Set([...(run.manualExcludedRoots ?? []), ...(standaloneRootChanges(before, after) ?? [])])].sort();
 	if (run.opaque) {
 		// shell、自定义工具、子进程没有路径回执。允许纯查询或有嵌套内置工具回执的调用，绝不认领不明差异。
-		const unexplained = (await diff()).filter((p) => !paths.some((path) => path === p || path.startsWith(p + "/")));
+		const unexplained = (await diff()).filter((p) => !paths.some((path) => path === p || path.startsWith(p + "/")) &&
+			!sortedPathOverlaps(excluded, p));
 		if (unexplained.length) throw new WriteProofError("unattributed_paths", unexplained);
 	}
 	const owned = await ownership.ownedPaths(paths);
 	const ignored = [...before.roots, ...after.roots].flatMap((root) => root.ignoredPresentPaths.map((path) =>
 		root.relativeRoot === "." ? path : root.relativeRoot + "/" + path)).sort();
-	const changedPaths = owned.filter((path) => !sortedPathOverlaps(ignored, path));
+	const changedPaths = owned.filter((path) => !sortedPathOverlaps(ignored, path) && !sortedPathOverlaps(excluded, path));
 	const beforeFix = new Map<string, FileImage | null>(), afterFix = new Map<string, FileImage | null>();
 	if (changedPaths.length) {
 		if (before.topologyFingerprint !== after.topologyFingerprint) throw new WriteProofError("topology_changed");

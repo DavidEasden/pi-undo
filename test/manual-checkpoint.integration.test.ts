@@ -922,6 +922,91 @@ it("轮后仍存在新增子根时不跨拓扑补记主目录文件", async () =
 	} finally { await t.dispose(); }
 });
 
+it("轮内创建并保留被忽略目录中的工作树，不报未归属差异也不暂停历史", async () => {
+	const t = await setup("git"), child = ".worktrees/private-landslides";
+	try {
+		await createGitRepo(t.workspace);
+		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		await runGit(t.workspace, ["add", ".gitignore"]);
+		await runGit(t.workspace, ["commit", "-m", "忽略临时工作树"]);
+		let h = await t.open();
+		await shell(h, `git worktree add -b feature ${child}`);
+		expect(await t.disk(`${child}/README.md`)).toBe("fixture\n");
+		expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属"))).toBe(false);
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(false);
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+		h = await t.reopen(h);
+		await h.session.prompt("/undo");
+		expect(h.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
+		expect(await t.disk(`${child}/README.md`)).toBe("fixture\n");
+		await h.session.prompt("/redo");
+		expect(await t.disk(`${child}/README.md`)).toBe("fixture\n");
+		await write(h, "README.md", "主目录修改");
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["README.md"]);
+		await h.session.prompt("/undo");
+		expect(await t.disk("README.md")).toBe("fixture\n");
+		expect(await t.disk(`${child}/README.md`)).toBe("fixture\n");
+	} finally { await t.dispose(); }
+});
+
+it("轮内移除被忽略目录中的工作树同样保留本轮撤销点", async () => {
+	const t = await setup("git"), child = ".worktrees/private-landslides";
+	try {
+		await createGitRepo(t.workspace);
+		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		await runGit(t.workspace, ["add", ".gitignore"]);
+		await runGit(t.workspace, ["commit", "-m", "忽略临时工作树"]);
+		await runGit(t.workspace, ["worktree", "add", "-b", "feature", child]);
+		const h = await t.open();
+		await shell(h, `git worktree remove --force ${child}`);
+		await expect(t.disk(`${child}/README.md`)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属"))).toBe(false);
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(false);
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+		await h.session.prompt("/undo");
+		expect(h.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
+		await expect(t.disk(`${child}/README.md`)).rejects.toMatchObject({ code: "ENOENT" });
+	} finally { await t.dispose(); }
+});
+
+it("新增工作树内同一轮的内置写入不进入主会话检查点，但保留在磁盘", async () => {
+	const t = await setup("git"), child = ".worktrees/private-landslides";
+	try {
+		await createGitRepo(t.workspace);
+		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		await runGit(t.workspace, ["add", ".gitignore"]);
+		await runGit(t.workspace, ["commit", "-m", "忽略临时工作树"]);
+		const h = await t.open();
+		h.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("bash", { command: `git worktree add -b feature ${child}` }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("write", { path: `${child}/README.md`, content: "工作树版本\n" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("完成"),
+		]);
+		await h.session.prompt("创建工作树并写入");
+		expect(await t.disk(`${child}/README.md`)).toBe("工作树版本\n");
+		expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属"))).toBe(false);
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(false);
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+		await h.session.prompt("/undo");
+		expect(await t.disk(`${child}/README.md`)).toBe("工作树版本\n");
+	} finally { await t.dispose(); }
+});
+
+it("新增被忽略目录中的工作树时，主目录未归属变化仍不认领", async () => {
+	const t = await setup("git"), child = ".worktrees/private-landslides";
+	try {
+		await createGitRepo(t.workspace);
+		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		await runGit(t.workspace, ["add", ".gitignore"]);
+		await runGit(t.workspace, ["commit", "-m", "忽略临时工作树"]);
+		const h = await t.open();
+		await shell(h, `git worktree add -b feature ${child} && printf changed > README.md`);
+		expect(await t.disk("README.md")).toBe("changed");
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths ?? []).not.toContain("README.md");
+	} finally { await t.dispose(); }
+});
+
 it("手动复核时可在看完候选后取消，再按序号补记，不要求预先建点", async () => {
 	vi.stubEnv("PI_UNDO_BASH_REVIEW", "1");
 	const t = await setup("files");
