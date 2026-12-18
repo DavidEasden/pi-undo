@@ -992,6 +992,57 @@ it("新增工作树内同一轮的内置写入不进入主会话检查点，但�
 	} finally { await t.dispose(); }
 });
 
+it("既有被忽略的 linked worktree 内部变化不触发父工作区未归属告警", async () => {
+	const t = await setup("git"), child = ".worktrees/direct-map-drawings/Landslides_System";
+	try {
+		await createGitRepo(t.workspace);
+		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		await runGit(t.workspace, ["add", ".gitignore"]);
+		await runGit(t.workspace, ["commit", "-m", "忽略临时工作树"]);
+		await runGit(t.workspace, ["worktree", "add", "-b", "feature", child]);
+		const h = await t.open();
+		const target = `${child}/src/components/common/Landmark.tsx`;
+		await shell(h, `mkdir -p ${child}/src/components/common && node -e "require('node:fs').writeFileSync('${target}', 'changed')"`);
+		expect(await t.disk(target)).toBe("changed");
+		expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属"))).toBe(false);
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(false);
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
+		await write(h, "README.md", "主目录写入");
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["README.md"]);
+		await h.session.prompt("/undo");
+		expect(await t.disk("README.md")).toBe("fixture\n");
+		expect(await t.disk(target)).toBe("changed");
+	} finally { await t.dispose(); }
+});
+
+it("同轮先创建 worktree 再由不透明脚本写入时沿用已确认的根排除", async () => {
+	const t = await setup("git"), child = ".worktrees/direct-map-drawings";
+	try {
+		await createGitRepo(t.workspace);
+		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		await mkdir(join(t.workspace, "Landslides_System/src/components/common"), { recursive: true });
+		await writeFile(join(t.workspace, "Landslides_System/README.md"), "fixture\n");
+		await runGit(t.workspace, ["add", ".gitignore", "Landslides_System"]);
+		await runGit(t.workspace, ["commit", "-m", "准备工作树项目"]);
+		const h = await t.open();
+		const target = `${child}/Landslides_System/src/components/common/Landmark.tsx`;
+		h.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("bash", { command: `git worktree add -b feature ${child}` }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("bash", { command: `mkdir -p ${child}/Landslides_System/src/components/common && node -e "require('node:fs').writeFileSync('${target}', 'changed')"` }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("write", { path: "README.md", content: "本轮主目录修改\n" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("完成"),
+		]);
+		await h.session.prompt("在工作树中修改项目文件");
+		expect(await t.disk(target)).toBe("changed");
+		expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属")), JSON.stringify(h.notices)).toBe(false);
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(false);
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["README.md"]);
+		await h.session.prompt("/undo");
+		expect(await t.disk("README.md")).toBe("fixture\n");
+		expect(await t.disk(target)).toBe("changed");
+	} finally { await t.dispose(); }
+});
+
 it("新增被忽略目录中的工作树时，主目录未归属变化仍不认领", async () => {
 	const t = await setup("git"), child = ".worktrees/private-landslides";
 	try {
