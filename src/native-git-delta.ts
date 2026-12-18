@@ -38,17 +38,60 @@ export async function unshared(helper: string | undefined, objects: string, sour
 	const result: Source[] = [];
 	for (let i = 0; i < sources.length; i += 512) {
 		const batch = sources.slice(i, i + 512);
-		const bits = await native(helper, objects, "unshared", ...batch.map((s) => file(".", s)));
-		if (bits.length !== batch.length || /[^01]/.test(bits)) throw new Error("共享块标志无效");
-		for (const [j, s] of batch.entries()) if (bits[j] === "1") result.push(s);
+		// 整包发布会一起移除索引与反向索引，不能只检查数据文件。
+		const paths = batch.flatMap((s) => s.kind === "loose" ? [file(".", s)]
+			: [".idx", ".pack", ".rev"].slice(0, s.stamps.length).map((ext) => packBase(".", s.hash) + ext));
+		const bits = await native(helper, objects, "unshared", ...paths);
+		if (bits.length !== paths.length || /[^01]/.test(bits)) throw new Error("共享块标志无效");
+		let pos = 0;
+		for (const s of batch) {
+			if (!bits.slice(pos, pos + s.stamps.length).includes("0")) result.push(s);
+			pos += s.stamps.length;
+		}
 	}
 	return result;
+}
+
+export const MAX_VERSIONS = 8;
+
+export function supportsMany(helper: string, work: string) {
+	return probeNativeCapability(helper, "git-delta-many-v1", work);
+}
+
+// 只把首项完整、其余 OFS_DELTA 全部指向首项的包交给流式助手。
+// 此处仅识别布局，助手仍会重建并独立校验完整索引及内容。
+export async function streamLayout(path: string, offsets: number[]) {
+	if (!offsets.length || offsets.length > MAX_VERSIONS) return false;
+	await regularFile(path);
+	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+	try {
+		const buf = Buffer.alloc(16);
+		if ((await handle.read(buf, 0, 13, 0)).bytesRead !== 13 || buf.toString("ascii", 0, 4) !== "PACK" ||
+			buf.readUInt32BE(4) !== 2 || buf.readUInt32BE(8) !== offsets.length || ((buf[12]! >> 4) & 7) !== 3) return false;
+		for (const pos of offsets) {
+			if (pos === 12) continue;
+			const { bytesRead } = await handle.read(buf, 0, buf.length, pos);
+			if (bytesRead < 2 || ((buf[0]! >> 4) & 7) !== 6) return false;
+			let i = 0;
+			while (i < bytesRead && buf[i]! >= 128) i++;
+			if (++i >= bytesRead) return false;
+			let distance = buf[i]! & 127;
+			while (buf[i]! >= 128) {
+				if (++i >= bytesRead) return false;
+				distance = (distance + 1) * 128 + (buf[i]! & 127);
+			}
+			if (distance !== pos - 12) return false;
+		}
+		return true;
+	} finally { await handle.close(); }
 }
 
 export async function buildDelta(helper: string, stage: string, objects: string, sources: Source[], memory: number) {
 	const paths = sources.map((s) => file(objects, s));
 	for (const path of paths) await checkDirectory(dirname(path));
-	const hash = await native(helper, stage, "build", ...paths, String(memory));
+	const hash = sources.length === 2 && sources.every((s) => s.ids.length === 1)
+		? await native(helper, stage, "build", ...paths, String(memory))
+		: await native(helper, stage, "build-many", String(memory), ...paths);
 	if (!OID.test(hash)) throw new Error("Git 流式包名无效");
 	for (const ext of [".pack", ".idx"]) await rename(join(stage, "result" + ext), join(stage, "pack-" + hash + ext));
 	return hash;
@@ -74,20 +117,14 @@ async function locate(objects: string, id: string) {
 		if (!hash) continue;
 		const base = packBase(objects, hash);
 		const { size } = await regularFile(base + ".idx");
-		if (size !== 1100n && size !== 1128n && size !== 1136n) continue;
-		const index = await packIndex(base, hash, 2);
-		if (!index.ids.includes(id)) continue;
+		if (size < 1100n || size > BigInt(1072 + 36 * MAX_VERSIONS)) continue;
+		const index = await packIndex(base, hash, MAX_VERSIONS + 2);
+		const at = index.ids.indexOf(id);
+		if (at < 0) continue;
 		const path = base + ".pack";
-		await regularFile(path);
-		const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-		try {
-			const header = Buffer.alloc(13);
-			if ((await handle.read(header, 0, header.length, 0)).bytesRead !== header.length ||
-				header.readUInt32BE(4) !== 2 || ((header[12]! >> 4) & 7) !== 3) continue;
-			if (index.ids.length === 1) return { path, mode: "full", expected: id };
-			await handle.read(header, 0, 1, Math.max(...index.offsets));
-			if (((header[0]! >> 4) & 7) === 6) return { path, mode: "extract", expected: hash };
-		} finally { await handle.close(); }
+		if (!await streamLayout(path, index.offsets)) continue;
+		if (index.ids.length === 1) return { path, mode: "full", expected: id };
+		return { path, mode: "extract", expected: hash, offset: index.ids.length > 2 ? index.offsets[at] : undefined };
 	}
 }
 
@@ -102,8 +139,9 @@ export async function stagedBlob(git: string, id: string, size: number) {
 	let handle: FileHandle | undefined;
 	try {
 		const helper = await gitHelper(work);
-		if (!helper) return;
-		const result = await native(helper, work, location.mode, location.path, id);
+		if (!helper || (location.offset !== undefined && !await supportsMany(helper, work))) return;
+		const result = await native(helper, work, location.mode, location.path, id,
+			...(location.offset === undefined ? [] : [String(location.offset)]));
 		if (result !== location.expected) throw new Error("Git 流式恢复摘要不匹配");
 		const path = join(work, "blob");
 		handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);

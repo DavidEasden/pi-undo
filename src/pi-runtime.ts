@@ -970,7 +970,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const activeController = controller;
 	return {
 		controller: activeController,
-		async storage(action: StorageAction, mode: StorageCommandMode = "objects", signal?: AbortSignal, memory?: number): Promise<string> {
+		async storage(action: StorageAction, mode: StorageCommandMode = "objects", signal?: AbortSignal, memory?: number, details?: boolean): Promise<string> {
 			// 按清单核验几十 GiB 的历史可能远超普通撤销的五分钟预算；不延长争锁等待。
 			const scanHistory = mode === "usage-all" || (action !== "usage" && mode !== "temp");
 			let progressPrefix = "";
@@ -994,7 +994,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 						}
 						return await maintainSessions(mode, sessionsRoot, action === "collect",
 							(root) => root !== originRoot || (!activeController.history().locked && !activeController.isCheckpointPending() && context.isIdle()),
-							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; }, memory);
+							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; }, memory, details);
 					}
 					if (activeController.history().locked || (await journal.loadPending()).length) throw new Error("请先完成恢复事务");
 					const expected = backend === "files" ? join(originRoot, "files-v1") : originRoot;

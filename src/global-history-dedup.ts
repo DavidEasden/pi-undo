@@ -3,7 +3,8 @@ import { basename, dirname, join } from "node:path";
 
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "./filesystem-workspace.ts";
-import { repackStats, validateMemory } from "./git-repack.ts";
+import { sanitizeDisplayText } from "./diff-view.ts";
+import { addRepackStats, repackStats, validateMemory, type RepackStats, type RootReport } from "./git-repack.ts";
 import { transactionPath } from "./git-repack-transaction.ts";
 import { JournalStore } from "./journal.ts";
 import { dedupReport } from "./native-object-dedup.ts";
@@ -67,18 +68,43 @@ export const deduplicateSessions = maintainSessions.bind(undefined, "dedup-all")
 export const optimizeSessions = maintainSessions.bind(undefined, "optimize-all");
 
 export async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: string, execute: boolean, ready: (root: string) => boolean,
-	onStore?: (index: number, total: number) => void, memory = 512) {
+	onStore?: (index: number, total: number) => void, memory = 512, details = false) {
 	checkOperation();
 	validateMemory(memory);
-	const run = () => scanSessions(mode, sessionsRoot, execute, ready, onStore, memory);
+	const run = () => scanSessions(mode, sessionsRoot, execute, ready, onStore, memory, details);
 	return mode === "deep-all" || mode === "repack-all" ? withRepackLock(run) : run();
+}
+
+function rootDetail(s: RepackStats, usage: boolean, execute: boolean, reason?: string) {
+	const before = s.looseBytes + s.packedBytes;
+	if (reason) return (s.databases ? bytes(before) + "，" : "") + "未完成：" + reason +
+		(s.saved ? (execute ? "，此前已核验节省 " : "，此前预计节省 ") + bytes(s.saved) : "");
+	return [
+		usage ? bytes(before) : bytes(before) + " → " + (execute ? "" : "预计 ") + bytes(before - s.saved) +
+			"，" + (execute ? "节省 " : "预计节省 ") + bytes(s.saved),
+		"候选 " + s.candidates + " 批",
+		s.packClones && (execute ? "另已共享 " : "另可共享 ") + s.packClones + " 个完整包（" + bytes(s.cloneBytes) + "）",
+		!usage && s.batches && (execute ? "已重打包 " : "预计可重打包 ") + s.batches + " 批",
+		s.tooSmall && "另有 " + s.tooSmall + " 批不足 8 MiB",
+		s.lowGain && "收益不足 " + s.lowGain + " 批",
+		s.shared && "共享或未确认独占 " + s.shared + " 项（" + bytes(s.sharedBytes) + "）",
+		s.noHelper && "助手不可用 " + s.noHelper + " 项",
+		s.noPath && "无清单路径 " + s.noPath + " 项",
+		s.unmatched && "无匹配版本 " + s.unmatched + " 项",
+		s.retained && "已成组无新增版本 " + s.retained + " 包",
+		s.mixed && "不支持的混合包 " + s.mixed + " 个",
+		s.overBudget && "超预算 " + s.overBudget + " 项",
+		s.noSpace && "磁盘不足 " + s.noSpace + " 批",
+	].filter(Boolean).join("，");
 }
 
 /** 仅枚举当前 Pi 配置下的标准会话目录。按库而非 JSONL 处理，避免多个会话重复扫描同一份历史。 */
 async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execute: boolean, ready: (root: string) => boolean,
-	onStore: ((index: number, total: number) => void) | undefined, memory: number) {
+	onStore: ((index: number, total: number) => void) | undefined, memory: number, details: boolean) {
+	const lines: string[] = [];
 	const usage = mode === "usage-all", repack = mode === "repack-all" || mode === "deep-all";
 	const git = repackStats();
+	const packPool = mode === "deep-all" && process.platform === "darwin" ? new Map<string, string>() : undefined;
 	let usageBytes = 0;
 	if (basename(sessionsRoot) !== "sessions") throw new Error("会话根目录无效");
 	const sessions = join(await realpath(dirname(sessionsRoot)), "sessions");
@@ -118,13 +144,19 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 		checkOperation();
 		onStore?.(index + 1, targets.length);
 		reportOperationProgress("检查快照库");
+		const label = sanitizeDisplayText(basename(dirname(root)), 160) + " / " + name.slice(0, 10);
+		const report: RootReport | undefined = details ? (id, stats, reason) => {
+			lines.push(label + "/" + id.slice(0, 10) + "：" + rootDetail(stats, usage, execute, reason));
+		} : undefined;
 		try {
-			const result = await store.maintainHistoryStore(name, mode, execute, async () => ready(root) && await transactionsSettled(root), memory);
-			if (typeof result === "string") { skipped[result]++; continue; }
-			checked++;
-			if (result.git) {
-				for (const key of Object.keys(git) as (keyof typeof git)[]) git[key] += result.git[key];
+			const result = await store.maintainHistoryStore(name, mode, execute, async () => ready(root) && await transactionsSettled(root), memory, report, packPool);
+			if (typeof result === "string") {
+				skipped[result]++;
+				if (details) lines.push(label + "：" + ({ pending: "待恢复", empty: "空库", unsupported: "不支持" })[result]);
+				continue;
 			}
+			checked++;
+			if (result.git) addRepackStats(git, result.git);
 			if (result.shared) {
 				total.count += result.shared.count;
 				total.size += result.shared.size;
@@ -139,7 +171,9 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 			}
 		} catch (error) {
 			rethrowOperationFailure(error);
-			if (error instanceof WorkspaceLockError && error.code === "lock_timeout") skipped.busy++;
+			const busy = error instanceof WorkspaceLockError && error.code === "lock_timeout";
+			if (details) lines.push(label + "：" + (busy ? "繁忙" : "快照库核验或处理失败"));
+			if (busy) skipped.busy++;
 			else skipped.failed++;
 		}
 	}
@@ -154,19 +188,22 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 		: optimize ? (execute ? "全局优化" : "全局优化预演") : (execute ? "全局去重" : "全局预演");
 	// 写时复制不改变逻辑大小，不计入清单和临时文件的净减少量。
 	const reduction = saved + removed + git.saved;
-	return [
+	const summary = [
 		heading + " · " + directories + " 个会话目录",
 		targets.length ? "已检查 " + checked + "/" + targets.length + " 个快照库" : "未发现快照库",
 		usage && "会话私有目录合计 " + bytes(usageBytes),
-		(usage || repack) && "Git " + git.databases + " 个根库，松散对象 " + git.loose + " 个（" + bytes(git.looseBytes) +
+		(usage || repack) && "Git " + (repack ? "重打包前 " : "") + git.databases + " 个根库，松散对象 " + git.loose + " 个（" + bytes(git.looseBytes) +
 			"），包 " + git.packs + " 个（" + bytes(git.packedBytes) + "），共 " + bytes(git.looseBytes + git.packedBytes) +
 			"，大对象 " + git.large + " 个，候选 " + git.candidates + " 批",
 		usage && "库内去重后原始大小 " + bytes(git.rawBytes) + "，已用差量的对象 " + git.deltas + " 个",
 		repack && (execute ? "已重打包 " : "预计可重打包 ") + git.batches + " 批（流式差量 " + git.pairs +
-			" 对），节省 " + bytes(git.saved) + "，预算 " + memory + " MiB",
+			" 个），" + (execute ? "节省 " : "预计节省 ") + bytes(git.saved) + "，预算 " + memory + " MiB",
+		git.packClones && "APFS " + (execute ? "已共享 " : "预计可共享 ") + git.packClones +
+			" 个完整 Git 包，逻辑大小 " + bytes(git.cloneBytes) + "（不计入逻辑减量）",
 		(usage || repack) && git.skipped > 0 && "跳过不支持或超预算的 Git 根库 " + git.skipped + " 个",
 		(usage || repack) && git.shared > 0 && "保留可能共享或无法核验的文件 " + git.shared + " 个",
-		(usage || repack) && git.limited > 0 && "受格式、助手、预算或可用空间限制 " + git.limited + " 项",
+		(usage || repack) && git.noHelper > 0 && "助手不可用 " + git.noHelper + " 项",
+		(usage || repack) && git.limited > git.noHelper && "受格式、预算或可用空间限制 " + (git.limited - git.noHelper) + " 项",
 		repack && git.lowGain > 0 && "收益不足 " + git.lowGain + " 批",
 		optimize && checked && "已检查库逻辑大小 " + bytes(before) + " → " + bytes(before - reduction) +
 			(execute ? "，减少 " : "，预计减少 ") + bytes(reduction),
@@ -179,4 +216,5 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 		(optimize || repack) && execute && skipped.failed && "失败库可能已部分完成，未计入统计，可重跑",
 		invalid && "另有 " + invalid + " 个目录无法核验",
 	].filter(Boolean).join(" · ");
+	return [summary, ...lines].join("\n");
 }

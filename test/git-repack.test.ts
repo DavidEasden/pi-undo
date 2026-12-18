@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { lstat, mkdir, open, readFile, readdir, statfs, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, readdir, statfs, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
@@ -10,7 +10,7 @@ import { loosePath, MiB, useful } from "../src/git-object-analysis.ts";
 import { repackGit, repackStats } from "../src/git-repack.ts";
 import { transactionPath } from "../src/git-repack-transaction.ts";
 import { maintainSessions } from "../src/global-history-dedup.ts";
-import { gitHelper } from "../src/native-git-delta.ts";
+import { gitHelper, supportsMany } from "../src/native-git-delta.ts";
 import { withRecoveryBudget } from "../src/operation-context.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
@@ -78,6 +78,68 @@ it("收益门槛要求至少 8 MiB，且至少 5% 或 64 MiB", () => {
 	expect(useful(2000 * MiB, 1936 * MiB)).toBe(true);
 });
 
+it.skipIf(process.platform !== "darwin")("APFS 只接受全部独占的对象和索引；克隆删除后可重新参与重打包", async (ctx) => {
+	const f = await versions(MiB);
+	ctx.onTestFinished(() => f.discovery.dispose());
+	const helper = await gitHelper(f.root);
+	if (!helper || !await supportsMany(helper, f.root) || (await statfs(f.root)).type !== 0x1a) return ctx.skip();
+	await f.makePack(f.ids[0]!);
+	const files = await readdir(f.pack);
+	const copy = join(f.root, "copy");
+	for (const ext of [".idx", ".pack", ".rev"]) {
+		const source = join(f.pack, files.find((n) => n.endsWith(ext))!);
+		execFileSync("cp", ["-c", source, copy]);
+		expect((await f.run(false)).shared).toBe(1);
+		if (ext === ".pack") {
+			await chmod(copy, 0o600);
+			const handle = await open(copy, "r+");
+			try { await handle.write(Buffer.from([0]), 0, 1, 0); await handle.sync(); }
+			finally { await handle.close(); }
+			expect((await f.run(false)).shared).toBe(1);
+		}
+		await unlink(copy);
+		expect((await f.run(false)).shared).toBe(0);
+	}
+});
+
+it.skipIf(process.platform !== "darwin")("试压缩期间出现 APFS 克隆时，发布前复核并保留整批原件", async (ctx) => {
+	const f = await versions(10 * MiB);
+	ctx.onTestFinished(() => f.discovery.dispose());
+	if ((await statfs(f.root)).type !== 0x1a || !await gitHelper(f.root)) return ctx.skip();
+	const original = loosePath(f.objects, f.ids[0]!);
+	const ino = (await lstat(original)).ino;
+	const stats = await withRecoveryBudget(() => f.run(true), {
+		onProgress: (phase) => {
+			if (phase.includes("隔离校验")) execFileSync("cp", ["-c", original, join(f.root, "copy")]);
+		},
+	});
+	expect(stats.shared).toBe(1);
+	expect(stats.saved).toBe(0);
+	expect((await lstat(original)).ino).toBe(ino);
+	expect(await readdir(f.pack)).toEqual([]);
+});
+
+it("Git 虚拟空树允许零磁盘元数据，但实际松散空树损坏时拒绝发布", async (ctx) => {
+	const f = await versions(10 * MiB);
+	ctx.onTestFinished(() => f.discovery.dispose());
+	const empty = f.cmd(["mktree"], "");
+	f.trees.add(empty);
+	const file = loosePath(f.objects, empty);
+	const bytes = await readFile(file);
+	await unlink(file);
+	await writeFile(file, "损坏");
+	await expect(f.run(true)).rejects.toThrow("空树");
+	await unlink(file);
+	await writeFile(file, bytes);
+	const before = f.list();
+	const stats = await f.run(true);
+	expect(stats.databases).toBe(1);
+	if (await canPack()) expect(stats.saved).toBeGreaterThan(8 * MiB);
+	expect(f.list()).toEqual(before);
+	expect(f.cmd(["ls-tree", empty])).toBe("");
+	expect((await f.run(false)).databases).toBe(1);
+});
+
 it("全局命令只接受明确组合；预演不发布，普通深度打包保留孤立对象和跨包历史", async (ctx) => {
 	const f = await versions(10 * MiB);
 	ctx.onTestFinished(() => f.discovery.dispose());
@@ -96,14 +158,23 @@ it("全局命令只接受明确组合；预演不发布，普通深度打包保�
 			"--repack --all --memory", "--repack --all --memory 16", "--all --repack --memory 4097", "--all --repack --memory 512 --memory 128"]) {
 			expect(await run("/undo-gc " + flags)).toContain("用法");
 		}
-		const usage = await run("/undo-storage --all");
+		for (const args of ["/undo-storage --details", "/undo-gc --details", "/undo-gc --optimize --all --details",
+			"/undo-gc --repack --all --details --details"]) expect(await run(args)).toContain("用法");
+		const usage = await run("/undo-storage --all --details");
+		expect(usage).toContain("--history-- / ");
+		expect(usage).not.toContain(f.root);
 		expect(usage).toContain("包 2 个");
 		expect(usage).not.toContain("共享 0 个对象");
 		expect(usage).toContain("已用差量的对象 0 个");
 		if (!await canPack()) return;
-		expect(await run("/undo-gc --memory 512 --all --repack --dry-run")).toContain("预计可重打包 1 批");
+		const preview = await run("/undo-gc --memory 512 --all --repack --dry-run --details");
+		expect(preview).toContain("预计可重打包 1 批");
+		expect(preview).toContain("→ 预计");
+		expect(preview).toContain("预计节省");
 		expect(await readdir(f.pack)).toEqual(initial);
-		expect(await run("/undo-gc --all --optimize --deep")).toContain("已重打包 1 批");
+		const report = await run("/undo-gc --all --optimize --deep --details");
+		expect(report).toContain("已重打包 1 批");
+		expect(report).toMatch(/--history-- .* → .*，节省/);
 		expect(f.list()).toEqual(before);
 		expect(f.cmd(["cat-file", "blob", orphan])).toBe("不在历史树中");
 		expect((await readdir(f.pack)).filter((v) => v.endsWith(".pack"))).toHaveLength(1);
@@ -142,6 +213,7 @@ it("缺失的树引用、重定向或特殊包不参与回收；繁忙库不进�
 	const keep = join(f.pack, "pack-" + "0".repeat(40) + ".keep");
 	await writeFile(keep, "");
 	expect((await f.run(true)).skipped).toBe(1);
+	expect(await maintainSessions("usage-all", f.sessionDir, false, () => true, undefined, 512, true)).toContain("特殊包");
 	await unlink(keep);
 	await unlink(loose);
 	await expect(f.run(true)).rejects.toThrow("缺失");
@@ -216,6 +288,33 @@ it("发布后进程被强制终止，重启 Pi 自动收尾并能用真实命令
 	} finally { await closeHarness(restarted, session); }
 }, 120_000);
 
+it("包含大文件、树和孤立对象的混合包在预算内重组，保留全部对象并可独立恢复", async (ctx) => {
+	if (!await canPack()) return ctx.skip();
+	const f = await versions(33 * MiB);
+	ctx.onTestFinished(() => f.discovery.dispose());
+	const other = f.cmd(["hash-object", "-w", "--stdin"], "未引用");
+	const initial = [other, ...f.trees, f.ids[0]!];
+	const hash = f.cmd(["pack-objects", "-q", join(f.pack, "pack")], initial.join("\n") + "\n");
+	const old = join(f.pack, "pack-" + hash + ".pack");
+	for (const id of initial) await unlink(loosePath(f.objects, id));
+	const before = f.list();
+	expect((await f.run(false, 128)).mixed).toBe(1);
+	const preview = await f.run(false);
+	expect(preview.saved).toBeGreaterThan(30 * MiB);
+	expect((await lstat(old)).isFile()).toBe(true);
+	expect((await f.run(true)).saved).toBe(preview.saved);
+	expect(f.list()).toEqual(before);
+	await expect(lstat(old)).rejects.toMatchObject({ code: "ENOENT" });
+	expect(f.cmd(["cat-file", "blob", other])).toBe("未引用");
+	const idx = (await readdir(f.pack)).find((v) => v.endsWith(".idx"))!;
+	expect(f.cmd(["verify-pack", "-v", join(f.pack, idx)])).toContain("chain length = 1");
+	const store = f.fresh();
+	const engine = new RestoreEngine({ workspaceRoot: f.workspace, store, discovery: f.discovery });
+	const plan = await engine.plan(f.b, f.a, ["data.bin"]);
+	expect((await engine.apply(plan, f.a)).code).toBe("ok");
+	expect((await readFile(f.file)).equals(f.previous)).toBe(true);
+}, 120_000);
+
 it("能流式读取 Git 自身生成的旧式双对象差量包，禁用助手时仍能走原始 Git 读取", async (ctx) => {
 	const temp = await createTempRoot();
 	if (!await gitHelper(temp.root)) return ctx.skip();
@@ -234,6 +333,60 @@ it("能流式读取 Git 自身生成的旧式双对象差量包，禁用助手�
 	}
 	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1");
 	await f.fresh().assertComplete(f.b.manifestId, ["data.bin"]);
+}, 120_000);
+
+it("两个旧版差量包和新增松散版本合并为单层包；中断收尾后各版本可流式读取", async (ctx) => {
+	const temp = await createTempRoot();
+	const helper = await gitHelper(temp.root);
+	if (!helper || !await supportsMany(helper, temp.root)) return ctx.skip();
+	const f = await versions(33 * MiB);
+	ctx.onTestFinished(() => f.discovery.dispose());
+	const manifests = [f.a, f.b];
+	const append = async () => {
+		const handle = await open(f.file, "r+");
+		try { await handle.write(Buffer.from([manifests.length]), 0, 1, 16); }
+		finally { await handle.close(); }
+		const m = await f.fresh().capture(await f.discovery.discover(f.workspace));
+		f.trees.add(m.roots[0]!.treeId!);
+		manifests.push(m);
+		f.ids.push((await f.fresh().listTree(m.manifestId, "."))[0]!.blobId!);
+	};
+	for (let i = 0; i < 3; i++) await append();
+	for (const ids of [f.ids.slice(0, 2), f.ids.slice(2, 4)]) {
+		f.cmd(["-c", "core.bigFileThreshold=64m", "pack-objects", "-q", "--delta-base-offset", join(f.pack, "pack")],
+			ids.join("\n") + "\n");
+		for (const id of ids) await unlink(loosePath(f.objects, id));
+	}
+	const before = f.list();
+	const preview = await f.run(false, 128);
+	expect(preview.pairs).toBe(4);
+	expect(preview.saved).toBeGreaterThan(60 * MiB);
+	const abort = new AbortController();
+	await expect(withRecoveryBudget(() => f.run(true, 128), {
+		signal: abort.signal, onProgress: (phase) => { if (phase.includes("已发布")) abort.abort(); },
+	})).rejects.toMatchObject({ code: "operation_cancelled" });
+	await repackGit(f.objects, f.trees, "resume", 128, repackStats());
+	expect(f.list()).toEqual(before);
+	const indexes = (await readdir(f.pack)).filter((n) => n.endsWith(".idx"));
+	expect(indexes).toHaveLength(1);
+	expect(f.cmd(["verify-pack", "-v", join(f.pack, indexes[0]!)])).toContain("chain length = 1: 4 objects");
+	expect((await f.run(false)).retained).toBe(1);
+	for (const [i, m] of manifests.entries()) {
+		const store = f.fresh();
+		const entry = (await store.listTree(m.manifestId, "."))[0]!;
+		const staged = await store.streamBlob(m.manifestId, ".", entry);
+		expect(staged).toBeDefined();
+		try {
+			const expected = i === 0 ? f.previous : f.current;
+			if (i > 1) expected[16] = i;
+			let pos = 0;
+			for await (const chunk of staged!.chunks()) {
+				expect(chunk.equals(expected.subarray(pos, pos + chunk.length))).toBe(true);
+				pos += chunk.length;
+			}
+			expect(pos).toBe(expected.length);
+		} finally { await staged!.close(); }
+	}
 }, 120_000);
 
 it("流式单层差量包与 Git 互验，重新打开后逐项 WAL 双向恢复；损坏时拒绝继续", async (ctx) => {

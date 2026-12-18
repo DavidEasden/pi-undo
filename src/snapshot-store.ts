@@ -18,7 +18,7 @@ import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
 import { LARGE_BLOB } from "./git-object-analysis.ts";
 import { GitObjectCompactor } from "./git-object-compactor.ts";
 import { repackPending } from "./git-repack-transaction.ts";
-import { repackGit, repackStats } from "./git-repack.ts";
+import { addRepackStats, repackGit, repackStats, type RootReport } from "./git-repack.ts";
 import { stagedBlob } from "./native-git-delta.ts";
 import { ignoredScanRoots, scanIgnoredDirectories } from "./ignored-directory-scan.ts";
 import { compactManifest, compactVerifiedManifests, decodeManifest, encodeManifest, MIN_PROOF_BYTES, PROOF_DIRECTORY, verifyProofStamps, type ProofStamp } from "./manifest-storage.ts";
@@ -1628,7 +1628,8 @@ export class SnapshotStore {
 	}
 
 	/** 首份清单只用来选锁。与空闲维护一样先独占工作区再锁后端，锁内重读，不打开或重建原项目。 */
-	async maintainHistoryStore(name: string, mode: GlobalStorageMode | "resume", execute: boolean, ready: (workspace: string) => Promise<boolean>, memory = 512) {
+	async maintainHistoryStore(name: string, mode: GlobalStorageMode | "resume", execute: boolean, ready: (workspace: string) => Promise<boolean>, memory = 512,
+		report?: RootReport, packPool?: Map<string, string>) {
 		if (!/^[a-f0-9]{64}$/.test(name)) throw new Error("快照库名无效");
 		const directory = join(this.storesRoot, name);
 		const manifests = join(directory, "manifests");
@@ -1667,10 +1668,27 @@ export class SnapshotStore {
 				for (const [root, trees] of index.trees) {
 					const objects = join(directory, "roots", root, "git", "objects");
 					if (!targets.has(objects)) throw new Error("私有 Git 根不匹配");
-					await repackGit(objects, trees, action, memory, git, (tree, entries) => {
-						entries.sort((a, b) => comparePaths(a.relativePath, b.relativePath));
-						if (treeObjectClosure(tree, entries) !== closures.get(tree)) throw new Error("清单与 Git 树内容不一致");
-					});
+					const part = repackStats();
+					const retained = mode === "deep-all" && packPool ? new Map<string, number>() : undefined;
+					try {
+						const reason = await repackGit(objects, trees, action, memory, part, (tree, entries) => {
+							entries.sort((a, b) => comparePaths(a.relativePath, b.relativePath));
+							if (treeObjectClosure(tree, entries) !== closures.get(tree)) throw new Error("清单与 Git 树内容不一致");
+						}, retained);
+						if (!reason && retained && packPool) {
+							const shared = await this.dedup.sharePacks(this.storesRoot, objects, retained, packPool, execute);
+							part.packClones = shared.count;
+							part.cloneBytes = shared.size;
+						}
+						addRepackStats(git, part);
+						report?.(root, part, reason);
+					} catch (error) {
+						// 原生错误可能含绝对路径或 stderr，不直接转发到终端。
+						const reason = error instanceof Error && /^[\p{Script=Han} Git]{2,60}$/u.test(error.message)
+							? error.message : "对象核验或重打包失败";
+						report?.(root, part, reason);
+						throw error;
+					}
 				}
 			}
 			if (!plan) return { git, shared: undefined };

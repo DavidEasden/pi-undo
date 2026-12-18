@@ -37,7 +37,7 @@ export interface PiUndoRuntime {
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
 	readonly recoveryBackups?: readonly string[];
 	reclaim?(path: string): Promise<void>;
-	storage?(action: StorageAction, mode?: StorageCommandMode, signal?: AbortSignal, memory?: number): Promise<string>;
+	storage?(action: StorageAction, mode?: StorageCommandMode, signal?: AbortSignal, memory?: number, details?: boolean): Promise<string>;
 	readonly preservedCurrent?: boolean;
 	setCommandContext?(context: ExtensionCommandContext | undefined): void;
 	isInternalNavigation?(): boolean;
@@ -430,7 +430,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				}
 			},
 		});
-		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageCommandMode = "objects", memory?: number) => {
+		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageCommandMode = "objects", memory?: number, details?: boolean) => {
 			const active = runtime;
 			if (!active?.storage || initializing || activeCommands.size || !context.isIdle() || active.controller.isCheckpointPending?.()) {
 				context.ui.notify("请在当前轮次和操作结束后检查存储。", "warning");
@@ -444,7 +444,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			active.reporter.startOperation(action === "usage" ? "undo-storage" : "undo-gc");
 			active.reporter.setOperationPhase(action === "usage" ? "统计存储" : "检查存储");
 			try {
-				storageTask = { abort, result: active.storage(action, mode, abort.signal, memory) };
+				storageTask = { abort, result: active.storage(action, mode, abort.signal, memory, details) };
 				const report = await storageTask.result;
 				if (runtime === active) context.ui.notify(report, "info");
 			} catch (error) {
@@ -461,10 +461,13 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			}
 		};
 		pi.registerCommand("undo-storage", {
-			description: "统计当前会话目录的存储，--all 汇总全部标准会话及 Git 重打包候选",
+			description: "统计当前会话目录的存储，--all 汇总标准会话，--all --details 列出 Git 根库明细",
 			handler: async (args, context) => {
-				if (args.trim() && args.trim() !== "--all") { context.ui.notify("用法 /undo-storage [--all]", "warning"); return; }
-				await runStorage("usage", context, args.trim() ? "usage-all" : "objects");
+				const flags = args.trim().split(/\s+/).filter(Boolean).sort().join(" ");
+				if (!["", "--all", "--all --details"].includes(flags)) {
+					context.ui.notify("用法 /undo-storage [--all [--details]]", "warning"); return;
+				}
+				await runStorage("usage", context, flags ? "usage-all" : "objects", undefined, flags.includes("--details"));
 			},
 		});
 		const storageModes = new Map<string, StorageCommandMode>([
@@ -473,7 +476,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			["--all --repack", "repack-all"], ["--all --deep --optimize", "deep-all"],
 		]);
 		pi.registerCommand("undo-gc", {
-			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all [--deep] 优化全部会话，--repack --all 仅重打包，--dry-run 预演",
+			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all [--deep] 优化全部会话，--repack --all 仅重打包，--dry-run 预演，--details 显示重打包明细",
 			handler: async (args, context) => {
 				const argsList = args.trim().split(/\s+/).filter(Boolean);
 				const index = argsList.indexOf("--memory");
@@ -481,12 +484,14 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				const memory = value === undefined ? undefined : Number(value);
 				const flags = new Set(argsList);
 				const preview = flags.delete("--dry-run");
+				const details = flags.delete("--details");
 				const mode = storageModes.get([...flags].sort().join(" "));
-				if (!mode || flags.size + Number(preview) !== argsList.length || (memory !== undefined &&
-					((mode !== "deep-all" && mode !== "repack-all") || !/^[1-9]\d*$/.test(value!) || memory < 128 || memory > 4096))) {
-					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all [--deep] | --repack --all] [--dry-run]；仅深度优化或重打包可加 --memory 128～4096", "warning"); return;
+				const repack = mode === "deep-all" || mode === "repack-all";
+				if (!mode || flags.size + Number(preview) + Number(details) !== argsList.length || (details && !repack) ||
+					(memory !== undefined && (!repack || !/^[1-9]\d*$/.test(value!) || memory < 128 || memory > 4096))) {
+					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all [--deep] | --repack --all] [--dry-run]；仅深度优化或重打包可加 --details 和 --memory 128～4096", "warning"); return;
 				}
-				await runStorage(preview ? "preview" : "collect", context, mode, memory);
+				await runStorage(preview ? "preview" : "collect", context, mode, memory, details);
 			},
 		});
 		pi.registerCommand("undo-reclaim", {

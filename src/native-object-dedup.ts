@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { lstat, realpath, statfs, unlink } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
+import { checkPack, packBase } from "./git-object-analysis.ts";
 import { repackPending } from "./git-repack-transaction.ts";
 import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { probeNativeCapability } from "./native-capabilities.ts";
@@ -9,6 +10,7 @@ import { checkOperation, OperationError, operationProcessOptions, reportOperatio
 import { bytes, checkDirectory } from "./storage-maintenance.ts";
 
 const CAPABILITY = "dedup-objects-v1";
+const PACK_CAPABILITY = "dedup-packs-v1";
 const SKIPPED = "已跳过去重：需要启用支持写时复制的原生助手和本地 APFS";
 const MAX_IDLE_OBJECTS = 128;
 export const IDLE_MIN_BYTES = 128 * 1024;
@@ -72,7 +74,32 @@ export class NativeObjectDedup {
 		return this.supported ??= await probeNativeCapability(this.executable, CAPABILITY, stores);
 	}
 
-	async share(stores: string, targets: ReadonlyMap<string, ReadonlySet<string> | undefined>, execute: boolean): Promise<DedupResult | undefined> {
+	/** 仅全局深度维护使用本轮的包摘要表。只克隆已处理过的来源，避免让后续根库失去重打包机会。 */
+	async sharePacks(stores: string, directory: string, retained: ReadonlyMap<string, number>,
+		pool: Map<string, string>, execute: boolean) {
+		const total = { count: 0, size: 0 };
+		if (!retained.size || !this.executable || !await this.available(stores)) return total;
+		let supported = false;
+		for (const [hash, objects] of retained) {
+			checkOperation();
+			const peer = pool.get(hash);
+			if (!peer) {
+				if (pool.size < 32768) pool.set(hash, directory);
+				continue;
+			}
+			if (directory === peer || await repackPending(peer)) continue;
+			if (!supported && !await probeNativeCapability(this.executable, PACK_CAPABILITY, stores)) break;
+			supported = true;
+			reportOperationProgress("核对跨库重复 Git 包");
+			await checkPack(packBase(directory, hash), hash, objects);
+			const result = await this.share(stores, new Map([[directory, new Set([hash])]]), execute, peer);
+			if (result) { total.count += result.count; total.size += result.size; }
+		}
+		return total;
+	}
+
+	async share(stores: string, targets: ReadonlyMap<string, ReadonlySet<string> | undefined>, execute: boolean,
+		peer?: string): Promise<DedupResult | undefined> {
 		if (!await this.available(stores) || !this.executable) return;
 		const root = privateRoot(stores);
 		const siblings = this.sessionsRoot && dirname(dirname(root)) === await realpath(this.sessionsRoot).catch(() => undefined);
@@ -89,8 +116,8 @@ export class NativeObjectDedup {
 			const salt = randomBytes(16).toString("hex");
 			const result = await runSupervisedProcess({
 				command: this.executable, cwd: directory,
-				args: ["--" + CAPABILITY, directory, String(meta.dev), String(meta.ino), execute ? "apply" : "preview",
-					siblings ? "siblings" : "local", salt, ...(ids ?? [])],
+				args: ["--" + (peer ? PACK_CAPABILITY : CAPABILITY), directory, String(meta.dev), String(meta.ino), execute ? "apply" : "preview",
+					siblings ? "siblings" : "local", salt, ...(peer ? [peer] : []), ...(ids ?? [])],
 				...operationProcessOptions(3_600_000), outputLimitBytes: 8192, outputOverflow: "terminate",
 				diagnosticCommand: "native:dedup-objects",
 			});

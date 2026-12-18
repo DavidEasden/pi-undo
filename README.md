@@ -50,15 +50,15 @@ Use `/diff` to inspect the latest round, `/undo` to revert it and `/redo` to bri
 | `/undo-tree <node id>` | Switch the conversation only, keep current files, then establish a new history boundary. |
 | `/undo-reclaim <relative dir>` | Reclaim a child workspace after its window has closed normally. |
 | `/undo-recover` | Re-verify unfinished transactions and rebuild history after the current round settles. |
-| `/undo-storage [--all]` | Report storage in the current session directory, or total standard-session storage and Git repack candidates. |
+| `/undo-storage [--all [--details]]` | Report local storage, or totals and Git repack candidates for standard sessions. Add `--details` for individual Git roots. |
 | `/undo-gc --dry-run`, `/undo-gc` | Estimate or remove unreferenced objects, leaf caches and stale Git temporary files for the current workspace and backend. |
 | `/undo-gc --compact [--dry-run]` | Compact older manifests without changing snapshot IDs. Add `--dry-run` to estimate savings first. |
 | `/undo-gc --temp [--dry-run]` | Check only stale temporary files in the current private Git stores. |
 | `/undo-gc --dedup [--dry-run]` | Share identical objects on local APFS for the current workspace and backend. |
 | `/undo-gc --dedup --all [--dry-run]` | Deduplicate both backends across all standard session directories in this Pi profile. |
 | `/undo-gc --optimize --all [--dry-run]` | Compact old manifests, remove stale private Git temporary files and deduplicate where supported across the same stores. |
-| `/undo-gc --repack --all [--dry-run]` | Repack private Git objects only. |
-| `/undo-gc --optimize --all --deep [--dry-run]` | Include private Git repacking in global optimization. |
+| `/undo-gc --repack --all [--dry-run] [--details]` | Repack private Git objects only. |
+| `/undo-gc --optimize --all --deep [--dry-run] [--details]` | Include private Git repacking in global optimization. |
 
 Pi's native `/tree` still works. Each window records only the files it has receipts for. When a merge cannot be proven, the default `write_conflict` result leaves files and conversation untouched.
 
@@ -83,11 +83,11 @@ History lives in `<sessionDir>/.pi-undo/`. With `--no-session`, pi-undo keeps a 
 
 Both backends now compress and share large lists of ignored paths within each store. Old manifests remain readable. **Upgrade all windows sharing a store before writing new snapshots or compacting history**: older versions cannot read the compact format. To reclaim space in an existing workspace, run `/undo-gc --compact --dry-run`, then `/undo-gc --compact`. Each manifest is replaced atomically; rerun after interruption to continue.
 
-On local APFS, idle maintenance can share the physical blocks of identical loose Git objects or filesystem blobs across stores. Each copy remains independent. Git packs are not rewritten. Unsupported systems skip sharing. The report shows logical bytes, not guaranteed reclaimed space; `/undo-storage` may stay unchanged.
+On local APFS, idle maintenance can share the physical blocks of identical loose Git objects or filesystem blobs across stores. Each copy remains independent. Idle maintenance and ordinary deduplication leave Git packs alone. Unsupported systems skip sharing. The report shows logical bytes, not guaranteed reclaimed space; `/undo-storage` may stay unchanged.
 
 **Optimize existing history in one pass:** run `/undo-gc --optimize --all --dry-run` in one window to preview without changing history. Back up important sessions and upgrade all windows before running `/undo-gc --optimize --all`. The report shows the change in logical size of successfully checked stores. APFS sharing is reported separately and is not added to this reduction. Without APFS or the native helper, compaction and stale Git temporary file cleanup still work. For deduplication alone, use `/undo-gc --dedup --all`.
 
-**Optional deep optimization:** preview with `/undo-gc --optimize --all --deep --dry-run`. This builds temporary packs and can take time and disk space. Remove `--dry-run` to apply. Both deep and repack modes accept `--memory 512` (128–4096 MiB, default 512; a working budget, not an RSS ceiling). Only batches saving at least 8 MiB and either 5% or 64 MiB are replaced. All object IDs are retained, even those outside manifest trees. Large single-blob versions can use a streaming one-level Git delta with a compatible native helper. Unsupported layouts and potentially shared APFS data are skipped. If interrupted, rerun the same command to finish publication.
+**Optional deep optimization:** start with `/undo-storage --all --details` for a quick inventory. Preview with `/undo-gc --optimize --all --deep --dry-run --details` to see the before/after sizes and skipped items for each Git root. This builds temporary packs and can take time and disk space. Remove `--dry-run` to apply. Both deep and repack modes accept `--memory 512` (128–4096 MiB, default 512; a working budget, not an RSS ceiling). Only batches saving at least 8 MiB and either 5% or 64 MiB are replaced. All object IDs are retained, even those outside manifest trees. Mixed packs can be regrouped within the memory budget. A compatible native helper can combine up to eight similar-sized versions of one path into a single-level delta pack, including compatible older packs. Repacking skips unsupported layouts and APFS files that cannot be confirmed private. Only deep optimization can also share byte-identical retained packs across stores on local APFS. This leaves indexes and logical sizes unchanged and creates no cross-store dependencies. If interrupted, rerun the same command to finish publication.
 
 Global commands check the applicable stores under `<agentDir>/sessions/--*--/.pi-undo/` without opening projects or editing conversations. They skip busy, pending or invalid stores and do not remove snapshots, orphaned objects or caches. Cancel with `/undo-cancel` and rerun to continue. For custom session locations and `--no-session` stores, use the individual workspace commands instead.
 

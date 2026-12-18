@@ -16,6 +16,36 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+// 克隆对端删除后 EF_MAY_SHARE_BLOCKS 可能仍置位。只接受独占字节覆盖逻辑大小、
+// 且等于已分配字节的文件；部分共享、稀疏和无法确认的文件不能作为节省量。
+pub(crate) fn private_data(file: &File) -> io::Result<bool> {
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE,
+    };
+    let mut buf = [0u8; 12];
+    let rc = unsafe {
+        libc::fgetattrlist(
+            file.as_raw_fd(),
+            (&raw mut attrs).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    let meta = file.metadata()?;
+    let private = u64::from_ne_bytes(buf[4..].try_into().unwrap());
+    Ok(rc == 0
+        && u32::from_ne_bytes(buf[..4].try_into().unwrap()) == 12
+        && private >= meta.len()
+        && meta.blocks().checked_mul(512) == Some(private))
+}
+
 // 克隆 ID 只用于判断是否已共享和确定单向合并顺序，不是内容证明。
 fn clone_id(file: &File) -> io::Result<u64> {
     let mut attrs = libc::attrlist {
@@ -246,6 +276,10 @@ fn share(
     stage: Option<&Stage>,
 ) -> io::Result<u64> {
     let (original, before) = regular(&target.directory, name, device)?;
+    let pack = shard == "pack";
+    if pack && !private_data(&original)? {
+        return Ok(0);
+    }
     let mut lowest = clone_id(&original)?;
     let mut selected = None;
     for base in peers {
@@ -269,7 +303,8 @@ fn share(
             continue;
         }
         let Ok(id) = clone_id(&source) else { continue };
-        if id < lowest {
+        // 整包只向本轮先核验且保留的唯一来源合并，松散对象仍按克隆 ID 排序。
+        if id < lowest || (pack && id != lowest) {
             lowest = id;
             selected = Some((source, meta));
         }
@@ -288,7 +323,7 @@ fn share(
     Ok(before.len())
 }
 
-pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+pub(crate) fn run(mut args: impl Iterator<Item = String>, packs: bool) -> Result<(), String> {
     let path = PathBuf::from(args.next().ok_or("缺少目标目录")?);
     let dev: u64 = args
         .next()
@@ -322,10 +357,27 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
         println!(r#"{{"ok":true,"unsupported":true}}"#);
         return Ok(());
     }
-    let sources = peers(&path, siblings)?;
+    let mut sources = peers(&path, siblings)?;
     let files = path.ends_with("blobs");
+    if packs {
+        if files {
+            return Err("文件后端不支持 Git 整包去重".into());
+        }
+        let peer = PathBuf::from(args.next().ok_or("缺少整包来源库")?);
+        sources.retain(|p| p == &peer);
+    }
     let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for id in args {
+        if packs {
+            if !hex(&id, 40) {
+                return Err("包 ID 无效".into());
+            }
+            wanted
+                .entry("pack".into())
+                .or_default()
+                .push(format!("pack-{id}.pack"));
+            continue;
+        }
         if !hex(&id, 64) && (files || !hex(&id, 40)) {
             return Err("对象 ID 无效".into());
         }
@@ -334,6 +386,9 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             .entry(shard.to_owned())
             .or_default()
             .push(name.to_owned());
+    }
+    if packs && wanted.is_empty() {
+        return Err("缺少待核验的包".into());
     }
     let mut count = 0u64;
     let mut bytes = 0u64;

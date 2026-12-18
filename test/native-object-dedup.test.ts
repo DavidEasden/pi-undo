@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmod, link, lstat, mkdir, readdir, readFile, rm, statfs, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -7,7 +8,7 @@ import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import * as processes from "../src/git-runner.ts";
-import { deduplicateSessions, optimizeSessions } from "../src/global-history-dedup.ts";
+import { deduplicateSessions, maintainSessions, optimizeSessions } from "../src/global-history-dedup.ts";
 import { JournalStore } from "../src/journal.ts";
 import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { NativeObjectDedup } from "../src/native-object-dedup.ts";
@@ -48,7 +49,7 @@ async function fixture(sessions: string, backend: string, project: string, data:
 		await fresh.assertComplete(manifest.manifestId);
 		expect(Buffer.from(await fresh.readBlob(manifest.manifestId, ".", id, "资源")).equals(data)).toBe(true);
 	};
-	return { root, path, objects, stores, store, topology, discovery, sweep, verify, manifest, dir };
+	return { root, id, path, objects, stores, store, topology, discovery, sweep, verify, manifest, dir };
 }
 
 function mockSharing() {
@@ -186,6 +187,49 @@ it("全局取消会归还锁且不启动下一库，助手未确认退出不作�
 });
 
 describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => {
+	it("仅深度优化对核验保留的完整 Git 包做独立克隆；不改索引，不计入逻辑减量", async (ctx) => {
+		const { sessionDir } = await createTempRoot();
+		if (!await supported(sessionDir) || !await probeNativeCapability(nativeExecutable()!, "dedup-packs-v1", sessionDir)) return ctx.skip();
+		const data = randomBytes(256 * 1024);
+		const prepare = async (label: string) => {
+			const f = await fixture(sessionDir, "git", label, data);
+			ctx.onTestFinished(() => f.discovery.dispose());
+			const git = dirname(f.objects);
+			const hash = execFileSync("git", ["--git-dir", git, "pack-objects", "-q", join(f.objects, "pack", "pack")],
+				{ input: f.id + "\n", encoding: "utf8" }).trim();
+			await unlink(f.path);
+			const base = join(f.objects, "pack", "pack-" + hash);
+			return { ...f, base, pack: base + ".pack" };
+		};
+		const b = await prepare("two"), a = await prepare("one");
+		const run = (execute: boolean) => maintainSessions("deep-all", sessionDir, execute, () => true, undefined, 512, true);
+		const before = await lstat(b.pack), idx = await lstat(b.base + ".idx");
+		await deduplicateSessions(sessionDir, true, () => true);
+		await optimizeSessions(sessionDir, true, () => true);
+		await maintainSessions("repack-all", sessionDir, true, () => true);
+		expect((await lstat(b.pack)).ino).toBe(before.ino);
+		await writeFile(b.base + ".keep", "");
+		expect(await run(true)).not.toContain("完整 Git 包");
+		expect((await lstat(b.pack)).ino).toBe(before.ino);
+		await unlink(b.base + ".keep");
+		expect(await run(false)).toContain("预计可共享 1 个完整 Git 包");
+		expect((await lstat(b.pack)).ino).toBe(before.ino);
+		const report = await run(true);
+		expect(report).toContain("已共享 1 个完整 Git 包");
+		expect(report).toContain("减少 0 B");
+		expect(report).toContain("另已共享 1 个完整包");
+		const after = await lstat(b.pack);
+		expect(after.ino).not.toBe(before.ino);
+		expect(after.nlink).toBe(1);
+		expect(after.ino).not.toBe((await lstat(a.pack)).ino);
+		expect((await lstat(b.base + ".idx")).ino).toBe(idx.ino);
+		expect(await run(true)).not.toContain("完整 Git 包");
+		expect((await lstat(b.pack)).ino).toBe(after.ino);
+		await a.verify();
+		await rm(a.root, { recursive: true });
+		await b.verify();
+	});
+
 	it.for(["git", "files"].flatMap((backend) => [
 		{ backend, mode: "去重", run: deduplicateSessions }, { backend, mode: "优化", run: optimizeSessions },
 	]))("$backend 全局$mode 预演及执行覆盖三个库，原项目消失后仍可处理，重跑不重复替换", async ({ backend, run }, ctx) => {

@@ -1,12 +1,14 @@
 import { createHash, hash } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { inflateSync } from "node:zlib";
 
 import { checkOperation } from "./operation-context.ts";
 import { directoryNames, regularFile } from "./storage-maintenance.ts";
 
 export const MiB = 1024 ** 2;
 export const LARGE_BLOB = 32 * MiB;
+const EMPTY_TREE = hash("sha1", "tree 0\0");
 export const OID = /^[a-f0-9]{40}$/;
 const PACK = /^pack-([a-f0-9]{40})\.(pack|idx|rev)$/;
 
@@ -132,6 +134,15 @@ export async function inventory(objects: string, trees: Set<string>, git: RunGit
 			if (!OID.test(hash)) throw new SkipRepack("不支持的对象格式");
 			if (ids.size >= limit) throw new SkipRepack("对象数超过预算");
 			const s = await regularFile(loosePath(objects, hash));
+			// Git 在内存中内置空树，cat-file 即使遇到损坏的松散副本也可能返回成功。
+			if (hash === EMPTY_TREE) {
+				if (s.size > 1024n) throw new Error("松散空树长度无效");
+				try {
+					const bytes = await readFile(loosePath(objects, hash));
+					const raw = inflateSync(bytes, { maxOutputLength: 7 });
+					if (!raw.equals(Buffer.from("tree 0\0"))) throw new Error();
+				} catch { throw new Error("松散空树校验失败"); }
+			}
 			sources.push({ kind: "loose", hash, ids: [hash], stamps: [stamp(s)], bytes: Number(s.size), offsets: [] });
 			ids.add(hash);
 		}
@@ -165,7 +176,8 @@ export async function inventory(objects: string, trees: Set<string>, git: RunGit
 		if (lines.length !== batch.length) throw new Error("Git 对象元数据不完整");
 		for (const [j, id] of batch.entries()) {
 			const [, oid, type, raw, disk, base] = /^([a-f0-9]{40}) (blob|tree) (\d+) (\d+) ([a-f0-9]{40})$/.exec(lines[j]!) ?? [];
-			if (oid !== id || !Number.isSafeInteger(Number(raw)) || !Number.isSafeInteger(Number(disk)) || !Number(disk)) {
+			if (oid !== id || !Number.isSafeInteger(Number(raw)) || !Number.isSafeInteger(Number(disk)) ||
+				(disk === "0" && !(oid === EMPTY_TREE && type === "tree" && raw === "0" && base === "0".repeat(40)))) {
 				throw new Error("Git 对象缺失或类型无效");
 			}
 			const delta = base !== "0".repeat(40);
