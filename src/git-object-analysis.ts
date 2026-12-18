@@ -166,6 +166,8 @@ export async function inventory(objects: string, trees: Set<string>, git: RunGit
 		sources.push({ kind: "pack", hash, ...index, stamps: files.map(stamp), bytes: files.reduce((n, s) => n + Number(s.size), 0) });
 	}
 	// 以物理索引和松散文件并集为保留集，清单只用于验证根和给大文件配对。
+	// Git 内置空树可以只存在于清单引用中，将其纳入元数据核验但不生成可回收源。
+	if (trees.has(EMPTY_TREE)) ids.add(EMPTY_TREE);
 	const info = new Map<string, ObjectInfo>();
 	const all = [...ids];
 	const format = "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk) %(deltabase)";

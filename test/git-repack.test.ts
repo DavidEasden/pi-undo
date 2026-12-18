@@ -140,6 +140,21 @@ it("Git 虚拟空树允许零磁盘元数据，但实际松散空树损坏时拒
 	expect((await f.run(false)).databases).toBe(1);
 });
 
+it("清单引用的虚拟空树无需松散文件也能完成重打包", async (ctx) => {
+	const f = await versions(10 * MiB);
+	ctx.onTestFinished(() => f.discovery.dispose());
+	const empty = f.cmd(["mktree"], "");
+	await unlink(loosePath(f.objects, empty));
+	f.trees.add(empty);
+	const before = f.list();
+	const preview = await f.run(false);
+	if (await canPack()) expect(preview.saved).toBeGreaterThan(8 * MiB);
+	expect((await f.run(true)).saved).toBe(preview.saved);
+	expect(f.list()).toEqual(before);
+	expect(f.cmd(["cat-file", "-t", empty])).toBe("tree");
+	expect(f.cmd(["ls-tree", empty])).toBe("");
+});
+
 it("全局命令只接受明确组合；预演不发布，普通深度打包保留孤立对象和跨包历史", async (ctx) => {
 	const f = await versions(10 * MiB);
 	ctx.onTestFinished(() => f.discovery.dispose());
