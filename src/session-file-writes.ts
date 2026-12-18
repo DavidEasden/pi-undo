@@ -558,14 +558,12 @@ export class SessionFileWrites {
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
 					const rootChanges = standaloneRootChanges(before, after);
-					// 轮内新增或移除的独立子根不授予主会话认领权限，但这类拓扑变化不能让整轮失去撤销点。
-					const excludedRoots = rootChanges === undefined ? [] : [...new Set([...(run?.manualExcludedRoots ?? []), ...rootChanges])].sort();
-					const unexplained = rootChanges === undefined ? [...unknown]
-						: [...unknown].filter((path) => !sortedPathOverlaps(excludedRoots, path));
-
 					for (const [run, observation] of opaque) {
 						run.trustedObservedDelegation = observation.observedDelegation;
+						// 同一轮可能先创建工作树，再用另一个工具修改；只沿用本轮栅栏内确认的独立根。
 						excludeUnstableRoots(run, rootChanges);
+						const unexplained = run.witnesses === null ? [...unknown]
+							: [...unknown].filter((path) => !sortedPathOverlaps(run.manualExcludedRoots ?? [], path));
 						if (unexplained.length) {
 							// 只按确有未解释差异的批次决定结算范围。无变化的外部调用不能让后续 Bash 重新等待全局锁。
 							run.workspaceReview = observation.workspaceWide && run.workspaceReview !== false;

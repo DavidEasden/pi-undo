@@ -64,6 +64,7 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 	if (run.failure !== undefined) throw run.failure;
 	const paths = [...run.files].filter(([, write]) => !sameImage(write.before, write.after)).map(([path]) => path).sort();
 	// 独立子根的增删不授予认领权；不依赖批次是否来得及记录，直接从两份清单复核。
+	const topologyChanged = before.topologyFingerprint !== after.topologyFingerprint;
 	const topologyChanges = standaloneRootChanges(before, after);
 	const excluded = [...new Set([...(run.manualExcludedRoots ?? []), ...(topologyChanges ?? [])])].sort();
 	if (run.opaque) {
@@ -79,8 +80,9 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 	const changedPaths = owned.filter((path) => !sortedPathOverlaps(ignored, path) && !sortedPathOverlaps(excluded, path));
 	const beforeFix = new Map<string, FileImage | null>(), afterFix = new Map<string, FileImage | null>();
 	if (changedPaths.length) {
-		if (before.topologyFingerprint !== after.topologyFingerprint &&
-			(topologyChanges === undefined || topologyChanges.some((root) => !excluded.includes(root)))) {
+		// 轮前后清单只能扩大排除范围，不能替代工具执行期间观察到的根变更。
+		if (topologyChanged && (!topologyChanges?.length || run.witnesses === null ||
+			topologyChanges.some((root) => !run.manualExcludedRoots?.includes(root)))) {
 			throw new WriteProofError("topology_changed");
 		}
 		const files = before.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY;
@@ -93,10 +95,12 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 			if (!matches(write.after, right.get(path)?.entry, files)) afterFix.set(path, write.after);
 		}
 		if (run.opaque && (beforeFix.size || afterFix.size)) throw new WriteProofError("interleaved_writes", [...new Set([...beforeFix.keys(), ...afterFix.keys()])]);
+		// 撤销不增删工作树。以轮后拓扑保存两端，只在私有快照里还原已核验文件的写前版本，重做时仍可严格核对现场。
+		if (topologyChanged) for (const path of changedPaths) beforeFix.set(path, run.files.get(path)!.before);
 		await ownership.claim();
 	}
 	return {
-		before: beforeFix.size ? await store.patchFileImages(topology, before, beforeFix) : before,
+		before: beforeFix.size ? await store.patchFileImages(topology, topologyChanged ? after : before, beforeFix) : before,
 		after: afterFix.size ? await store.patchFileImages(topology, after, afterFix) : after,
 		changedPaths, skippedNestedPaths: paths.length - owned.length,
 	};

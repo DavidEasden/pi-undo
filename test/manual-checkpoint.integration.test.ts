@@ -1020,26 +1020,52 @@ it("同轮先创建 worktree 再由不透明脚本写入时沿用已确认的根
 	try {
 		await createGitRepo(t.workspace);
 		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		const target = "Landslides_System/src/components/common/Landmark.tsx";
 		await mkdir(join(t.workspace, "Landslides_System/src/components/common"), { recursive: true });
-		await writeFile(join(t.workspace, "Landslides_System/README.md"), "fixture\n");
-		await runGit(t.workspace, ["add", ".gitignore", "Landslides_System"]);
+		await writeFile(join(t.workspace, target), "original");
+		await runGit(t.workspace, ["add", ".gitignore", target]);
 		await runGit(t.workspace, ["commit", "-m", "准备工作树项目"]);
 		const h = await t.open();
-		const target = `${child}/Landslides_System/src/components/common/Landmark.tsx`;
+		const childFile = `${child}/${target}`;
 		h.faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("bash", { command: `git worktree add -b feature ${child}` }), { stopReason: "toolUse" }),
-			fauxAssistantMessage(fauxToolCall("bash", { command: `mkdir -p ${child}/Landslides_System/src/components/common && node -e "require('node:fs').writeFileSync('${target}', 'changed')"` }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("bash", { command: `node -e "require('node:fs').writeFileSync('${childFile}', 'changed')"` }), { stopReason: "toolUse" }),
 			fauxAssistantMessage(fauxToolCall("write", { path: "README.md", content: "本轮主目录修改\n" }), { stopReason: "toolUse" }),
 			fauxAssistantMessage("完成"),
 		]);
 		await h.session.prompt("在工作树中修改项目文件");
-		expect(await t.disk(target)).toBe("changed");
-		expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属")), JSON.stringify(h.notices)).toBe(false);
+		expect(await t.disk(childFile)).toBe("changed");
+		expect(h.notices.some((n) => n.text.includes("无法确认文件写入归属"))).toBe(false);
 		expect(h.runtime().controller.isHistoryPaused!()).toBe(false);
 		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["README.md"]);
 		await h.session.prompt("/undo");
 		expect(await t.disk("README.md")).toBe("fixture\n");
-		expect(await t.disk(target)).toBe("changed");
+		expect(await t.disk(childFile)).toBe("changed");
+		const reopened = await t.reopen(h);
+		await reopened.session.prompt("/redo");
+		expect(await t.disk("README.md")).toBe("本轮主目录修改\n");
+		expect(await t.disk(childFile)).toBe("changed");
+		expect(await t.disk(target)).toBe("original");
+	} finally { await t.dispose(); }
+});
+
+it("本轮已识别工作树仍不能放行工具窗口外新增的另一个根", async () => {
+	const t = await setup("git");
+	try {
+		await createGitRepo(t.workspace);
+		const h = await t.open(undefined, t.workspace, { additionalExtensions: [(pi) => pi.on("tool_result", async (e) => {
+			if (e.toolName === "write") await runGit(t.workspace, ["worktree", "add", "--detach", "other"]);
+		})] });
+		h.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("bash", { command: "git worktree add --detach child" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("write", { path: "README.md", content: "主目录修改" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("完成"),
+		]);
+		await h.session.prompt("创建工作树后修改主目录");
+		expect(await t.disk("child/README.md")).toBe("fixture\n");
+		expect(await t.disk("other/README.md")).toBe("fixture\n");
+		expect(h.notices.some((n) => n.text.includes("工作区拓扑发生变化"))).toBe(true);
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
 	} finally { await t.dispose(); }
 });
 
