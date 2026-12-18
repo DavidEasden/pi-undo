@@ -3,12 +3,14 @@ import { basename, dirname, join } from "node:path";
 
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "./filesystem-workspace.ts";
+import { repackStats, validateMemory } from "./git-repack.ts";
+import { transactionPath } from "./git-repack-transaction.ts";
 import { JournalStore } from "./journal.ts";
 import { dedupReport } from "./native-object-dedup.ts";
 import { checkOperation, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
-import { bytes, checkDirectory, directoryNames, regularFile, type GlobalStorageMode } from "./storage-maintenance.ts";
-import { WorkspaceLockError } from "./workspace-lock.ts";
+import { bytes, checkDirectory, directoryNames, measureStorage, regularFile, type GlobalStorageMode } from "./storage-maintenance.ts";
+import { COMMAND_LOCK_WAIT_MS, WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 
 async function existingDirectory(path: string) {
 	const stat = await lstat(path).catch((error) => {
@@ -35,13 +37,49 @@ async function transactionsSettled(root: string) {
 	return true;
 }
 
+function withRepackLock<T>(run: () => Promise<T>) {
+	return new WorkspaceLock().withLock("pi-undo:global-repack-v1", run,
+		{ deadlineMs: Date.now() + COMMAND_LOCK_WAIT_MS, label: "全局 Git 维护锁" });
+}
+
+/** 只探测本窗口的私有根。没有暂存目录时不读清单、不启动 Git，也不尝试新压缩。 */
+export async function resumeSessionRepacks(root: string, workspace: string) {
+	const stores = join(root, "stores");
+	if (basename(root) !== ".pi-undo" || !await existingDirectory(stores)) return;
+	for (const name of await directoryNames(stores)) {
+		checkOperation();
+		if (!/^[a-f0-9]{64}$/.test(name)) continue;
+		const roots = join(stores, name, "roots");
+		if (!await existingDirectory(roots)) continue;
+		for (const id of await directoryNames(roots)) {
+			if (!/^[a-f0-9]{64}$/.test(id)) continue;
+			const objects = join(roots, id, "git", "objects");
+			if (!await existingDirectory(transactionPath(objects))) continue;
+			const store = new SnapshotStore({ storeRoot: root });
+			await withRepackLock(() => store.maintainHistoryStore(name, "resume", true,
+				async (owner) => owner === workspace && await transactionsSettled(root)));
+			break;
+		}
+	}
+}
+
 export const deduplicateSessions = maintainSessions.bind(undefined, "dedup-all");
 export const optimizeSessions = maintainSessions.bind(undefined, "optimize-all");
 
-/** 仅枚举当前 Pi 配置下的标准会话目录。按库而非 JSONL 处理，避免多个会话重复扫描同一份历史。 */
-async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: string, execute: boolean, ready: (root: string) => boolean,
-	onStore?: (index: number, total: number) => void) {
+export async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: string, execute: boolean, ready: (root: string) => boolean,
+	onStore?: (index: number, total: number) => void, memory = 512) {
 	checkOperation();
+	validateMemory(memory);
+	const run = () => scanSessions(mode, sessionsRoot, execute, ready, onStore, memory);
+	return mode === "deep-all" || mode === "repack-all" ? withRepackLock(run) : run();
+}
+
+/** 仅枚举当前 Pi 配置下的标准会话目录。按库而非 JSONL 处理，避免多个会话重复扫描同一份历史。 */
+async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execute: boolean, ready: (root: string) => boolean,
+	onStore: ((index: number, total: number) => void) | undefined, memory: number) {
+	const usage = mode === "usage-all", repack = mode === "repack-all" || mode === "deep-all";
+	const git = repackStats();
+	let usageBytes = 0;
 	if (basename(sessionsRoot) !== "sessions") throw new Error("会话根目录无效");
 	const sessions = join(await realpath(dirname(sessionsRoot)), "sessions");
 	const targets: { root: string; store: SnapshotStore; name: string }[] = [];
@@ -54,9 +92,10 @@ async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: string, e
 		try {
 			await checkDirectory(session);
 			if (!await existingDirectory(root)) continue;
+			if (usage) usageBytes += (await measureStorage(root)).total;
 			directories++;
-		} catch { invalid++; continue; }
-		for (const files of [false, true]) {
+		} catch (error) { rethrowOperationFailure(error); invalid++; continue; }
+		for (const files of mode === "repack-all" ? [false] : [false, true]) {
 			try {
 				const base = files ? join(root, "files-v1") : root;
 				if (files && !await existingDirectory(base)) continue;
@@ -80,13 +119,16 @@ async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: string, e
 		onStore?.(index + 1, targets.length);
 		reportOperationProgress("检查快照库");
 		try {
-			const result = await store.maintainHistoryStore(name, mode, execute, async () => ready(root) && await transactionsSettled(root));
+			const result = await store.maintainHistoryStore(name, mode, execute, async () => ready(root) && await transactionsSettled(root), memory);
 			if (typeof result === "string") { skipped[result]++; continue; }
 			checked++;
+			if (result.git) {
+				for (const key of Object.keys(git) as (keyof typeof git)[]) git[key] += result.git[key];
+			}
 			if (result.shared) {
 				total.count += result.shared.count;
 				total.size += result.shared.size;
-			} else noSharing++;
+			} else if (!usage && mode !== "repack-all") noSharing++;
 			if (result.optimization) {
 				const stats = result.optimization;
 				before += stats.before;
@@ -107,22 +149,34 @@ async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: string, e
 		skipped.empty && "空库 " + skipped.empty, skipped.unsupported && "不支持 " + skipped.unsupported,
 		skipped.failed && "核验或处理失败 " + skipped.failed,
 	].filter(Boolean);
-	const optimize = mode === "optimize-all";
-	const heading = optimize ? (execute ? "全局优化" : "全局优化预演") : (execute ? "全局去重" : "全局预演");
+	const optimize = mode === "optimize-all" || mode === "deep-all";
+	const heading = usage ? "全局存储" : repack ? (optimize ? "全局深度优化" : "全局 Git 重打包") + (execute ? "" : "预演")
+		: optimize ? (execute ? "全局优化" : "全局优化预演") : (execute ? "全局去重" : "全局预演");
 	// 写时复制不改变逻辑大小，不计入清单和临时文件的净减少量。
-	const reduction = saved + removed;
+	const reduction = saved + removed + git.saved;
 	return [
 		heading + " · " + directories + " 个会话目录",
 		targets.length ? "已检查 " + checked + "/" + targets.length + " 个快照库" : "未发现快照库",
+		usage && "会话私有目录合计 " + bytes(usageBytes),
+		(usage || repack) && "Git " + git.databases + " 个根库，松散对象 " + git.loose + " 个（" + bytes(git.looseBytes) +
+			"），包 " + git.packs + " 个（" + bytes(git.packedBytes) + "），共 " + bytes(git.looseBytes + git.packedBytes) +
+			"，大对象 " + git.large + " 个，候选 " + git.candidates + " 批",
+		usage && "库内去重后原始大小 " + bytes(git.rawBytes) + "，已用差量的对象 " + git.deltas + " 个",
+		repack && (execute ? "已重打包 " : "预计可重打包 ") + git.batches + " 批（流式差量 " + git.pairs +
+			" 对），节省 " + bytes(git.saved) + "，预算 " + memory + " MiB",
+		(usage || repack) && git.skipped > 0 && "跳过不支持或超预算的 Git 根库 " + git.skipped + " 个",
+		(usage || repack) && git.shared > 0 && "保留可能共享或无法核验的文件 " + git.shared + " 个",
+		(usage || repack) && git.limited > 0 && "受格式、助手、预算或可用空间限制 " + git.limited + " 项",
+		repack && git.lowGain > 0 && "收益不足 " + git.lowGain + " 批",
 		optimize && checked && "已检查库逻辑大小 " + bytes(before) + " → " + bytes(before - reduction) +
 			(execute ? "，减少 " : "，预计减少 ") + bytes(reduction),
 		optimize && checked && (execute ? "已压缩 " : "预计可压缩 ") + manifests + " 份清单，节省 " + bytes(saved),
 		optimize && checked && (execute ? "已清理 " : "预计可清理 ") + "Git 临时文件 " + temporary + " 项，" + bytes(removed),
-		checked > noSharing && (optimize ? "APFS " : "") + dedupReport(total, execute),
+		(optimize || mode === "dedup-all") && checked > noSharing && (optimize ? "APFS " : "") + dedupReport(total, execute),
 		noSharing > 0 && dedupReport(undefined, execute) + "（" + noSharing + " 个库）",
 		!checked && skipped.unsupported && dedupReport(undefined, execute),
 		reasons.length && (optimize && skipped.failed ? "未完成 " : "跳过 ") + (targets.length - checked) + " 个库（" + reasons.join("，") + "）",
-		optimize && execute && skipped.failed && "失败库可能已部分完成，未计入统计，可重跑",
+		(optimize || repack) && execute && skipped.failed && "失败库可能已部分完成，未计入统计，可重跑",
 		invalid && "另有 " + invalid + " 个目录无法核验",
 	].filter(Boolean).join(" · ");
 }

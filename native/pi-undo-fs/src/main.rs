@@ -2,6 +2,8 @@
 mod directory;
 #[cfg(unix)]
 mod file_batch;
+#[cfg(unix)]
+mod git_delta;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod scan_directories;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -142,9 +144,9 @@ fn run() -> Result<(), String> {
             // 增量变更探测目前只在 macOS 的 FSEvents 监听上提供；
             // Linux 继续使用 inotify 的目录缓存路径，避免把未验证语义当成完整覆盖。
             #[cfg(target_os = "macos")]
-            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3","publish-small-blobs-v1","dedup-objects-v1","sync-pack-targets-v1","sync-version-shards-v1","git-read-batch-v1"]}"#;
+            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3","publish-small-blobs-v1","dedup-objects-v1","sync-pack-targets-v1","sync-version-shards-v1","git-read-batch-v1","git-delta-v1"]}"#;
             #[cfg(target_os = "linux")]
-            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","restore-files-v2","restore-files-v3"]}"#;
+            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","restore-files-v2","restore-files-v3","git-delta-v1"]}"#;
             println!("{capabilities}");
         }
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
@@ -165,6 +167,10 @@ fn run() -> Result<(), String> {
     if first == "--scan-directories" {
         let path = std::env::args().nth(2).ok_or("缺少目录扫描 request path")?;
         return scan_directories::run(Path::new(&path));
+    }
+    #[cfg(unix)]
+    if first == "--git-delta-v1" {
+        return git_delta::run(std::env::args().skip(2));
     }
     #[cfg(target_os = "macos")]
     if first == "--dedup-objects-v1" {

@@ -1,5 +1,6 @@
 import { readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { repackPending } from "./git-repack-transaction.ts";
 import type { GitRunOptions } from "./git-runner.ts";
 import { rethrowOperationFailure } from "./operation-context.ts";
 
@@ -60,6 +61,8 @@ export class GitObjectCompactor {
 	}
 
 	private async compactGitDirectory(gitDirectory: string): Promise<void> {
+		// 不能让 prune-packed 越过中断的深度重打包事务，提前回收待复核的源对象。
+		if (await repackPending(join(gitDirectory, "objects"))) return;
 		const environment = this.cleanEnvironment();
 		const output = await this.runGit(
 			["--git-dir", gitDirectory, "count-objects", "-v"],

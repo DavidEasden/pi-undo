@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import { lstat, link, open, readlink, realpath, symlink, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -14,7 +14,7 @@ const BATCH_FILE_IO_CONCURRENCY = 32;
 
 export interface ReplaceFileRequest {
 	readonly path: string;
-	readonly targetBytes: Uint8Array;
+	readonly targetBytes: Uint8Array | AsyncIterable<Uint8Array>;
 	readonly targetMode: number;
 	readonly sourceFingerprint: string;
 	readonly targetFingerprint: string;
@@ -864,7 +864,16 @@ export async function fingerprintFile(file: string, logicalPath: string, exactFi
 	try {
 		const metadata = await handle.stat();
 		if (!metadata.isFile()) throw new Error("fingerprint 目标不是普通文件");
-		return fingerprintBytes(logicalPath, await handle.readFile(), metadata.mode, exactFileModes);
+		if (metadata.size < 32 * 1024 * 1024) return fingerprintBytes(logicalPath, await handle.readFile(), metadata.mode, exactFileModes);
+		const hash = createHash("sha256");
+		const buf = Buffer.allocUnsafe(1024 * 1024);
+		for (;;) {
+			checkOperation();
+			const { bytesRead } = await handle.read(buf);
+			if (!bytesRead) break;
+			hash.update(buf.subarray(0, bytesRead));
+		}
+		return fingerprintFileDigest(logicalPath, hash.digest("hex"), metadata.mode, exactFileModes);
 	} finally {
 		await handle.close();
 	}

@@ -15,7 +15,11 @@ import {
 	topologyFingerprint,
 } from "./encoding.ts";
 import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
+import { LARGE_BLOB } from "./git-object-analysis.ts";
 import { GitObjectCompactor } from "./git-object-compactor.ts";
+import { repackPending } from "./git-repack-transaction.ts";
+import { repackGit, repackStats } from "./git-repack.ts";
+import { stagedBlob } from "./native-git-delta.ts";
 import { ignoredScanRoots, scanIgnoredDirectories } from "./ignored-directory-scan.ts";
 import { compactManifest, compactVerifiedManifests, decodeManifest, encodeManifest, MIN_PROOF_BYTES, PROOF_DIRECTORY, verifyProofStamps, type ProofStamp } from "./manifest-storage.ts";
 import { allowsNativeMountFastPaths } from "./native-capabilities.ts";
@@ -434,6 +438,25 @@ export class SnapshotStore {
 		return store instanceof SnapshotStore &&
 			store.readBlob === SnapshotStore.prototype.readBlob &&
 			store.loadManifest === SnapshotStore.prototype.loadManifest;
+	}
+
+	static streamCandidate(store: SnapshotStore, size: number) {
+		return size >= LARGE_BLOB && SnapshotStore.supportsValidatedBlobBatch(store) &&
+			store.readBlobOperation === SnapshotStore.prototype.readBlobOperation;
+	}
+
+	async streamBlob(id: ManifestId, rootPath: string, entry: RestorePath) {
+		if (!SnapshotStore.streamCandidate(this, entry.size) || entry.kind !== "file" || !entry.blobId) return;
+		const path = await this.findManifestPath(id);
+		const manifest = await this.loadManifestFromPath(id, path);
+		const root = manifest.roots.find((r) => r.relativeRoot === rootPath);
+		if (root?.state !== "active" || !root.treeId) throw new SnapshotStoreError("object_missing", "大文件根树缺失");
+		const git = this.rootGitDirectory(dirname(dirname(path)), root);
+		await this.assertNoAlternates(git);
+		const items = await this.readTreeEntries(git, root.treeId, [relativeSafePath("/", entry.relativePath)]);
+		if (!items.some((v) => v.relativePath === entry.relativePath && v.objectId === entry.blobId && v.size === entry.size &&
+			v.mode === entry.mode)) throw new SnapshotStoreError("object_missing", "大文件不属于指定清单路径");
+		return stagedBlob(git, entry.blobId, entry.size);
 	}
 
 	static async readBlobs(
@@ -1568,7 +1591,8 @@ export class SnapshotStore {
 	}
 
 	// 不保留展开后的清单：几千份重复路径可能占用数十 GiB，回收只需 ID 和树。
-	private async inspectObjectStore(directory: string, workspace: string, entries: string[], hasPins: boolean, originals?: Map<string, string>) {
+	private async inspectObjectStore(directory: string, workspace: string, entries: string[], hasPins: boolean,
+		originals?: Map<string, string>, closures?: Map<string, string>) {
 		const manifests = new Set<ManifestId>(), proofs = new Set<string>();
 		const trees = new Map<string, Set<string>>();
 		for (const [index, file] of entries.entries()) {
@@ -1579,6 +1603,11 @@ export class SnapshotStore {
 			manifests.add(manifest.manifestId);
 			for (const root of manifest.roots) {
 				if (root.state !== "active" || !root.treeId) continue;
+				if (closures) {
+					const known = closures.get(root.treeId);
+					if (!root.objectClosure || (known && known !== root.objectClosure)) throw new Error("清单根树校验值冲突");
+					closures.set(root.treeId, root.objectClosure);
+				}
 				const key = rootStoreId(root);
 				const ids = trees.get(key) ?? new Set<string>();
 				ids.add(root.treeId);
@@ -1599,7 +1628,7 @@ export class SnapshotStore {
 	}
 
 	/** 首份清单只用来选锁。与空闲维护一样先独占工作区再锁后端，锁内重读，不打开或重建原项目。 */
-	async maintainHistoryStore(name: string, mode: GlobalStorageMode, execute: boolean, ready: () => Promise<boolean>) {
+	async maintainHistoryStore(name: string, mode: GlobalStorageMode | "resume", execute: boolean, ready: (workspace: string) => Promise<boolean>, memory = 512) {
 		if (!/^[a-f0-9]{64}$/.test(name)) throw new Error("快照库名无效");
 		const directory = join(this.storesRoot, name);
 		const manifests = join(directory, "manifests");
@@ -1613,22 +1642,38 @@ export class SnapshotStore {
 		const deadlineMs = Date.now() + COMMAND_LOCK_WAIT_MS;
 		return this.lock.withLock(workspace, () => this.lock.withLock("snapshot-store:" + this.storesRoot, async () => {
 			const files = await directoryNames(directory);
-			if (!await ready()) return "pending";
-			const plan = mode === "optimize-all" ? { originals: new Map<string, string>(), sweep: new StorageSweep() } : undefined;
-			const index = await this.inspectObjectStore(directory, workspace, await directoryNames(manifests), files.includes("pins"), plan?.originals);
+			if (!await ready(workspace)) return "pending";
+			const plan = mode === "optimize-all" || mode === "deep-all"
+				? { originals: new Map<string, string>(), sweep: new StorageSweep() } : undefined;
+			const gitMode = (mode === "deep-all" || mode === "repack-all" || mode === "usage-all" || mode === "resume") &&
+				this.objectDirectories === SnapshotStore.prototype.objectDirectories;
+			const closures = new Map<string, string>();
+			const index = await this.inspectObjectStore(directory, workspace, await directoryNames(manifests), files.includes("pins"),
+				plan?.originals, gitMode ? closures : undefined);
 			if (!index) throw new Error("快照库归属已变化");
 			const targets = new Map<string, undefined>();
 			for (const db of await this.objectDirectories(directory, index.trees.keys(), plan?.sweep)) {
 				await checkDirectory(db);
 				targets.set(db, undefined);
 			}
-			if (!plan) {
+			if (mode === "dedup-all") {
 				const shared = await this.dedup.share(this.storesRoot, targets, execute);
 				return shared ? { shared } : "unsupported";
 			}
-
-			reportOperationProgress("统计快照库");
-			const { total: before } = await measureStorage(directory);
+			const before = plan ? (await measureStorage(directory)).total : 0;
+			const git = repackStats();
+			if (gitMode) {
+				const action = mode === "resume" ? "resume" : mode === "usage-all" ? "usage" : execute ? "collect" : "preview";
+				for (const [root, trees] of index.trees) {
+					const objects = join(directory, "roots", root, "git", "objects");
+					if (!targets.has(objects)) throw new Error("私有 Git 根不匹配");
+					await repackGit(objects, trees, action, memory, git, (tree, entries) => {
+						entries.sort((a, b) => comparePaths(a.relativePath, b.relativePath));
+						if (treeObjectClosure(tree, entries) !== closures.get(tree)) throw new Error("清单与 Git 树内容不一致");
+					});
+				}
+			}
+			if (!plan) return { git, shared: undefined };
 			const compact = await compactVerifiedManifests(plan.originals, execute);
 			checkOperation();
 			const temporary = plan.sweep.gitTemporary;
@@ -1637,7 +1682,7 @@ export class SnapshotStore {
 				await plan.sweep.finish(true);
 			}
 			const shared = await this.dedup.share(this.storesRoot, targets, execute);
-			return { shared, optimization: { before, compact, temporary } };
+			return { shared, git, optimization: { before, compact, temporary } };
 		}, { deadlineMs, label: "快照存储锁" }), { deadlineMs, label: "工作区事务锁" }, true);
 	}
 
@@ -1663,6 +1708,7 @@ export class SnapshotStore {
 			const git = join(directory, "roots", root, "git");
 			const objects = join(git, "objects");
 			await checkDirectory(objects);
+			if (await repackPending(objects)) throw new Error("请先完成私有 Git 重打包事务");
 			await this.assertNoAlternates(git);
 			const reachable = new Set(ids);
 			for (const id of ids) {
@@ -2997,7 +3043,15 @@ export class SnapshotStore {
 	}
 
 	private async readBlobBatches(gitDirectory: string, entries: readonly CapturedTreeEntry[]): Promise<void> {
-		const batches = blobReadBatches(entries);
+		const remaining: CapturedTreeEntry[] = [];
+		for (const entry of entries) {
+			if (entry.size >= LARGE_BLOB && entry.mode !== 0o120000) {
+				const blob = await stagedBlob(gitDirectory, entry.objectId, entry.size);
+				if (blob) { await blob.close(); continue; }
+			}
+			remaining.push(entry);
+		}
+		const batches = blobReadBatches(remaining);
 		// 只并行小批次：两个在途 payload 合计不超过原来的单批字节预算。
 		// 存在大批次或超限单文件时保持串行，失败后等待所有在途任务退出。
 		const concurrency = batches.every((batch) =>

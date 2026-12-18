@@ -45,6 +45,8 @@ import {
 	QuarantineManager,
 	fingerprintAbsent,
 	fingerprintBytes,
+	fingerprintFile,
+	fingerprintFileDigest,
 	fingerprintSymlink,
 	type DeleteLeafRequest,
 	type ReplaceFileRequest,
@@ -1224,6 +1226,9 @@ export class RestoreEngine {
 			targetPaths.get(path)?.entry.kind === "file" &&
 			(currentPaths.get(path) === undefined || currentPaths.get(path)?.entry.kind === "file"))) return false;
 		const paths = [...plan.deletePaths, ...plan.writePaths];
+		// 大文件走同一套逐项 WAL 和隔离安装流程，不把两个版本同时物化为内存恢复包。
+		if (paths.some((path) => [currentPaths, targetPaths].some((set) =>
+			SnapshotStore.streamCandidate(this.store, set.get(path)?.entry.size ?? 0)))) return false;
 		// 原生 pack v1 只能表示 0644/0755；其他 rwx 组合交给逐项 WAL，绝不放宽权限。
 		if (this.store.exactFileModes && paths.some((path) => [currentPaths.get(path), targetPaths.get(path)].some((owned) =>
 			owned !== undefined && owned.entry.mode !== 0o100644 && owned.entry.mode !== 0o100755))) return false;
@@ -1649,8 +1654,11 @@ export class RestoreEngine {
 			}
 		};
 		if (paths.length > 0) {
+			// 大对象核验需要临时重建基础版本，不能同时启动几十份助手。
+			const large = paths.some((path) => SnapshotStore.streamCandidate(this.store,
+				Math.max(currentPaths.get(path)?.entry.size ?? 0, targetPaths.get(path)?.entry.size ?? 0)));
 			await Promise.all(Array.from(
-				{ length: Math.min(RESTORE_FILE_VERIFY_CONCURRENCY, paths.length) },
+				{ length: large ? 1 : Math.min(RESTORE_FILE_VERIFY_CONCURRENCY, paths.length) },
 				() => worker(),
 			));
 		}
@@ -1718,7 +1726,8 @@ export class RestoreEngine {
 				throw error;
 			});
 			if (live === null) continue;
-			if (source?.entry.kind !== "file" || live.isSymbolicLink() || !live.isFile()) {
+			if (source?.entry.kind !== "file" || live.isSymbolicLink() || !live.isFile() ||
+				SnapshotStore.streamCandidate(this.store, source.entry.size)) {
 				await flushFiles();
 				await this.deletePath(path, context);
 				continue;
@@ -1830,6 +1839,22 @@ export class RestoreEngine {
 
 		if (target.entry.blobId === null) {
 			throw new Error(`普通文件缺少 blob：${path}`);
+		}
+		const stream = SnapshotStore.streamCandidate(this.store, target.entry.size)
+			? await this.store.streamBlob(manifestId, target.root.relativeRoot, target.entry) : undefined;
+		if (stream) {
+			try {
+				await this.mutate(context, "write", path, async (beforeInstall) => {
+					const record = await context.quarantine.replaceFile({
+						path, targetBytes: stream.chunks(), targetMode: target.entry.mode & 0o777,
+						sourceFingerprint: await this.expectedMutationFingerprint(context, path),
+						targetFingerprint: fingerprintFileDigest(path, stream.content, target.entry.mode, this.store.exactFileModes),
+						beforeInstall,
+					});
+					await context.quarantine.cleanupMutation(record);
+				}, true);
+			} finally { await stream.close(); }
+			return;
 		}
 		const bytes = await this.store.readBlob(
 			manifestId,
@@ -2056,7 +2081,8 @@ export class RestoreEngine {
 					if (await this.entryMatches(manifestId, target)) continue;
 					throw new Error(`${context.phase} 的 ignored-present 路径与目标内容冲突：${path}`);
 				}
-				if (target.entry.kind !== "file") {
+				if (target.entry.kind !== "file" || SnapshotStore.streamCandidate(this.store,
+					Math.max(target.entry.size, context.sourcePaths.get(path)?.entry.size ?? 0))) {
 					await flushFiles();
 					await this.writePath(manifestId, target, context);
 					continue;
@@ -2205,7 +2231,7 @@ export class RestoreEngine {
 		const scopedTargets = [...targetPaths].filter(([path]) => scope === undefined || scope.has(path));
 		const pathFingerprints = await mapConcurrentOrdered(
 			scopedTargets,
-			RESTORE_FILE_VERIFY_CONCURRENCY,
+			scopedTargets.some(([, owned]) => SnapshotStore.streamCandidate(this.store, owned.entry.size)) ? 1 : RESTORE_FILE_VERIFY_CONCURRENCY,
 			([path, owned]) => this.verifyTargetEntry(target.manifestId, owned, reusableAttestations.get(path)),
 		);
 		const remainingDeletes = deletePaths.filter((path) =>
@@ -2349,6 +2375,18 @@ export class RestoreEngine {
 		}
 		if (owned.entry.blobId === null) {
 			throw new Error(`普通文件缺少 blob：${path}`);
+		}
+		if (SnapshotStore.streamCandidate(this.store, owned.entry.size)) {
+			const blob = await this.store.streamBlob(manifestId, owned.root.relativeRoot, owned.entry);
+			if (blob) {
+				try {
+					const actual = await fingerprintFile(this.absolutePath(path), path, this.store.exactFileModes);
+					const expected = fingerprintFileDigest(path, blob.content, owned.entry.mode, this.store.exactFileModes);
+					if (metadata.size !== BigInt(owned.entry.size) || actual !== expected) throw new Error(`普通文件内容校验失败：${path}`);
+					const proof = verifiedEntry(metadata, entryFingerprint(owned));
+					return forMutation ? { ...proof, mutationFingerprint: actual } : proof;
+				} finally { await blob.close(); }
+			}
 		}
 		const [actual, expected] = await allCompleted([
 			readFile(this.absolutePath(path)),

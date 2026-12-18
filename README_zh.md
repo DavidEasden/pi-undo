@@ -57,6 +57,9 @@ PI_UNDO_SNAPSHOT_BACKEND=files pi
 | `/undo-gc --dedup [--dry-run]` | 在本地 APFS 上对当前工作区和后端去重。 |
 | `/undo-gc --dedup --all [--dry-run]` | 一次对当前 Pi 配置下所有标准会话目录的两种后端去重。 |
 | `/undo-gc --optimize --all [--dry-run]` | 在同一范围压缩旧清单、清理过期的私有 Git 临时文件，并在支持时去重。 |
+| `/undo-storage --all` | 汇总标准会话的存储占用和 Git 重打包候选。 |
+| `/undo-gc --repack --all [--dry-run]` | 只重打包私有 Git 对象。 |
+| `/undo-gc --optimize --all --deep [--dry-run]` | 全局优化时一并重打包私有 Git 对象。 |
 
 Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的文件。无法证明可以安全合并时，默认返回 `write_conflict`，文件和对话都不动。
 
@@ -85,7 +88,9 @@ Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的�
 
 **一次优化全部标准会话的历史**：在一个 Pi 窗口运行 `/undo-gc --optimize --all --dry-run` 预演，不改动历史。备份重要会话并升级所有窗口后，运行 `/undo-gc --optimize --all`。报告汇总成功检查的快照库优化前后的逻辑大小，APFS 共享量单列，不计入减小的字节数。没有 APFS 或原生助手时，仍压缩清单并清理过期 Git 临时文件。只想去重则用 `/undo-gc --dedup --all`。
 
-两条全局命令都检查 `<agentDir>/sessions/--*--/.pi-undo/` 下的 Git 和文件快照库，无需打开原项目，不改写对话，也不删除快照、孤立对象或缓存。繁忙、待恢复或核验异常的库会跳过并汇总。可用 `/undo-cancel` 停止，重跑可继续。自定义位置和 `--no-session` 的私有库请在对应窗口使用各项工作区命令。
+**可选深度优化**：先用 `/undo-storage --all` 查看总量和 Git 候选，再运行 `/undo-gc --optimize --all --deep --dry-run`。预演会实际生成并校验临时包，需要空闲磁盘，不替换历史。确认后去掉 `--dry-run`。只重组私有 Git 对象可用 `/undo-gc --repack --all`。两种模式都可加 `--memory 512`（128～4096 MiB，默认 512，是工作预算，不是进程内存硬上限）。按批保留全部对象 ID，包括未被清单引用的对象；支持的原生助手可为同路径大文件生成单层差量包。中断后重跑同一命令完成收尾。
+
+全局命令只检查 `<agentDir>/sessions/--*--/.pi-undo/` 下的 Git 和文件快照库，无需打开原项目，不改写对话，也不删除快照、孤立对象或缓存。繁忙、待恢复或核验异常的库会跳过并汇总。可用 `/undo-cancel` 停止，重跑可继续。自定义位置和 `--no-session` 的私有库请在对应窗口使用各项工作区命令。
 
 历史存储不设容量上限。空闲维护可自动回收至少 7 天未修改的私有 Git 临时文件，不会删除普通快照。手动清理可先用 `/undo-gc --dry-run` 预演，保留已发布清单及其引用、事务、恢复备份和正式 Git pack。
 

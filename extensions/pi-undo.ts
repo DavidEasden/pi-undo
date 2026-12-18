@@ -37,7 +37,7 @@ export interface PiUndoRuntime {
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
 	readonly recoveryBackups?: readonly string[];
 	reclaim?(path: string): Promise<void>;
-	storage?(action: StorageAction, mode?: StorageCommandMode, signal?: AbortSignal): Promise<string>;
+	storage?(action: StorageAction, mode?: StorageCommandMode, signal?: AbortSignal, memory?: number): Promise<string>;
 	readonly preservedCurrent?: boolean;
 	setCommandContext?(context: ExtensionCommandContext | undefined): void;
 	isInternalNavigation?(): boolean;
@@ -430,7 +430,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				}
 			},
 		});
-		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageCommandMode = "objects") => {
+		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageCommandMode = "objects", memory?: number) => {
 			const active = runtime;
 			if (!active?.storage || initializing || activeCommands.size || !context.isIdle() || active.controller.isCheckpointPending?.()) {
 				context.ui.notify("请在当前轮次和操作结束后检查存储。", "warning");
@@ -444,7 +444,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			active.reporter.startOperation(action === "usage" ? "undo-storage" : "undo-gc");
 			active.reporter.setOperationPhase(action === "usage" ? "统计存储" : "检查存储");
 			try {
-				storageTask = { abort, result: active.storage(action, mode, abort.signal) };
+				storageTask = { abort, result: active.storage(action, mode, abort.signal, memory) };
 				const report = await storageTask.result;
 				if (runtime === active) context.ui.notify(report, "info");
 			} catch (error) {
@@ -461,27 +461,32 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			}
 		};
 		pi.registerCommand("undo-storage", {
-			description: "统计当前会话目录中快照、缓存、事务和备份的大小",
+			description: "统计当前会话目录的存储，--all 汇总全部标准会话及 Git 重打包候选",
 			handler: async (args, context) => {
-				if (args.trim()) { context.ui.notify("用法 /undo-storage", "warning"); return; }
-				await runStorage("usage", context);
+				if (args.trim() && args.trim() !== "--all") { context.ui.notify("用法 /undo-storage [--all]", "warning"); return; }
+				await runStorage("usage", context, args.trim() ? "usage-all" : "objects");
 			},
 		});
 		const storageModes = new Map<string, StorageCommandMode>([
 			["", "objects"], ["--compact", "compact"], ["--temp", "temp"], ["--dedup", "dedup"],
 			["--all --dedup", "dedup-all"], ["--all --optimize", "optimize-all"],
+			["--all --repack", "repack-all"], ["--all --deep --optimize", "deep-all"],
 		]);
 		pi.registerCommand("undo-gc", {
-			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all 优化全部会话，--dry-run 只预估",
+			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all [--deep] 优化全部会话，--repack --all 仅重打包，--dry-run 预演",
 			handler: async (args, context) => {
 				const argsList = args.trim().split(/\s+/).filter(Boolean);
+				const index = argsList.indexOf("--memory");
+				const value = index < 0 ? undefined : argsList.splice(index, 2)[1] ?? "";
+				const memory = value === undefined ? undefined : Number(value);
 				const flags = new Set(argsList);
 				const preview = flags.delete("--dry-run");
 				const mode = storageModes.get([...flags].sort().join(" "));
-				if (!mode || flags.size + Number(preview) !== argsList.length) {
-					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all] [--dry-run]", "warning"); return;
+				if (!mode || flags.size + Number(preview) !== argsList.length || (memory !== undefined &&
+					((mode !== "deep-all" && mode !== "repack-all") || !/^[1-9]\d*$/.test(value!) || memory < 128 || memory > 4096))) {
+					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all [--deep] | --repack --all] [--dry-run]；仅深度优化或重打包可加 --memory 128～4096", "warning"); return;
 				}
-				await runStorage(preview ? "preview" : "collect", context, mode);
+				await runStorage(preview ? "preview" : "collect", context, mode, memory);
 			},
 		});
 		pi.registerCommand("undo-reclaim", {

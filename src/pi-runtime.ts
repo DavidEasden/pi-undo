@@ -50,7 +50,7 @@ import { DurableCursorWriter } from "./session-state.ts";
 import { SessionlessSession } from "./sessionless-session.ts";
 import { prospectiveCanonicalPath, isWithin, SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
-import { deduplicateSessions, optimizeSessions } from "./global-history-dedup.ts";
+import { maintainSessions, resumeSessionRepacks } from "./global-history-dedup.ts";
 import { storageUsage, type StorageAction, type StorageCommandMode } from "./storage-maintenance.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
@@ -925,6 +925,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	let startupRecovery: Awaited<ReturnType<typeof recoverWithLock>>;
 	try {
 		startupRecovery = await recoverWithLock(recoveryDeadline);
+		if (backend === "git" && startupRecovery.kind !== "locked") {
+			// 待收尾的包始终有独立副本；争锁失败或助手不兼容时留给下次显式重打包。
+			await resumeSessionRepacks(originRoot, ownership.workspace).catch(rethrowOperationFailure);
+		}
 		historyBoundary = await loadRecoveryBoundary(privateRoot, sessionIdentity);
 		const view = historyView(session, sessionIdentity, historyBoundary);
 		const rebuilt = view.incomplete ? { undoStack: [], redoStack: [], historyPaused: true } : rebuildControllerState(view.source, sessionIdentity);
@@ -966,18 +970,19 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const activeController = controller;
 	return {
 		controller: activeController,
-		async storage(action: StorageAction, mode: StorageCommandMode = "objects", signal?: AbortSignal): Promise<string> {
+		async storage(action: StorageAction, mode: StorageCommandMode = "objects", signal?: AbortSignal, memory?: number): Promise<string> {
 			// 按清单核验几十 GiB 的历史可能远超普通撤销的五分钟预算；不延长争锁等待。
-			const scanHistory = action !== "usage" && mode !== "temp";
+			const scanHistory = mode === "usage-all" || (action !== "usage" && mode !== "temp");
 			let progressPrefix = "";
 			return withRecoveryBudget(async () => {
 				checkOperation();
 				if (await realpath(privateRoot) !== originRoot) throw new Error("私有目录已变化");
-				if (action === "usage") return storageUsage(originRoot);
+				if (action === "usage" && mode !== "usage-all") return storageUsage(originRoot);
 				const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
 				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 				// 全局命令在每个目标库内单独取锁，不跨项目持有发起窗口的工作区锁。
-				const global = mode === "dedup-all" || mode === "optimize-all";
+				const global = mode === "dedup-all" || mode === "optimize-all" || mode === "repack-all" ||
+					mode === "deep-all" || mode === "usage-all";
 				const lease = global ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
 				try {
 					await ownership.checkIdentity();
@@ -987,10 +992,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 						if (isWithin(ownership.workspace, sessions) || isWithin(sessions, ownership.workspace)) {
 							throw new Error("会话目录与工作区重叠");
 						}
-						const run = mode === "optimize-all" ? optimizeSessions : deduplicateSessions;
-						return await run(sessionsRoot, action === "collect",
+						return await maintainSessions(mode, sessionsRoot, action === "collect",
 							(root) => root !== originRoot || (!activeController.history().locked && !activeController.isCheckpointPending() && context.isIdle()),
-							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; });
+							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; }, memory);
 					}
 					if (activeController.history().locked || (await journal.loadPending()).length) throw new Error("请先完成恢复事务");
 					const expected = backend === "files" ? join(originRoot, "files-v1") : originRoot;

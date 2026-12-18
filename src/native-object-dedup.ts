@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { lstat, realpath, statfs, unlink } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
+import { repackPending } from "./git-repack-transaction.ts";
 import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { probeNativeCapability } from "./native-capabilities.ts";
 import { nativeExecutable } from "./native-restore.ts";
@@ -82,6 +83,8 @@ export class NativeObjectDedup {
 			reportOperationProgress("核对重复对象库 " + (++index) + "/" + targets.size);
 			if (!directory.startsWith(stores + sep)) throw new Error("对象库不在当前快照目录");
 			await checkDirectory(directory);
+			// 共享会改变源对象的 inode，不能让空闲去重破坏待恢复事务的身份核对。
+			if (basename(directory) === "objects" && await repackPending(directory)) continue;
 			const meta = await lstat(directory, { bigint: true });
 			const salt = randomBytes(16).toString("hex");
 			const result = await runSupervisedProcess({

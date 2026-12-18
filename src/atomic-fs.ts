@@ -122,13 +122,14 @@ export async function fsyncDirectory(directory: string): Promise<void> {
 
 export async function writeBytesExclusive(
 	file: string,
-	bytes: Uint8Array,
+	bytes: Uint8Array | AsyncIterable<Uint8Array>,
 	mode: number,
 	options: { readonly syncDirectory?: boolean; readonly syncFile?: boolean } = {},
 ): Promise<void> {
 	const handle = await open(file, "wx", mode);
 	try {
-		await handle.writeFile(Buffer.from(bytes));
+		if (bytes instanceof Uint8Array) await handle.writeFile(Buffer.from(bytes));
+		else for await (const chunk of bytes) await handle.writeFile(chunk);
 		await handle.chmod(mode);
 		if (options.syncFile !== false) await handle.sync();
 	} finally {
