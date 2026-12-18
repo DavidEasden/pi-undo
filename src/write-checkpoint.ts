@@ -64,7 +64,8 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 	if (run.failure !== undefined) throw run.failure;
 	const paths = [...run.files].filter(([, write]) => !sameImage(write.before, write.after)).map(([path]) => path).sort();
 	// 独立子根的增删不授予认领权；不依赖批次是否来得及记录，直接从两份清单复核。
-	const excluded = [...new Set([...(run.manualExcludedRoots ?? []), ...(standaloneRootChanges(before, after) ?? [])])].sort();
+	const topologyChanges = standaloneRootChanges(before, after);
+	const excluded = [...new Set([...(run.manualExcludedRoots ?? []), ...(topologyChanges ?? [])])].sort();
 	if (run.opaque) {
 		// shell、自定义工具、子进程没有路径回执。允许纯查询或有嵌套内置工具回执的调用，绝不认领不明差异。
 		const unexplained = (await diff()).filter((p) => !paths.some((path) => path === p || path.startsWith(p + "/")) &&
@@ -78,7 +79,10 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 	const changedPaths = owned.filter((path) => !sortedPathOverlaps(ignored, path) && !sortedPathOverlaps(excluded, path));
 	const beforeFix = new Map<string, FileImage | null>(), afterFix = new Map<string, FileImage | null>();
 	if (changedPaths.length) {
-		if (before.topologyFingerprint !== after.topologyFingerprint) throw new WriteProofError("topology_changed");
+		if (before.topologyFingerprint !== after.topologyFingerprint &&
+			(topologyChanges === undefined || topologyChanges.some((root) => !excluded.includes(root)))) {
+			throw new WriteProofError("topology_changed");
+		}
 		const files = before.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY;
 		const scope = new Set(changedPaths);
 		const [left, right] = await Promise.all([readLeafEntries(store, before, scope), readLeafEntries(store, after, scope)]);

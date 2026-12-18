@@ -559,8 +559,9 @@ export class SessionFileWrites {
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
 					const rootChanges = standaloneRootChanges(before, after);
 					// 轮内新增或移除的独立子根不授予主会话认领权限，但这类拓扑变化不能让整轮失去撤销点。
+					const excludedRoots = rootChanges === undefined ? [] : [...new Set([...(run?.manualExcludedRoots ?? []), ...rootChanges])].sort();
 					const unexplained = rootChanges === undefined ? [...unknown]
-						: [...unknown].filter((path) => !sortedPathOverlaps(rootChanges, path));
+						: [...unknown].filter((path) => !sortedPathOverlaps(excludedRoots, path));
 
 					for (const [run, observation] of opaque) {
 						run.trustedObservedDelegation = observation.observedDelegation;
