@@ -1,16 +1,18 @@
-import { link, lstat, mkdir, readFile, readdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { link, lstat, mkdir, readFile, readdir, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 import * as atomic from "../src/atomic-fs.ts";
-import { canonicalJson } from "../src/encoding.ts";
+import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
+import { optimizeSessions } from "../src/global-history-dedup.ts";
 import { PROOF_DIRECTORY } from "../src/manifest-storage.ts";
 import type { ManifestId, SnapshotManifest } from "../src/model.ts";
 import { currentOperationContext } from "../src/operation-context.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
+import * as storage from "../src/storage-maintenance.ts";
 import { closeHarness, createFreshHarness, createHarness, createTempRoot, readValue, setUpRun, type SdkHarness, type TempRoot } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
@@ -169,10 +171,122 @@ async function legacyRound(temp: TempRoot, h: SdkHarness, backend: string) {
 	return { manifests, proofs, files };
 }
 
-it("压缩第二份清单时取消，首份已提交，重试只处理剩余清单且仍可撤销", async () => {
-	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+async function standardSession(profile: TempRoot, backend: string, name = backend) {
+	vi.stubEnv("PI_CODING_AGENT_DIR", profile.root);
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+	const temp = { ...await createTempRoot(), sessionDir: join(profile.sessionDir, "--" + name + "--") };
+	await writeFile(join(temp.workspace, "value.txt"), "before\n");
+	const harness = await createHarness({ ...temp, sessionManager: SessionManager.create(temp.workspace, temp.sessionDir) });
+	return { temp, harness };
+}
+
+async function oldStore(profile: TempRoot, backend: string) {
+	const { temp, harness } = await standardSession(profile, backend);
+	try {
+		const { files, manifests, proofs } = await legacyRound(temp, harness, backend);
+		return { backend, temp, files, dir: dirname(manifests), proofs, session: harness.session.sessionFile! };
+	} finally { await closeHarness(harness, temp.sessionDir); }
+}
+
+async function inventory(dir: string) {
+	const files = new Map<string, string>();
+	let size = 0;
+	for (const path of await readdir(dir, { recursive: true })) {
+		const info = await lstat(join(dir, path));
+		if (!info.isFile()) continue;
+		size += info.size;
+		files.set(path, info.ino + ":" + checksum(await readFile(join(dir, path))));
+	}
+	return { size, files };
+}
+
+it("全局优化无需原生助手；跨后端预演不写，减量与实测一致，只清过期 Git 临时文件，重启可撤销重做", async () => {
+	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1");
+	const profile = await createTempRoot();
+	const git = await oldStore(profile, "git"), files = await oldStore(profile, "files");
+	const sessions = [git, files];
+	const histories = await Promise.all(sessions.map((s) => readFile(s.session)));
+	const roots = join(git.dir, "roots"), objects = join(roots, (await readdir(roots))[0]!, "git", "objects");
+	await mkdir(join(objects, "ab"), { recursive: true });
+	await mkdir(join(files.dir, "blobs", "pack"));
+	const expired = [join(objects, "pack", "tmp_pack_abc123"), join(objects, "ab", "tmp_obj_ABC123")];
+	const fresh = join(objects, "pack", "tmp_pack_ABC345");
+	const keep = [join(files.dir, "blobs", "pack", "tmp_pack_abc123"), join(objects, "ab", "e".repeat(38)),
+		join(objects, "pack", "pack-" + "0".repeat(40) + ".pack"), fresh];
+	for (const path of [...expired, ...keep]) {
+		await writeFile(path, "abc");
+		if (path !== fresh) await utimes(path, 1, 1);
+	}
+	const before = await Promise.all(sessions.map((s) => inventory(s.dir)));
+	const { temp, harness: h } = await standardSession(profile, "git", "caller");
+	try {
+		const run = async (args: string) => {
+			await h.session.prompt("/undo-gc " + args);
+			return h.notices.at(-1)!.text;
+		};
+		const preview = await run("--dry-run --all --optimize");
+		expect(preview).toContain("已检查 2/2 个快照库");
+		expect(preview).toContain("预计可压缩 " + (git.files.length + files.files.length) + " 份清单");
+		expect(preview).toContain("预计可清理 Git 临时文件 2 项，6 B");
+		expect(preview).toContain("已跳过去重");
+		expect(await Promise.all(sessions.map((s) => inventory(s.dir)))).toEqual(before);
+
+		const report = await run("--optimize --all");
+		expect(report).toBe(preview.replace("预演", "").replace("预计减少", "减少").replaceAll("预计可", "已"));
+		const after = await Promise.all(sessions.map((s) => inventory(s.dir)));
+		const oldSize = before[0].size + before[1].size, newSize = after[0].size + after[1].size;
+		expect(newSize).toBeLessThan(oldSize);
+		expect(report).toContain(storage.bytes(oldSize) + " → " + storage.bytes(newSize) + "，减少 " + storage.bytes(oldSize - newSize));
+		for (const s of sessions) expect(await readdir(s.proofs)).toHaveLength(1);
+		for (const path of expired) await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+		for (const path of keep) expect(await readFile(path, "utf8")).toBe("abc");
+		expect(await run("--all --optimize")).toContain("减少 0 B · 已压缩 0 份清单，节省 0 B · 已清理 Git 临时文件 0 项");
+		expect(await Promise.all(sessions.map((s) => inventory(s.dir)))).toEqual(after);
+		expect(await Promise.all(sessions.map((s) => readFile(s.session)))).toEqual(histories);
+	} finally { await closeHarness(h, temp.sessionDir); }
+	for (const s of sessions) {
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", s.backend);
+		const next = await createHarness({ ...s.temp, sessionManager: SessionManager.open(s.session) });
+		try {
+			await next.session.prompt("/undo");
+			expect(await readValue(s.temp.workspace)).toBe("before\n");
+			await next.session.prompt("/redo");
+			expect(await readValue(s.temp.workspace)).toBe("新版");
+		} finally { await closeHarness(next, s.temp.sessionDir); }
+	}
+});
+
+it("坏 pin 或核验后清单被替换时，不能压缩旧清单或继续删除临时文件", async () => {
+	const profile = await createTempRoot(), git = await oldStore(profile, "git");
+	const roots = join(git.dir, "roots");
+	const expired = join(roots, (await readdir(roots))[0]!, "git", "objects", "pack", "tmp_pack_123456");
+	await writeFile(expired, "保留");
+	await utimes(expired, 1, 1);
+	const run = () => optimizeSessions(profile.sessionDir, true, () => true);
+	const pin = join(git.dir, "pins", git.files[0]!);
+	await mkdir(dirname(pin), { recursive: true });
+	await writeFile(pin, "{}");
+	const before = await inventory(git.dir);
+	expect(await run()).toContain("核验或处理失败 1");
+	expect(await inventory(git.dir)).toEqual(before);
+	await unlink(pin);
+
+	const measure = storage.measureStorage;
+	const manifest = join(git.dir, "manifests", git.files[0]!);
+	vi.spyOn(storage, "measureStorage").mockImplementationOnce(async (dir) => {
+		const sizes = await measure(dir);
+		await writeFile(manifest, "{}");
+		return sizes;
+	});
+	expect(await run()).toContain("核验或处理失败 1");
+	expect(await readFile(manifest, "utf8")).toBe("{}");
+	await expect(lstat(git.proofs)).rejects.toMatchObject({ code: "ENOENT" });
+	expect(await readFile(expired, "utf8")).toBe("保留");
+});
+
+it.for(["--compact", "--optimize --all"])("%s 第二份清单时取消，首份已提交，重试只处理剩余清单且仍可撤销", async (mode) => {
 	vi.stubEnv("PI_UNDO_OPERATION_TIMEOUT_MS", undefined);
-	const { temp, harness: h } = await createFreshHarness();
+	const { temp, harness: h } = await standardSession(await createTempRoot(), "git");
 	try {
 		const { manifests, proofs, files } = await legacyRound(temp, h, "git");
 		const stage = atomic.stageJsonReplacement;
@@ -185,15 +299,15 @@ it("压缩第二份清单时取消，首份已提交，重试只处理剩余清�
 			}
 			return tmp;
 		});
-		await h.session.prompt("/undo-gc --compact");
+		await h.session.prompt("/undo-gc " + mode);
 		spy.mockRestore();
 		expect(h.notices.at(-1)?.text).toContain("操作已被取消");
 		expect(remaining).toBeGreaterThan(3_500_000);
 		expect(await readdir(manifests)).toEqual(files);
 		expect(await readdir(proofs)).toHaveLength(1);
-		await h.session.prompt("/undo-gc --compact --dry-run");
+		await h.session.prompt("/undo-gc " + mode + " --dry-run");
 		expect(h.notices.at(-1)?.text).toContain("预计可压缩 " + (files.length - 1) + " 份清单");
-		await h.session.prompt("/undo-gc --compact");
+		await h.session.prompt("/undo-gc " + mode);
 		expect(h.notices.at(-1)?.text).toContain("已压缩 " + (files.length - 1) + " 份清单");
 		await h.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("before\n");

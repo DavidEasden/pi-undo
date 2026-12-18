@@ -50,7 +50,7 @@ import { DurableCursorWriter } from "./session-state.ts";
 import { SessionlessSession } from "./sessionless-session.ts";
 import { prospectiveCanonicalPath, isWithin, SnapshotStore, type CaptureDiagnostic } from "./snapshot-store.ts";
 import { StatusReporter } from "./status-reporter.ts";
-import { deduplicateSessions } from "./global-history-dedup.ts";
+import { deduplicateSessions, optimizeSessions } from "./global-history-dedup.ts";
 import { storageUsage, type StorageAction, type StorageCommandMode } from "./storage-maintenance.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock, WorkspaceLockError } from "./workspace-lock.ts";
 import { WorkspaceOwnership } from "./workspace-ownership.ts";
@@ -977,16 +977,18 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
 				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 				// 全局命令在每个目标库内单独取锁，不跨项目持有发起窗口的工作区锁。
-				const lease = mode === "dedup-all" ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
+				const global = mode === "dedup-all" || mode === "optimize-all";
+				const lease = global ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
 				try {
 					await ownership.checkIdentity();
 					if (activeController.isCheckpointPending() || !context.isIdle()) throw new Error("检查点仍在结算");
-					if (mode === "dedup-all") {
+					if (global) {
 						const sessions = await prospectiveCanonicalPath(sessionsRoot);
 						if (isWithin(ownership.workspace, sessions) || isWithin(sessions, ownership.workspace)) {
 							throw new Error("会话目录与工作区重叠");
 						}
-						return await deduplicateSessions(sessionsRoot, action === "collect",
+						const run = mode === "optimize-all" ? optimizeSessions : deduplicateSessions;
+						return await run(sessionsRoot, action === "collect",
 							(root) => root !== originRoot || (!activeController.history().locked && !activeController.isCheckpointPending() && context.isIdle()),
 							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; });
 					}

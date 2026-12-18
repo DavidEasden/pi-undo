@@ -321,7 +321,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		});
 	}
 
-	protected override async dedupDirectories(directory: string) { return [join(directory, "blobs")]; }
+	protected override async objectDirectories(directory: string) { return [join(directory, "blobs")]; }
 
 	// 该后端没有私有 Git 库，即使出现同名目录也不能按 Git 规则清理。
 	protected override async markTemporary(): Promise<void> { checkOperation(); }

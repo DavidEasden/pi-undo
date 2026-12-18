@@ -6,7 +6,7 @@ import { gzip, gunzip } from "node:zlib";
 import { fsyncDirectory, stageJsonReplacement, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import type { SnapshotManifest } from "./model.ts";
-import { checkOperation } from "./operation-context.ts";
+import { checkOperation, reportOperationProgress } from "./operation-context.ts";
 import { checkDirectory, regularFile, recheckFile } from "./storage-maintenance.ts";
 
 const zip = promisify(gzip), unzip = promisify(gunzip);
@@ -117,14 +117,17 @@ export async function encodeManifest(directory: string, manifest: SnapshotManife
 }
 
 /** 按清单原子迁移；只替换已逐项核对逻辑内容且依赖已刷盘的文件。中断后可从剩余旧清单继续。 */
-export async function compactManifest(path: string, validate: (value: unknown) => SnapshotManifest | undefined, preview?: Set<string>) {
+export async function compactManifest(path: string,
+	validate: ((value: unknown) => SnapshotManifest | undefined) | { readonly verifiedDigest: string }, preview?: Set<string>) {
 	const stat = await regularFile(path);
-	if (stat.nlink !== 1n || stat.size < BigInt(MIN_PROOF_BYTES)) return;
+	const verified = typeof validate !== "function";
+	if (stat.nlink !== 1n || (!verified && stat.size < BigInt(MIN_PROOF_BYTES))) return;
 	const directory = dirname(dirname(path));
 	const original = await readFile(path);
+	if (verified && checksum(original) !== validate.verifiedDigest) throw new Error("核验后清单已变化");
 	const value = JSON.parse(original.toString("utf8"));
 	if (value?.format === FORMAT) return;
-	const manifest = validate(value);
+	const manifest = verified ? value as SnapshotManifest : validate(value);
 	if (!manifest) return;
 	const encoded = await encodeManifest(directory, manifest, preview);
 	if (!encoded.stamps) return;
@@ -147,4 +150,18 @@ export async function compactManifest(path: string, validate: (value: unknown) =
 		await fsyncDirectory(staging);
 	}
 	return original.length - encoded.bytes.length - encoded.additionalBytes;
+}
+
+/** 整库核验后只保留旧清单的摘要。重新读到的字节完全相同时，才复用锁内的逻辑校验结果。 */
+export async function compactVerifiedManifests(originals: ReadonlyMap<string, string>, execute: boolean) {
+	const preview = execute ? undefined : new Set<string>();
+	let count = 0, saved = 0, index = 0;
+	for (const [path, digest] of originals) {
+		checkOperation();
+		reportOperationProgress((execute ? "压缩清单 " : "预估清单 ") + (++index) + "/" + originals.size);
+		await checkDirectory(dirname(path));
+		const delta = await compactManifest(path, { verifiedDigest: digest }, preview);
+		if (delta !== undefined) { count++; saved += delta; }
+	}
+	return { count, saved };
 }

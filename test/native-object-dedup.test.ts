@@ -7,7 +7,7 @@ import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import * as processes from "../src/git-runner.ts";
-import { deduplicateSessions } from "../src/global-history-dedup.ts";
+import { deduplicateSessions, optimizeSessions } from "../src/global-history-dedup.ts";
 import { JournalStore } from "../src/journal.ts";
 import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { NativeObjectDedup } from "../src/native-object-dedup.ts";
@@ -73,7 +73,9 @@ it("一次命令覆盖同一配置的两个后端和多个会话目录；普通�
 		await h.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("旧值");
 		const share = mockSharing();
-		for (const args of ["--all", "--all --dry-run", "--temp --all", "--compact --all", "--dedup --all --all", "--all --dedup --invalid"]) {
+		for (const args of ["--all", "--all --dry-run", "--temp --all", "--compact --all", "--dedup --all --all", "--all --dedup --invalid",
+			"--optimize", "--optimize --dry-run", "--all --optimize --temp", "--optimize --all --dedup", "--optimize --all --all",
+			"--optimize --all --optimize", "--optimize --all --dry-run --dry-run", "--optimize --all --invalid"]) {
 			await h.session.prompt("/undo-gc " + args);
 			expect(h.notices.at(-1)?.text).toContain("用法");
 		}
@@ -121,11 +123,18 @@ it("逐库跳过繁忙、待恢复、损坏、空库和重定向；健康库仍�
 		await mkdir(join(valid.stores, "0".repeat(64)));
 		await mkdir(join(sessionDir, "custom", ".pi-undo", "stores", "0".repeat(64)), { recursive: true });
 		const share = mockSharing();
-		const report = await deduplicateSessions(sessionDir, true, () => true);
-		expect(report).toContain("已检查 1/6 个快照库");
-		expect(report).toContain("繁忙 1，待恢复 1，空库 1，核验或处理失败 2");
-		expect(report).toContain("另有 1 个目录无法核验");
-		expect(share.mock.calls.map(([root]) => root)).toEqual([valid.stores]);
+		for (const run of [deduplicateSessions, optimizeSessions]) {
+			share.mockClear();
+			const report = await run(sessionDir, true, () => true);
+			expect(report).toContain("已检查 1/6 个快照库");
+			expect(report).toContain("繁忙 1，待恢复 1，空库 1，核验或处理失败 2");
+			expect(report).toContain("另有 1 个目录无法核验");
+			expect(share.mock.calls.map(([root]) => root)).toEqual([valid.stores]);
+			if (run === optimizeSessions) {
+				expect(report).toContain("减少 0 B");
+				expect(report).toContain("APFS 已共享 1 个对象，逻辑大小 1.0 KiB");
+			}
+		}
 		expect((await journal.load("pending")).state.phase).toBe("PREPARED");
 	} finally {
 		await lease.release();
@@ -177,7 +186,9 @@ it("全局取消会归还锁且不启动下一库，助手未确认退出不作�
 });
 
 describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => {
-	it.for(["git", "files"])("%s 一次全局预演及执行覆盖三个库，原项目消失后仍可处理，重跑不重复替换", async (backend, ctx) => {
+	it.for(["git", "files"].flatMap((backend) => [
+		{ backend, mode: "去重", run: deduplicateSessions }, { backend, mode: "优化", run: optimizeSessions },
+	]))("$backend 全局$mode 预演及执行覆盖三个库，原项目消失后仍可处理，重跑不重复替换", async ({ backend, run }, ctx) => {
 		const { sessionDir } = await createTempRoot();
 		if (!await supported(sessionDir)) return ctx.skip();
 		const data = randomBytes(256 * 1024);
@@ -187,13 +198,15 @@ describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => 
 			await rm(c.topology.workspaceIdentity, { recursive: true });
 			const inodes = () => Promise.all([a, b, c].map(async (p) => (await lstat(p.path)).ino));
 			const before = await inodes();
-			expect(await deduplicateSessions(sessionDir, false, () => true)).toContain("已检查 3/3 个快照库 · 预计可共享 2 个对象");
+			const preview = await run(sessionDir, false, () => true);
+			expect(preview).toContain("已检查 3/3 个快照库");
+			expect(preview).toContain("预计可共享 2 个对象");
 			expect(await inodes()).toEqual(before);
-			expect(await deduplicateSessions(sessionDir, true, () => true)).toContain("已共享 2 个对象");
+			expect(await run(sessionDir, true, () => true)).toContain("已共享 2 个对象");
 			const after = await inodes();
 			expect(after.filter((ino, i) => ino !== before[i])).toHaveLength(2);
 			expect(new Set(after).size).toBe(3);
-			expect(await deduplicateSessions(sessionDir, true, () => true)).toContain("已共享 0 个对象");
+			expect(await run(sessionDir, true, () => true)).toContain("已共享 0 个对象");
 			expect(await inodes()).toEqual(after);
 			await expect(lstat(c.topology.workspaceIdentity)).rejects.toMatchObject({ code: "ENOENT" });
 			await Promise.all([a.verify(), b.verify(), c.verify()]);

@@ -17,7 +17,7 @@ import {
 import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
 import { GitObjectCompactor } from "./git-object-compactor.ts";
 import { ignoredScanRoots, scanIgnoredDirectories } from "./ignored-directory-scan.ts";
-import { compactManifest, decodeManifest, encodeManifest, PROOF_DIRECTORY, verifyProofStamps, type ProofStamp } from "./manifest-storage.ts";
+import { compactManifest, compactVerifiedManifests, decodeManifest, encodeManifest, MIN_PROOF_BYTES, PROOF_DIRECTORY, verifyProofStamps, type ProofStamp } from "./manifest-storage.ts";
 import { allowsNativeMountFastPaths } from "./native-capabilities.ts";
 import { GIT_DEPENDENCY_IGNORE_POLICY, isDependencyBoundary } from "./model.ts";
 import type {
@@ -30,12 +30,12 @@ import type {
 } from "./model.ts";
 import type { NativeMetadataEntry, NativeMetadataPort } from "./native-metadata.ts";
 import { NativeMetadataInspector } from "./native-metadata.ts";
-import { IDLE_MIN_BYTES, NativeObjectDedup, type DedupResult } from "./native-object-dedup.ts";
+import { IDLE_MIN_BYTES, NativeObjectDedup } from "./native-object-dedup.ts";
 import { allCompleted, checkOperation, configuredTimeout, OperationError, operationProcessOptions, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath, sortedPathOverlaps } from "./path-safety.ts";
 import { RootDiscovery, type RootDiscoveryReason, type RootTopology } from "./root-discovery.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock } from "./workspace-lock.ts";
-import { bytes, checkDirectory, directoryNames, regularFile, StorageSweep, type StorageMode } from "./storage-maintenance.ts";
+import { bytes, checkDirectory, directoryNames, measureStorage, regularFile, StorageSweep, type GlobalStorageMode, type StorageMode } from "./storage-maintenance.ts";
 
 const SCHEMA_VERSION = 1;
 const COMPLETE_COVERAGE = "complete";
@@ -87,6 +87,11 @@ interface StoreGcRecord {
 	readonly schemaVersion: 1;
 	readonly lastUsedAt: number;
 	readonly cleanupPending?: boolean;
+}
+
+interface ObjectInspection {
+	readonly proofs: Set<string>;
+	readonly originals?: Map<string, string>;
 }
 
 interface ValidatedManifestDigest {
@@ -1046,7 +1051,7 @@ export class SnapshotStore {
 		return assertManifest(value);
 	}
 
-	private async loadManifestFromPath(id: ManifestId, manifestPath: string, immutable = true, proofs?: Set<string>): Promise<SnapshotManifest> {
+	private async loadManifestFromPath(id: ManifestId, manifestPath: string, immutable = true, inspection?: ObjectInspection): Promise<SnapshotManifest> {
 		try {
 			const bytes = await readFile(manifestPath);
 			const digest = checksum(bytes);
@@ -1070,7 +1075,10 @@ export class SnapshotStore {
 				}
 			}
 			this.rememberManifestDigest(id, entry);
-			if (proofs) for (const stamp of entry.stamps ?? []) proofs.add(stamp.id);
+			if (inspection) {
+				if (entry.stamps) for (const stamp of entry.stamps) inspection.proofs.add(stamp.id);
+				else if (bytes.length >= MIN_PROOF_BYTES) inspection.originals?.set(manifestPath, digest);
+			}
 			return manifest;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError) {
@@ -1533,7 +1541,7 @@ export class SnapshotStore {
 				if (!index) continue;
 				const { trees, proofs } = index;
 				if (mode === "dedup") {
-					for (const db of await this.dedupDirectories(directory, trees.keys())) targets.set(db, undefined);
+					for (const db of await this.objectDirectories(directory, trees.keys())) targets.set(db, undefined);
 					continue;
 				}
 				await this.markOrphans(directory, workspace, trees, sweep);
@@ -1550,23 +1558,23 @@ export class SnapshotStore {
 		}, { deadlineMs, label: "快照存储锁" });
 	}
 
-	private async readObjectManifest(directory: string, file: string, proofs?: Set<string>) {
+	private async readObjectManifest(directory: string, file: string, inspection?: ObjectInspection) {
 		if (!/^[a-f0-9]{64}\.json$/.test(file)) throw new Error("存在未完成或未知快照清单");
 		const path = join(directory, "manifests", file);
 		await regularFile(path);
-		const manifest = await this.loadManifestFromPath(file.slice(0, -5) as ManifestId, path, false, proofs);
+		const manifest = await this.loadManifestFromPath(file.slice(0, -5) as ManifestId, path, false, inspection);
 		if (basename(this.storeDirectory(manifest)) !== basename(directory)) throw new Error("快照清单与目录不匹配");
 		return manifest;
 	}
 
 	// 不保留展开后的清单：几千份重复路径可能占用数十 GiB，回收只需 ID 和树。
-	private async inspectObjectStore(directory: string, workspace: string, entries: string[], hasPins: boolean) {
+	private async inspectObjectStore(directory: string, workspace: string, entries: string[], hasPins: boolean, originals?: Map<string, string>) {
 		const manifests = new Set<ManifestId>(), proofs = new Set<string>();
 		const trees = new Map<string, Set<string>>();
 		for (const [index, file] of entries.entries()) {
 			checkOperation();
 			reportOperationProgress("核对清单 " + (index + 1) + "/" + entries.length);
-			const manifest = await this.readObjectManifest(directory, file, proofs);
+			const manifest = await this.readObjectManifest(directory, file, { proofs, originals });
 			if (manifest.workspaceIdentity !== workspace) return;
 			manifests.add(manifest.manifestId);
 			for (const root of manifest.roots) {
@@ -1591,15 +1599,14 @@ export class SnapshotStore {
 	}
 
 	/** 首份清单只用来选锁。与空闲维护一样先独占工作区再锁后端，锁内重读，不打开或重建原项目。 */
-	async deduplicateHistoryStore(name: string, execute: boolean, ready: () => Promise<boolean>):
-		Promise<DedupResult | "empty" | "unsupported" | "pending"> {
+	async maintainHistoryStore(name: string, mode: GlobalStorageMode, execute: boolean, ready: () => Promise<boolean>) {
 		if (!/^[a-f0-9]{64}$/.test(name)) throw new Error("快照库名无效");
 		const directory = join(this.storesRoot, name);
 		const manifests = join(directory, "manifests");
 		if (!(await directoryNames(directory)).includes("manifests")) return "empty";
 		const [first] = await directoryNames(manifests);
 		if (!first) return "empty";
-		if (!await this.dedup.available(this.storesRoot)) return "unsupported";
+		if (mode === "dedup-all" && !await this.dedup.available(this.storesRoot)) return "unsupported";
 		const { workspaceIdentity: workspace } = await this.readObjectManifest(directory, first);
 		if (!isAbsolute(workspace) || resolve(workspace) !== workspace || workspace.includes("\0") ||
 			isWithin(workspace, this.storesRoot) || isWithin(this.storesRoot, workspace)) throw new Error("工作区身份无效");
@@ -1607,23 +1614,45 @@ export class SnapshotStore {
 		return this.lock.withLock(workspace, () => this.lock.withLock("snapshot-store:" + this.storesRoot, async () => {
 			const files = await directoryNames(directory);
 			if (!await ready()) return "pending";
-			const index = await this.inspectObjectStore(directory, workspace, await directoryNames(manifests), files.includes("pins"));
+			const plan = mode === "optimize-all" ? { originals: new Map<string, string>(), sweep: new StorageSweep() } : undefined;
+			const index = await this.inspectObjectStore(directory, workspace, await directoryNames(manifests), files.includes("pins"), plan?.originals);
 			if (!index) throw new Error("快照库归属已变化");
 			const targets = new Map<string, undefined>();
-			for (const db of await this.dedupDirectories(directory, index.trees.keys())) {
+			for (const db of await this.objectDirectories(directory, index.trees.keys(), plan?.sweep)) {
 				await checkDirectory(db);
 				targets.set(db, undefined);
 			}
-			return await this.dedup.share(this.storesRoot, targets, execute) ?? "unsupported";
+			if (!plan) {
+				const shared = await this.dedup.share(this.storesRoot, targets, execute);
+				return shared ? { shared } : "unsupported";
+			}
+
+			reportOperationProgress("统计快照库");
+			const { total: before } = await measureStorage(directory);
+			const compact = await compactVerifiedManifests(plan.originals, execute);
+			checkOperation();
+			const temporary = plan.sweep.gitTemporary;
+			if (execute && temporary.count) {
+				reportOperationProgress("清理 Git 临时文件");
+				await plan.sweep.finish(true);
+			}
+			const shared = await this.dedup.share(this.storesRoot, targets, execute);
+			return { shared, optimization: { before, compact, temporary } };
 		}, { deadlineMs, label: "快照存储锁" }), { deadlineMs, label: "工作区事务锁" }, true);
 	}
 
-	protected async dedupDirectories(directory: string, roots: Iterable<string>) {
+	protected async objectDirectories(directory: string, roots: Iterable<string>, temporary?: StorageSweep) {
 		const targets = [];
 		for (const root of roots) {
 			const git = join(directory, "roots", root, "git");
 			await this.assertNoAlternates(git);
-			targets.push(join(git, "objects"));
+			const objects = join(git, "objects");
+			// 只有清单证明归属的 Git 根能进入临时文件扫描；不传可达集，绝不回收正式对象。
+			if (temporary) {
+				reportOperationProgress("检查 Git 临时文件");
+				await temporary.gitObjects(objects, this.clock());
+			}
+			targets.push(objects);
 		}
 		return targets;
 	}

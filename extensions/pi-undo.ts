@@ -467,20 +467,20 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				await runStorage("usage", context);
 			},
 		});
+		const storageModes = new Map<string, StorageCommandMode>([
+			["", "objects"], ["--compact", "compact"], ["--temp", "temp"], ["--dedup", "dedup"],
+			["--all --dedup", "dedup-all"], ["--all --optimize", "optimize-all"],
+		]);
 		pi.registerCommand("undo-gc", {
-			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup 去重（加 --all 处理全部会话），--dry-run 只预估",
+			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all 优化全部会话，--dry-run 只预估",
 			handler: async (args, context) => {
 				const argsList = args.trim().split(/\s+/).filter(Boolean);
 				const flags = new Set(argsList);
 				const preview = flags.delete("--dry-run");
-				const all = flags.delete("--all");
-				if (flags.size + Number(preview) + Number(all) !== argsList.length || flags.size > 1 ||
-					(all && !flags.has("--dedup")) ||
-					(flags.size && !flags.has("--compact") && !flags.has("--temp") && !flags.has("--dedup"))) {
-					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all]] [--dry-run]", "warning"); return;
+				const mode = storageModes.get([...flags].sort().join(" "));
+				if (!mode || flags.size + Number(preview) !== argsList.length) {
+					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all] [--dry-run]", "warning"); return;
 				}
-				const mode = all ? "dedup-all" : flags.has("--compact") ? "compact" : flags.has("--temp") ? "temp"
-					: flags.has("--dedup") ? "dedup" : "objects";
 				await runStorage(preview ? "preview" : "collect", context, mode);
 			},
 		});

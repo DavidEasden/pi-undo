@@ -56,6 +56,7 @@ Use `/diff` to inspect the latest round, `/undo` to revert it and `/redo` to bri
 | `/undo-gc --temp [--dry-run]` | Check only stale temporary files in the current private Git stores. |
 | `/undo-gc --dedup [--dry-run]` | Share identical objects on local APFS for the current workspace and backend. |
 | `/undo-gc --dedup --all [--dry-run]` | Deduplicate both backends across all standard session directories in this Pi profile. |
+| `/undo-gc --optimize --all [--dry-run]` | Compact old manifests, remove stale private Git temporary files and deduplicate where supported across the same stores. |
 
 Pi's native `/tree` still works. Each window records only the files it has receipts for. When a merge cannot be proven, the default `write_conflict` result leaves files and conversation untouched.
 
@@ -82,7 +83,9 @@ Both backends now compress and share large lists of ignored paths within each st
 
 On local APFS, idle maintenance can share the physical blocks of identical loose Git objects or filesystem blobs across stores. Each copy remains independent. Git packs are not rewritten. Unsupported systems skip sharing. The report shows logical bytes, not guaranteed reclaimed space; `/undo-storage` may stay unchanged.
 
-**Deduplicate existing history in one pass:** run `/undo-gc --dedup --all` from one Pi window. Add `--dry-run` to preview. This checks both backends under `<agentDir>/sessions/--*--/.pi-undo/` without opening projects or editing conversations. Busy, pending or invalid stores are skipped and counted. You can cancel with `/undo-cancel` and rerun safely. Custom session locations and `--no-session` stores are not scanned; use `/undo-gc --dedup` there.
+**Optimize existing history in one pass:** run `/undo-gc --optimize --all --dry-run` in one window to preview without changing history. Back up important sessions and upgrade all windows before running `/undo-gc --optimize --all`. The report shows the change in logical size of successfully checked stores. APFS sharing is reported separately and is not added to this reduction. Without APFS or the native helper, compaction and stale Git temporary file cleanup still work. For deduplication alone, use `/undo-gc --dedup --all`.
+
+Both global commands check Git and filesystem stores under `<agentDir>/sessions/--*--/.pi-undo/` without opening projects or editing conversations. They skip busy, pending or invalid stores and do not remove snapshots, orphaned objects or caches. Cancel with `/undo-cancel` and rerun to continue. For custom session locations and `--no-session` stores, use the individual workspace commands instead.
 
 History has no size cap. Idle maintenance can remove private Git temporary files at least seven days old, not ordinary snapshots. Manual cleanup is optional; preview it with `/undo-gc --dry-run`. It preserves published manifests, referenced objects, transactions, recovery backups and completed Git packs.
 

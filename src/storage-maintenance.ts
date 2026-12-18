@@ -6,7 +6,8 @@ import { checkOperation } from "./operation-context.ts";
 
 export type StorageAction = "usage" | "preview" | "collect";
 export type StorageMode = "objects" | "compact" | "temp" | "dedup";
-export type StorageCommandMode = StorageMode | "dedup-all";
+export type GlobalStorageMode = "dedup-all" | "optimize-all";
+export type StorageCommandMode = StorageMode | GlobalStorageMode;
 
 const GIT_TEMP_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 
@@ -35,7 +36,7 @@ export function bytes(value: number) {
 }
 
 /** 统计表观大小。目录别名只允许出现在私有根以上，根以下的链接一律跳过。 */
-export async function storageUsage(root: string): Promise<string> {
+export async function measureStorage(root: string) {
 	const sizes = { snapshots: 0, cache: 0, transactions: 0, backups: 0, other: 0 };
 	let total = 0, skipped = 0;
 	const directories = [root];
@@ -56,6 +57,11 @@ export async function storageUsage(root: string): Promise<string> {
 			total += stat.size;
 		}
 	}
+	return { sizes, total, skipped };
+}
+
+export async function storageUsage(root: string): Promise<string> {
+	const { sizes, total, skipped } = await measureStorage(root);
 	const detail = (Object.keys(categories) as Category[]).map((k) => categories[k] + " " + bytes(sizes[k]));
 	return ["当前会话目录合计 " + bytes(total), ...detail, "跳过 " + skipped + " 项"].join(" · ");
 }
@@ -90,6 +96,8 @@ export class StorageSweep {
 	private size = 0;
 	private temporary = 0;
 	private temporaryBytes = 0;
+
+	get gitTemporary() { return { count: this.temporary, size: this.temporaryBytes }; }
 
 	async consider(path: string) {
 		checkOperation();
