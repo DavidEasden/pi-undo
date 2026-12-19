@@ -7,9 +7,14 @@ import { dirname, join, resolve } from "node:path";
 
 import { writeJsonAtomic } from "./atomic-fs.ts";
 import {
+	DURABLE_CACHE_BYTES, DURABLE_CACHE_INDEX_FILE, DURABLE_CACHE_LIMIT,
+	DURABLE_CACHE_PAYLOAD_BYTES, parseDurableCacheIndex, type DurableCacheIndex, type DurableCacheIndexEntry,
+} from "./durable-cache.ts";
+import {
 	createDurablePack,
 	hasDurablePack,
 	loadDurablePack,
+	PACK_FILE,
 	publishCachedDurablePack,
 	publishResidentDurablePack,
 	removeDurablePack,
@@ -58,8 +63,6 @@ const PREPARED_PLAN_CACHE_LIMIT = 2;
 const PREPARED_PLAN_PATH_LIMIT = 8_192;
 const SOURCE_PROOF_PATH_CACHE_LIMIT = 65_536;
 const SOURCE_PROOF_MAX_AGE_MS = 10_000;
-const DURABLE_CACHE_INDEX_LIMIT = 16;
-const DURABLE_CACHE_INDEX_FILE = "index.json";
 const DURABLE_PACK_MEMORY_MAX_BYTES = 8 * 1024 * 1024;
 const RESTORE_FILE_BATCH_MAX_ENTRIES = 1_024;
 const RESTORE_FILE_BATCH_MAX_BYTES = 64 * 1024 * 1024;
@@ -150,19 +153,6 @@ interface PendingSourceProof {
 	readonly key: string;
 	readonly currentPaths: ReadonlyMap<string, OwnedPath>;
 	readonly createdAt: number;
-}
-
-interface DurableCacheIndexEntry {
-	readonly currentManifestId: ManifestId;
-	readonly targetManifestId: ManifestId;
-	readonly scopePaths: readonly string[];
-	readonly planDigest: string;
-	readonly packChecksum: string;
-}
-
-interface DurableCacheIndex {
-	readonly schemaVersion: 1;
-	entries: DurableCacheIndexEntry[];
 }
 
 interface CachedDurablePack {
@@ -463,6 +453,12 @@ export class RestoreEngine {
 		// 让用户在此窗口触发 undo 时复用前序准备结果，而不是重新 listTree。
 		this.rememberPreparedPlan(plan, prepared.currentPaths, prepared.targetPaths);
 		if (!await this.canUseNativeFilePlan(plan, prepared.currentPaths, prepared.targetPaths)) return;
+		// 只限制后台预热。超预算时不读取两套 blob，也不影响真正撤销时的事务包或 WAL。
+		let payload = 0;
+		for (const path of [...plan.deletePaths, ...plan.writePaths]) {
+			payload += (prepared.currentPaths.get(path)?.entry.size ?? 0) + (prepared.targetPaths.get(path)?.entry.size ?? 0);
+			if (payload > DURABLE_CACHE_PAYLOAD_BYTES) return;
+		}
 		const cacheRoot = await this.store.durableCacheDirectory();
 		const cacheOpId = `cache-${plan.planDigest}`;
 		const cacheJournal = new MutationJournal(
@@ -722,10 +718,19 @@ export class RestoreEngine {
 	}
 
 	private async evictPersistedDurablePacks(keepPlanDigest: string): Promise<void> {
-		while (this.durableIndex !== undefined && this.durableIndex.entries.length > DURABLE_CACHE_INDEX_LIMIT) {
-			const oldest = this.durableIndex.entries.find((entry) => entry.planDigest !== keepPlanDigest);
-			if (oldest === undefined) break;
-			await this.dropPersistedDurablePack(oldest.planDigest);
+		if (!this.durableIndex) return;
+		const root = await this.store.durableCacheDirectory();
+		let total = 0, count = 0;
+		// 新包位于末尾。按实际落盘大小计入头部，读取失败时保守地淘汰旧提示。
+		for (const { planDigest } of [...this.durableIndex.entries].reverse()) {
+			const stat = await lstat(join(root, planDigest, PACK_FILE)).catch(() => undefined);
+			if (planDigest !== keepPlanDigest && (!stat?.isFile() || count >= DURABLE_CACHE_LIMIT ||
+				total + stat.size > DURABLE_CACHE_BYTES)) {
+				await this.dropPersistedDurablePack(planDigest);
+				continue;
+			}
+			count++;
+			total += stat?.size ?? DURABLE_CACHE_BYTES;
 		}
 	}
 
@@ -744,7 +749,10 @@ export class RestoreEngine {
 		])];
 		await Promise.all(manifests.map((manifestId) => this.store.unpin(manifestId, pinReason).catch(() => {})));
 		try {
-			await rm(join(await this.store.durableCacheDirectory(), planDigest), { recursive: true, force: true });
+			const directory = join(await this.store.durableCacheDirectory(), planDigest);
+			if (await realpath(directory) !== resolve(directory)) return;
+			await rm(join(directory, PACK_FILE), { force: true });
+			await rmdir(directory);
 		} catch {
 			// 淘汰失败只影响缓存占用，不影响当前 restore 正确性。
 		}
@@ -2649,36 +2657,6 @@ function durablePairKey(
 
 function isDigest(value: unknown): value is string {
 	return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-}
-
-function parseDurableCacheIndex(value: unknown): DurableCacheIndex {
-	if (!isRecord(value) || value.schemaVersion !== 1 || !Array.isArray(value.entries)) {
-		throw new Error("durable cache index 无效");
-	}
-	const entries: DurableCacheIndexEntry[] = [];
-	for (const entry of value.entries) {
-		if (
-			!isRecord(entry) ||
-			!isDigest(entry.currentManifestId) ||
-			!isDigest(entry.targetManifestId) ||
-			!isDigest(entry.planDigest) ||
-			!isDigest(entry.packChecksum) ||
-			!Array.isArray(entry.scopePaths) ||
-			entry.scopePaths.some((path) => typeof path !== "string")
-		) continue;
-		entries.push({
-			currentManifestId: entry.currentManifestId as ManifestId,
-			targetManifestId: entry.targetManifestId as ManifestId,
-			scopePaths: entry.scopePaths.filter((path): path is string => typeof path === "string"),
-			planDigest: entry.planDigest,
-			packChecksum: entry.packChecksum,
-		});
-	}
-	return { schemaVersion: 1, entries };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function hasErrorCode(error: unknown, code: string): error is NodeJS.ErrnoException {

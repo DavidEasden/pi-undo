@@ -30,12 +30,14 @@ export class SlimReferences {
 	readonly protected = new Set<string>();
 	readonly legacy = new Set<string>();
 	private readonly owners = new Map<string, string>();
+	private readonly workspaces = new Map<string, string>();
 	private readonly directories = new Map<string, string>();
 	private readonly starts = new Set<string>();
 	private readonly files = new Map<string, string>();
 
 	/** 失效库整库回收只核对引用来源，不按可投影路径认领或精简检查点。 */
-	constructor(private readonly onRecord?: (root: string, workspace: string | undefined, ids: string[]) => void) {}
+	constructor(private readonly onRecord?: (root: string, workspace: string | undefined, ids: string[]) => void,
+		readonly baseline = false) {}
 
 	private async stamp(path: string) {
 		const s = await regularFile(path);
@@ -99,13 +101,17 @@ export class SlimReferences {
 						if (start === cp.beforeManifestId) starts.delete(cp.startEntryId);
 						for (const key of [cp.beforeManifestId, cp.afterManifestId]) {
 							if (!cp.writeScope) this.legacy.add(key);
-							if (!trusted || !cp.writeScope || cp.sessionIdentity.headerChecksum !== header || resolve(cp.sessionIdentity.path) !== file ||
+							// 旧记录不授予文件写入权；只在另行核对原文件的模式中认领其范围，且起点必须吻合。
+							if (!trusted || (!cp.writeScope && (!this.baseline || start !== cp.beforeManifestId)) ||
+								(this.baseline && (!workspace || (this.workspaces.has(key) && this.workspaces.get(key) !== workspace))) ||
+								cp.sessionIdentity.headerChecksum !== header || resolve(cp.sessionIdentity.path) !== file ||
 								(this.owners.has(key) && this.owners.get(key) !== owner) ||
 								paths.length > 8192 || paths.includes(".") || (paths.length && cp.beforeManifestId === cp.afterManifestId)) {
 								this.protected.add(key);
 								continue;
 							}
 							this.owners.set(key, owner);
+							if (this.baseline) this.workspaces.set(key, workspace!);
 							const scope = this.paths.get(key) ?? new Set<string>();
 							for (const path of paths) scope.add(path);
 							this.paths.set(key, scope);
@@ -228,7 +234,8 @@ export class SlimReferences {
 
 	scope(m: SnapshotManifest, root: string) {
 		if (m.coverage !== "complete" || m.roots.length !== 1 || m.roots[0]?.state !== "active" ||
-			this.protected.has(m.manifestId) || this.owners.get(m.manifestId) !== root) return;
+			this.protected.has(m.manifestId) || this.owners.get(m.manifestId) !== root ||
+			(this.baseline && this.workspaces.get(m.manifestId) !== m.workspaceIdentity)) return;
 		return this.paths.get(m.manifestId);
 	}
 }

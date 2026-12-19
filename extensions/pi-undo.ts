@@ -473,10 +473,11 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		const storageModes = new Map<string, StorageCommandMode>([
 			["", "objects"], ["--compact", "compact"], ["--temp", "temp"], ["--dedup", "dedup"],
 			["--all --dedup", "dedup-all"], ["--all --optimize", "optimize-all"],
+			["--all --cache", "cache-all"], ["--all --baseline", "baseline-all"],
 			["--all --orphaned", "orphaned-all"], ["--all --slim", "slim-all"], ["--all --repack", "repack-all"], ["--all --deep --optimize", "deep-all"],
 		]);
 		pi.registerCommand("undo-gc", {
-			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all [--deep] 优化全部会话，--slim --all 精简 Git 历史，--orphaned --all 预演失效工作区回收，--repack --all 仅重打包，--dry-run 预演，--details 显示重打包明细",
+			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all [--deep] 优化全部会话，--slim --all 精简 Git 历史，--baseline --all 核对原文件并精简未变副本，--cache --all 回收预制恢复包，--orphaned --all 预演失效工作区回收，--repack --all 仅重打包，--dry-run 预演，--details 显示重打包明细",
 			handler: async (args, context) => {
 				const argsList = args.trim().split(/\s+/).filter(Boolean);
 				const confirm = argsList.indexOf("--confirm");
@@ -488,11 +489,11 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				const preview = flags.delete("--dry-run");
 				const details = flags.delete("--details");
 				const mode = storageModes.get([...flags].sort().join(" "));
-				const repack = mode === "deep-all" || mode === "repack-all" || mode === "slim-all";
-				if (!mode || flags.size + Number(preview) + Number(details) !== argsList.length || (details && !repack) ||
+				const repack = mode === "deep-all" || mode === "repack-all" || mode === "slim-all" || mode === "baseline-all";
+				if (!mode || flags.size + Number(preview) + Number(details) !== argsList.length || (details && !repack && mode !== "cache-all") ||
 					(confirmation !== undefined && (mode !== "orphaned-all" || preview || !/^[a-f0-9]{16}$/.test(confirmation))) ||
 					(memory !== undefined && (!repack || !/^[1-9]\d*$/.test(value!) || memory < 128 || memory > 4096))) {
-					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all [--deep] | --repack --all | --slim --all | --orphaned --all [--confirm 确认码]] [--dry-run]；仅深度优化、精简或重打包可加 --details 和 --memory 128～4096", "warning"); return;
+					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all [--deep] | --repack --all | --slim --all | --baseline --all | --cache --all | --orphaned --all [--confirm 确认码]] [--dry-run]；深度优化、精简或重打包可加 --details 和 --memory 128～4096，缓存可加 --details", "warning"); return;
 				}
 				await runStorage(preview || (mode === "orphaned-all" && !confirmation) ? "preview" : "collect", context, mode, memory, details, confirmation);
 			},

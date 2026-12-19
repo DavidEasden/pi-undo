@@ -51,7 +51,7 @@ async function optionalNames(path: string) {
 	return await stat(path) ? directoryNames(path) : [];
 }
 
-async function activeStores(registry: string) {
+export async function activeStores(registry: string) {
 	const active = new Set<string>();
 	for (const name of await optionalNames(registry)) {
 		if (!/^sessions-[a-f0-9]{64}\.json$/.test(name)) continue;

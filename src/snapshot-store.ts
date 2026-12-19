@@ -14,13 +14,14 @@ import {
 	sameWorkspaceSnapshot,
 	topologyFingerprint,
 } from "./encoding.ts";
+import { collectDurableCache } from "./durable-cache.ts";
 import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
 import { LARGE_BLOB } from "./git-object-analysis.ts";
 import { GitObjectCompactor } from "./git-object-compactor.ts";
 import { repackPending } from "./git-repack-transaction.ts";
 import { addRepackStats, repackGit, repackStats, type RootReport } from "./git-repack.ts";
 import { transferBlobs } from "./observation-blobs.ts";
-import { pathManifest, projectTree, publishTrees, treeObjectClosure } from "./path-snapshot.ts";
+import { projectTree, publishTrees, treeObjectClosure } from "./path-snapshot.ts";
 import type { SlimHistory } from "./slim-history.ts";
 import { stagedBlob } from "./native-git-delta.ts";
 import { ignoredScanRoots, scanIgnoredDirectories } from "./ignored-directory-scan.ts";
@@ -559,24 +560,50 @@ export class SnapshotStore {
 		const scratch = await this.observation;
 		if (!scratch?.manifestLocations.has(snapshot.manifestId)) return snapshot;
 		const source = await scratch.loadManifest(snapshot.manifestId, { immutable: true });
-		const root = source.roots[0]!;
-		const from = scratch.rootGitDirectory(scratch.storeDirectory(source), root);
-		await scratch.assertNoAlternates(from);
-		const entries = await scratch.readTreeEntries(from, root.treeId!);
-		if (root.objectClosure !== treeObjectClosure(root.treeId!, entries)) throw new Error("临时快照根树已变化");
-		const tree = projectTree(entries, scope);
-		if (!tree) throw new Error("文件范围与临时快照不相容");
-		const manifest = pathManifest(source, scope, tree, false);
+		if (source.coverage !== COMPLETE_COVERAGE) throw new Error("临时快照不是完整观察");
+		const paths = captureExclusions(source.workspaceIdentity, scope);
 		return this.withCaptureStoreLock(source.workspaceIdentity, async () => {
-			const directory = this.storeDirectory(source), git = this.rootGitDirectory(directory, root);
-			await this.ensurePrivateRepository(git);
-			await this.assertNoAlternates(git);
-			const objects = join(git, "objects");
-			await transferBlobs(join(from, "objects"), objects, tree.leaves.map(e => e.objectId));
-			await publishTrees(objects, tree);
-			const actual = await this.readTreeEntries(git, tree.treeId);
-			if (treeObjectClosure(tree.treeId, actual) !== manifest.roots[0]!.objectClosure) throw new Error("路径投影根树不一致");
-			await this.checkStoredObjects(git, tree.treeId, actual);
+			const directory = this.storeDirectory(source);
+			let selected = 0;
+			const roots: SnapshotRoot[] = [];
+			for (const root of source.roots) {
+				checkOperation();
+				// 每个叶子只属于最深的根。空根也保留身份和空树，不能把子仓库的文件写到父库。
+				const local = [...ownedArtifactExclusions(source.roots, root.relativeRoot, paths)];
+				selected += local.length;
+				const coverage = rootCoverageFromInclusions(local.length ? local : null);
+				const proof = ignoredPresentProof(coverage, []);
+				if (root.state !== "active") {
+					if (root.state !== "uninitialized" || local.length) throw new Error("临时快照根不可用");
+					roots.push({ ...root, coverage, ...proof });
+					continue;
+				}
+				const from = scratch.rootGitDirectory(scratch.storeDirectory(source), root);
+				let entries: CapturedTreeEntry[] = [];
+				if (local.length) {
+					await scratch.assertNoAlternates(from);
+					entries = await scratch.readTreeEntries(from, root.treeId!);
+					if (root.objectClosure !== treeObjectClosure(root.treeId!, entries)) throw new Error("临时快照根树已变化");
+				}
+				const tree = projectTree(entries, local);
+				if (!tree || local.some(p => sortedPathOverlaps(root.ignoredPresentPaths, p))) throw new Error("文件范围与临时快照不相容");
+				const git = this.rootGitDirectory(directory, root);
+				await this.ensurePrivateRepository(git);
+				await this.assertNoAlternates(git);
+				const objects = join(git, "objects");
+				await transferBlobs(join(from, "objects"), objects, tree.leaves.map(e => e.objectId));
+				await publishTrees(objects, tree);
+				const actual = await this.readTreeEntries(git, tree.treeId);
+				const objectClosure = treeObjectClosure(tree.treeId, tree.leaves);
+				if (treeObjectClosure(tree.treeId, actual) !== objectClosure) throw new Error("路径投影根树不一致");
+				await this.checkStoredObjects(git, tree.treeId, actual);
+				roots.push({ ...root, coverage, ...proof, treeId: tree.treeId, objectClosure });
+			}
+			if (selected !== paths.length) throw new Error("临时快照范围包含根目录");
+			const content = { schemaVersion: source.schemaVersion, workspaceIdentity: source.workspaceIdentity,
+				topologyFingerprint: source.topologyFingerprint, createdAt: source.createdAt, roots,
+				coverage: captureCoverage(source.workspaceIdentity, paths), ...(paths.length && { scopePaths: paths }) };
+			const manifest = assertManifest({ ...content, manifestId: checksum(canonicalJson(content)) });
 			await this.touchStore(directory);
 			const path = join(directory, "manifests", manifest.manifestId + MANIFEST_SUFFIX);
 			await writeContentAddressed(path, Buffer.from(canonicalJson(manifest)), 0o600);
@@ -593,13 +620,20 @@ export class SnapshotStore {
 		const scratch = await this.observation;
 		if (scratch?.manifestLocations.has(baseline.manifestId)) {
 			// 局部输入升级为全量观察时，轮前版本可能只存在于原持久库。
-			const ids = [...images.values()].flatMap(image => image && "blobId" in image ? [image.blobId] : []);
-			if (ids.length) {
-				const root = baseline.roots[0]!;
-				await this.withCaptureStoreLock(topology.workspaceIdentity, () => transferBlobs(
-					join(this.rootGitDirectory(this.storeDirectory(topology), root), "objects"),
-					join(scratch.rootGitDirectory(scratch.storeDirectory(topology), root), "objects"), ids));
-			}
+			const blobs = [...images].flatMap(([path, image]) => image && "blobId" in image ? [path] : []);
+			if (blobs.length) await this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
+				for (const root of baseline.roots) {
+					const paths = ownedArtifactExclusions(baseline.roots, root.relativeRoot, blobs);
+					if (!paths.size) continue;
+					const ids = [...paths].map(path => {
+						const image = images.get(root.relativeRoot === "." ? path : root.relativeRoot + "/" + path);
+						if (!image || !("blobId" in image)) throw new Error("缺少原始文件对象");
+						return image.blobId;
+					});
+					await transferBlobs(join(this.rootGitDirectory(this.storeDirectory(topology), root), "objects"),
+						join(scratch.rootGitDirectory(scratch.storeDirectory(topology), root), "objects"), ids);
+				}
+			});
 			return scratch.patchFileImages(topology, baseline, images);
 		}
 		if (!coversPaths(baseline, images.keys()) || baseline.workspaceIdentity !== topology.workspaceIdentity ||
@@ -1731,7 +1765,7 @@ export class SnapshotStore {
 		return entries.map(file => file.slice(0, -5));
 	}
 
-	/** 首份清单只用来选锁。与空闲维护一样先独占工作区再锁后端，锁内重读，不打开或重建原项目。 */
+	/** 首份清单只用来选锁。锁内重读清单；仅显式基线比对会只读打开原项目文件。 */
 	async maintainHistoryStore(name: string, mode: GlobalStorageMode | "resume", execute: boolean, ready: (workspace: string) => Promise<boolean>, memory = 512,
 		report?: RootReport, packPool?: Map<string, string>, slim?: SlimHistory) {
 		if (!/^[a-f0-9]{64}$/.test(name)) throw new Error("快照库名无效");
@@ -1745,18 +1779,49 @@ export class SnapshotStore {
 		if (!isAbsolute(workspace) || resolve(workspace) !== workspace || workspace.includes("\0") ||
 			isWithin(workspace, this.storesRoot) || isWithin(this.storesRoot, workspace)) throw new Error("工作区身份无效");
 		const deadlineMs = Date.now() + COMMAND_LOCK_WAIT_MS;
+		if (mode === "cache-all") {
+			const cache = join(this.storeRoot, "durable-cache");
+			const limit = { deadlineMs, label: "恢复缓存锁" };
+			return this.lock.withLock(workspace, () => this.lock.withLock("durable-cache:" + cache, () =>
+				this.lock.withLock("snapshot-store:" + this.storesRoot, async () => {
+					if (!await ready(workspace)) return "pending" as const;
+					const files = await directoryNames(directory);
+					await checkDirectory(manifests);
+					const pins = join(directory, "pins");
+					const pinned = new Set(files.includes("pins") ? await directoryNames(pins) : []);
+					const result = await collectDurableCache(cache, directory, execute, async (id, scope) => {
+						const file = id + MANIFEST_SUFFIX;
+						const source = await this.readObjectManifest(directory, file);
+						const paths = captureExclusions(workspace, scope);
+						if (source.workspaceIdentity !== workspace || !paths.length ||
+							(!coversPaths(source, paths) && source.coverage !== captureCoverage(workspace, paths))) {
+							throw new Error("恢复缓存归属不一致");
+						}
+						if (pinned.has(file)) {
+							await regularFile(join(pins, file));
+							await readPin(join(pins, file), id);
+						}
+						this.manifestLocations.set(id, join(manifests, file));
+						// 同时核验缓存实际依赖的树和文件对象，原件缺失时不能把预制包当成冗余。
+						await this.assertComplete(id, paths);
+					}, async (id, reason) => {
+						if (pinned.has(id + MANIFEST_SUFFIX)) await this.unpinLocked(id, reason);
+					});
+					return { cache: result };
+				}, limit), limit), limit, true);
+		}
 		return this.lock.withLock(workspace, () => this.lock.withLock("snapshot-store:" + this.storesRoot, async () => {
 			const files = await directoryNames(directory);
 			if (!await ready(workspace)) return "pending";
 			const plan = mode === "optimize-all" || mode === "deep-all"
 				? { originals: new Map<string, string>(), sweep: new StorageSweep() } : undefined;
-			if ((mode === "slim-all") !== !!slim) throw new Error("精简需先核验全局历史");
+			if ((mode === "slim-all" || mode === "baseline-all") !== !!slim) throw new Error("精简需先核验全局历史");
 			const entries = await directoryNames(manifests);
 			if (slim) {
 				await slim.references.protectIndexes(this.storeRoot);
 				await slim.track(directory, files.includes("pins"), entries, files.includes(PROOF_DIRECTORY));
 			}
-			const gitMode = (mode === "slim-all" || mode === "deep-all" || mode === "repack-all" || mode === "usage-all" || mode === "resume") &&
+			const gitMode = (!!slim || mode === "deep-all" || mode === "repack-all" || mode === "usage-all" || mode === "resume") &&
 				this.objectDirectories === SnapshotStore.prototype.objectDirectories;
 			const closures = new Map<string, string>();
 			const index = await this.inspectObjectStore(directory, workspace, entries, files.includes("pins"),
@@ -3476,7 +3541,7 @@ export function captureExclusions(
 }
 
 function ownedArtifactExclusions(
-	roots: readonly DiscoveryRoot[],
+	roots: readonly RootTopologyIdentity[],
 	rootPath: string,
 	exclusions: readonly string[],
 ): ReadonlySet<string> {

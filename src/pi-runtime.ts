@@ -168,7 +168,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	};
 	const useFileScope = () => backend === "git" && proofEnabled && process.env.PI_UNDO_FULL_CAPTURE !== "1";
 	const temporary = (topology: RootTopology) => useFileScope() &&
-		topology.roots.length === 1 && topology.roots[0]?.state === "active";
+		topology.roots.every(root => root.state !== "broken");
 	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing = false) => {
 		await ownership.checkIdentity();
 		const actual = await discovery.discover(context.cwd);
@@ -1002,7 +1002,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 				// 全局命令在每个目标库内单独取锁，不跨项目持有发起窗口的工作区锁。
 				const global = mode === "dedup-all" || mode === "optimize-all" || mode === "repack-all" ||
-					mode === "deep-all" || mode === "usage-all" || mode === "slim-all" || mode === "orphaned-all";
+					mode === "deep-all" || mode === "usage-all" || mode === "slim-all" || mode === "baseline-all" || mode === "cache-all" || mode === "orphaned-all";
 				const lease = global ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
 				try {
 					await ownership.checkIdentity();

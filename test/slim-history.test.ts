@@ -15,17 +15,21 @@ import { measureStorage } from "../src/storage-maintenance.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
 import { closeHarness, createHarness, createTempRoot, readValue } from "./pi-sdk.fixture.ts";
 
-const faults = vi.hoisted(() => ({ stopAtLink: 0 }));
+const faults = vi.hoisted(() => ({ stopAtLink: 0, afterLast: false }));
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const fs = await importOriginal<typeof import("node:fs/promises")>();
 	return { ...fs, rename: async (src: string, dest: string) => {
 		if (faults.stopAtLink && dest.includes("/manifests/") && (await fs.lstat(dest).catch(() => undefined)) &&
-			!--faults.stopAtLink) throw new Error("模拟切换清单时中断");
+			!--faults.stopAtLink && !faults.afterLast) throw new Error("模拟切换清单时中断");
 		await fs.rename(src, dest);
+		if (faults.afterLast && dest.includes("/manifests/") && !faults.stopAtLink) {
+			faults.afterLast = false;
+			throw new Error("模拟切换完成后中断");
+		}
 	} };
 });
 
-afterEach(() => { faults.stopAtLink = 0; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+afterEach(() => { faults.stopAtLink = 0; faults.afterLast = false; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 it("分批核验的树闭包与历史清单逐字节兼容，不计入额外字段", () => {
 	const treeId = "a".repeat(40);
@@ -119,6 +123,83 @@ it.for([false, true])("旧快照精简：子代理 %s，预演不落盘，旧 ID
 		expect(await readValue(t.workspace)).toBe("修改");
 		expect((await readFile(t.extra)).equals(t.bytes)).toBe(true);
 	} finally { await closeHarness(h, t.dir); }
+});
+
+it("未变副本：只回收现场仍然一致的基线，旧 ID 可读且重启后能撤销、重做", async () => {
+	const t = await legacy();
+	const trim = (execute: boolean) => maintainSessions("baseline-all", t.sessions, execute, () => true, undefined, 128, true);
+	const before = await measureStorage(t.root);
+	const log = await readFile(t.file);
+	expect(await trim(false)).toContain("可精简 2 份");
+	expect(await measureStorage(t.root)).toEqual(before);
+	await writeFile(t.extra, randomBytes(MiB));
+	expect(await trim(true)).toContain("已精简 0 份");
+	await unlink(t.extra);
+	expect(await trim(true)).toContain("已精简 0 份");
+	await writeFile(t.extra, t.bytes);
+	expect(await trim(true)).toContain("已精简 2 份");
+	expect(await readFile(t.file)).toEqual(log);
+	expect((await measureStorage(t.root)).total).toBeLessThan(before.total - MiB / 2);
+	expect(await trim(true)).toContain("逻辑净减少 0 B");
+	for (const id of [t.cp.beforeManifestId, t.cp.afterManifestId]) {
+		expect((await t.store.loadManifest(id)).scopePaths).toEqual(["value.txt"]);
+		await t.store.assertComplete(id);
+	}
+	const h = await t.open(t.file);
+	try {
+		await h.session.prompt("/undo");
+		expect(await readValue(t.workspace), JSON.stringify(h.notices)).toBe("before\n");
+		await h.session.prompt("/redo");
+		expect(await readValue(t.workspace)).toBe("修改");
+		expect((await readFile(t.extra)).equals(t.bytes)).toBe(true);
+	} finally { await closeHarness(h, t.dir); }
+});
+
+it("未变副本：可核验的旧检查点能保留差异，但不会凭空获得文件写入权限", async () => {
+	const t = await legacy();
+	const log = (await readFile(t.file, "utf8")).split("\n").map(line => {
+		if (!line) return line;
+		const e = JSON.parse(line);
+		if (e.customType === "pi-undo:start") e.data.beforeManifestId = t.cp.beforeManifestId;
+		if (e.customType === "pi-undo:checkpoint") {
+			const { writeScope, writeVersions, checksum: old, ...data } = e.data;
+			e.data = { ...data, checksum: checksum(canonicalJson(data)) };
+		}
+		return JSON.stringify(e);
+	}).join("\n");
+	await writeFile(t.file, log);
+	expect(await t.slim(false)).toContain("可精简 0 份");
+	const trim = () => maintainSessions("baseline-all", t.sessions, true, () => true);
+	await t.store.pin(t.cp.beforeManifestId, "保护");
+	expect(await trim()).toContain("已精简 0 份");
+	await t.store.unpin(t.cp.beforeManifestId, "保护");
+	expect(await trim()).toContain("已精简 2 份");
+	expect(await readFile(t.file, "utf8")).toBe(log);
+	const h = await t.open(t.file);
+	try {
+		const cp = h.runtime().controller.listCheckpoints().at(-1)!;
+		expect(cp.writeScope).toBeUndefined();
+		const diff = await (await prepareCheckpointDiff(t.store, cp)).loadAll();
+		expect(diff[0]!.diff).toBe("-1 before\n+1 修改");
+		await h.session.prompt("/undo");
+		expect(await readValue(t.workspace)).toBe("修改");
+	} finally { await closeHarness(h, t.dir); }
+});
+
+it.for([false, true])("未变副本：切换第二个 ID 时中断，已切换 %s，重跑仍按可达集回收", async after => {
+	const t = await legacy();
+	const trim = () => maintainSessions("baseline-all", t.sessions, true, () => true);
+	faults.stopAtLink = 2;
+	faults.afterLast = after;
+	expect(await trim()).toContain("已检查 0/1");
+	const ids = [t.cp.beforeManifestId, t.cp.afterManifestId];
+	const views = await Promise.all(ids.map(id => t.store.loadManifest(id)));
+	expect(views.filter(m => m.slimSourceId)).toHaveLength(after ? 2 : 1);
+	for (const id of ids) await t.store.assertComplete(id);
+	expect((await lstat(loosePath(t.objects, t.id))).size).toBeGreaterThan(MiB / 2);
+	expect(await trim()).toContain("已检查 1/1");
+	await expect(lstat(loosePath(t.objects, t.id))).rejects.toMatchObject({ code: "ENOENT" });
+	for (const id of ids) await t.store.assertComplete(id);
 });
 
 it("切换第二个旧 ID 前中断，两侧仍可读，重跑复用已刷盘的投影并完成回收", async () => {

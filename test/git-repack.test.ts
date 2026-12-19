@@ -181,12 +181,15 @@ it("全局命令只接受明确组合；预演不发布，普通深度打包保�
 	const h = await createHarness({ ...f, workspace: caller, sessionManager: SessionManager.create(caller, session) });
 	try {
 		const run = async (args: string) => { await h.session.prompt(args); return h.notices.at(-1)?.text; };
-		for (const flags of ["--slim", "--slim --all --deep", "--slim --all --optimize", "--repack", "--deep --all", "--optimize --deep", "--all --repack --deep", "--optimize --all --memory 512",
+		for (const flags of ["--cache", "--cache --all --memory 128", "--baseline", "--baseline --all --cache",
+			"--baseline --all --slim", "--slim", "--slim --all --deep", "--slim --all --optimize", "--repack", "--deep --all", "--optimize --deep", "--all --repack --deep", "--optimize --all --memory 512",
 			"--repack --all --memory", "--repack --all --memory 16", "--all --repack --memory 4097", "--all --repack --memory 512 --memory 128"]) {
 			expect(await run("/undo-gc " + flags)).toContain("用法");
 		}
 		for (const args of ["/undo-storage --details", "/undo-gc --details", "/undo-gc --optimize --all --details",
 			"/undo-gc --repack --all --details --details"]) expect(await run(args)).toContain("用法");
+		expect(await run("/undo-gc --cache --all --dry-run --details")).toContain("全局恢复缓存清理预演");
+		expect(await run("/undo-gc --all --baseline --dry-run --memory 128")).toContain("全局 Git 未变副本精简预演");
 		const slim = await run("/undo-gc --memory 128 --all --slim --dry-run --details");
 		expect(slim).toContain("全局 Git 精简预演");
 		expect(slim).toContain("--history-- / ");

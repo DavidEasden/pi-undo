@@ -12,6 +12,7 @@ import { GIT_DEPENDENCY_IGNORE_POLICY, type SnapshotManifest } from "./model.ts"
 import { checkOperation, operationHasUnconfirmedExit, reportOperationProgress } from "./operation-context.ts";
 import { sortedPathOverlaps } from "./path-safety.ts";
 import { pathManifest, projectTree, publishTrees, treeObjectClosure } from "./path-snapshot.ts";
+import { verifiedBaseline } from "./slim-baseline.ts";
 import type { SlimPool } from "./slim-pool.ts";
 import { preparePrune, prune, verifyRemovals } from "./slim-prune.ts";
 import type { SlimReferences } from "./slim-references.ts";
@@ -54,6 +55,10 @@ export class SlimHistory {
 	private readonly trees = new Map<string, Map<string, Tree>>();
 	private readonly files = new Map<string, Awaited<ReturnType<typeof regularFile>>>();
 	private pins?: bigint;
+	private readonly ignored = new Set<string>();
+	private readonly required = new Set<string>();
+	private readonly migrated = new Set<string>();
+	private blocked = false;
 	private directory = "";
 	readonly stats = slimStats();
 	constructor(readonly references: SlimReferences, private readonly pool: SlimPool) {}
@@ -95,6 +100,18 @@ export class SlimHistory {
 		const root = m.roots[0]!;
 		const scope = paths && paths.size <= 8192 && ["git-check-ignore-v1", GIT_DEPENDENCY_IGNORE_POLICY].includes(root.ignorePolicy) &&
 			![...paths].some(p => sortedPathOverlaps(root.ignoredPresentPaths, p)) ? [...paths].sort() : undefined;
+		if (this.references.baseline && m.coverage === "complete") {
+			// 任一完整树不能迁移时，其共同文件也不能回收。不对未知历史做路径推断。
+			if (!scope || m.roots.length !== 1) this.blocked = true;
+			if (!this.blocked && scope) for (const path of scope) {
+				this.required.add(path);
+				if (this.required.size > 8192) { this.blocked = true; break; }
+			}
+			if (!this.blocked) for (const path of root.ignoredPresentPaths) {
+				if (this.ignored.size >= 65536) { this.blocked = true; break; }
+				this.ignored.add(path);
+			}
+		}
 		if (!scope) {
 			this.stats.protected++;
 			if (m.roots.length > 1) this.stats.multi++;
@@ -105,6 +122,7 @@ export class SlimHistory {
 		for (const [index, root] of m.roots.entries()) {
 			if (!root.treeId) continue;
 			const key = keys[index]!;
+			if (m.slimSourceId && this.references.paths.has(m.slimSourceId)) this.migrated.add(key);
 			const db = this.trees.get(key) ?? new Map<string, Tree>();
 			this.trees.set(key, db);
 			const tree = db.get(root.treeId) ?? { full: false, candidates: [] };
@@ -140,10 +158,21 @@ export class SlimHistory {
 
 	async inspect(objects: string, key: string, memory: number, verify: (...args: Parameters<CheckTree>) => string, execute: boolean, workspace: string) {
 		const db = this.trees.get(key)!;
+		const complete = [...db].filter(([, tree]) => tree.candidates.length);
+		const skip = () => {
+			for (const [, tree] of complete) this.stats.protected += tree.candidates.length;
+		};
+		// 切完最后一个旧 ID 也可能在回收对象前中断。重跑时仍从已经发布的路径清单重新计算可达集。
+		const compare = this.references.baseline && complete.length > 0;
+		if (this.references.baseline && (this.blocked || (!compare && !this.migrated.has(key)) ||
+			complete.some(([, tree]) => tree.full))) return skip();
 		await preparePrune(objects, execute);
 		const work = await mkdtemp(join(await realpath(tmpdir()), "pi-undo-slim-"));
 		try {
 			const git = await isolatedGit(work, memory);
+			const baseline = compare ? await verifiedBaseline(objects, new Set(complete.map(([id]) => id)),
+				git, memory, verify, workspace, new Set(this.required), [...this.ignored].sort()) : undefined;
+			if (compare && !baseline) return skip();
 			const keep = new Set<string>(), original = new Set<string>();
 			const plans: SnapshotManifest[] = [];
 			const roots = new Map<string, string>();
@@ -159,9 +188,11 @@ export class SlimHistory {
 				const start = plans.length;
 				const added: string[] = [];
 				if (!tree.full) for (const candidate of tree.candidates) {
-					const projection = projectTree(entries, candidate.scope);
+					const scope = baseline?.scope ?? candidate.scope;
+					const projection = projectTree(entries, scope);
+					if (baseline && !projection) throw new Error("未变文件精简范围与历史树不相容");
 					if (!projection) { tree.full = true; break; }
-					const m = pathManifest(candidate.source, candidate.scope, projection, true);
+					const m = pathManifest(candidate.source, scope, projection, true);
 					for (const [oid, raw] of projection.trees) {
 						if (trees.has(oid)) continue;
 						added.push(oid);
@@ -237,6 +268,7 @@ export class SlimHistory {
 			await this.unchanged();
 			if (plans.length) {
 				await this.references.checkLogs();
+				await baseline?.recheck();
 				await publishTrees(objects, { trees }, new Set(info.keys()));
 				for (const m of plans) await this.publish(m.manifestId, m, false);
 			}
@@ -258,6 +290,7 @@ export class SlimHistory {
 			if (plans.length) {
 				await this.references.checkLogs();
 				await this.unchanged();
+				await baseline?.recheck();
 				for (const m of plans) await this.publish(m.slimSourceId!, slimLink(m), true);
 			}
 			await this.unchanged();

@@ -994,6 +994,40 @@ it("新增工作树内同一轮的内置写入不进入主会话检查点，但�
 	} finally { await t.dispose(); }
 });
 
+it("多根完整观察按归属根保存文件，重启撤销和重做不复制两个仓库的素材", async () => {
+	const t = await setup("git");
+	try {
+		await createGitRepo(t.workspace);
+		const child = join(t.workspace, "repo");
+		await mkdir(child);
+		await createGitRepo(child);
+		for (const dir of [t.workspace, child]) await writeFile(join(dir, "素材.zip"), randomBytes(2 * 1024 * 1024));
+		let h = await t.open();
+		h.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("bash", { command: "wc -c < repo/README.md" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("write", { path: "README.md", content: "主" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("write", { path: "repo/README.md", content: "子" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("完成"),
+		]);
+		await h.session.prompt("检查并写入两个目录");
+		const cp = h.runtime().controller.listCheckpoints().at(-1)!;
+		expect(cp?.changedPaths, JSON.stringify(h.notices)).toEqual(["README.md", "repo/README.md"]);
+		for (const id of [cp.beforeManifestId, cp.afterManifestId]) {
+			const m = await h.runtime().diffSource!.loadManifest(id);
+			expect(m.scopePaths).toEqual(cp.changedPaths);
+			expect(m.roots.map(r => r.relativeRoot)).toEqual([".", "repo"]);
+		}
+		h = await t.reopen(h);
+		await h.session.prompt("/undo");
+		expect(await t.disk("README.md"), JSON.stringify(h.notices)).toBe("fixture\n");
+		expect(await t.disk("repo/README.md")).toBe("fixture\n");
+		await h.session.prompt("/redo");
+		expect(await t.disk("README.md")).toBe("主");
+		expect(await t.disk("repo/README.md")).toBe("子");
+		expect((await measureStorage(join(t.sessionDir, ".pi-undo", "stores"))).total).toBeLessThan(1024 * 1024);
+	} finally { await t.dispose(); }
+});
+
 it.each(["保留到撤销后", "合并时清理", "合并后外部删除"])("项目内工作树跨轮提交与快进，重启后只恢复主目录，不长期保存无关大文件：%s", async kind => {
 	const t = await setup("git"), asset = randomBytes(4 * 1024 * 1024);
 	const child = kind === "合并后外部删除" ? ".worktrees/group/feature" : ".worktrees/feature";

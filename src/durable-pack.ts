@@ -10,7 +10,7 @@ import { checkOperation } from "./operation-context.ts";
 import { assertNoSymlinkEscape, relativeSafePath } from "./path-safety.ts";
 import { fingerprintAbsent, fingerprintFile, fingerprintFileDigest, fingerprintLeaf, fingerprintSymlink } from "./quarantine.ts";
 
-const PACK_FILE = "durable-pack-v1.bin";
+export const PACK_FILE = "durable-pack-v1.bin";
 const MAGIC = Buffer.from("PIUNDO-PACK-V1\0", "ascii");
 const MAX_HEADER_BYTES = 16 * 1024 * 1024;
 const WRITE_BATCH_MAX_BYTES = 4 * 1024 * 1024;

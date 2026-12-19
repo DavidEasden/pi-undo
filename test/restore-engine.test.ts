@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as atomicFs from "../src/atomic-fs.ts";
 import { hasDurablePack } from "../src/durable-pack.ts";
+import { maintainSessions } from "../src/global-history-dedup.ts";
+import { measureStorage } from "../src/storage-maintenance.ts";
 import { canonicalJson, checksum, topologyFingerprint } from "../src/encoding.ts";
 import { MutationJournal } from "../src/mutation-journal.ts";
 import * as nativeCapabilities from "../src/native-capabilities.ts";
@@ -863,6 +865,80 @@ describe("RestoreEngine", () => {
 		});
 		expect(reverse.code).toBe("ok");
 		expect(await readFile(join(repository.root, "LICENSE"), "utf8")).toBe("MIT\n");
+	});
+
+	it("全局缓存回收核验索引和包，不动其他固定引用、未知文件和正式快照", async () => {
+		if (!await nativeRestoreAvailable()) return;
+		const workspace = await temporaryRoot("pi-undo-cache-collect-workspace-");
+		const sessions = join(await temporaryRoot("pi-undo-cache-collect-"), "sessions");
+		const storeRoot = join(sessions, "--project--", ".pi-undo");
+		const discovery = new RootDiscovery();
+		const store = new SnapshotStore({ storeRoot, discovery });
+		await writeFile(workspace, "a.txt", "旧");
+		const target = await store.capture(await discovery.discover(workspace));
+		await writeFile(workspace, "a.txt", "新");
+		const current = await store.capture(await discovery.discover(workspace));
+		const engine = new RestoreEngine({ workspaceRoot: workspace, store, discovery });
+		await engine.prepareDurableRestore(current, target, ["a.txt"]);
+		await store.pin(target.manifestId, "其他操作");
+		const cache = join(storeRoot, "durable-cache");
+		const index = join(cache, "index.json");
+		const [{ planDigest }] = JSON.parse(await readFile(index, "utf8")).entries;
+		const path = join(cache, planDigest, "durable-pack-v1.bin");
+		const content = await readFile(path);
+		const extra = join(cache, planDigest, "其他文件");
+		await writeRawFile(extra, "保留");
+		const trim = (execute: boolean) => maintainSessions("cache-all", sessions, execute, () => true);
+		const before = await measureStorage(storeRoot);
+		expect(await trim(false)).toContain("可回收预制恢复包 1 个");
+		expect(await measureStorage(storeRoot)).toEqual(before);
+		const verify = vi.spyOn(SnapshotStore.prototype, "assertComplete").mockRejectedValueOnce(new Error("快照对象缺失"));
+		try {
+			expect(await trim(true)).toContain("已检查 0/1");
+			expect(await readFile(path)).toEqual(content);
+		} finally { verify.mockRestore(); }
+		await writeRawFile(path, "损坏");
+		expect(await trim(true)).toContain("已检查 0/1");
+		expect(await readFile(path, "utf8")).toBe("损坏");
+		await writeRawFile(path, content);
+		expect(await trim(true)).toContain("已回收预制恢复包 1 个");
+		expect(await trim(true)).toContain("已回收预制恢复包 0 个");
+		expect(JSON.parse(await readFile(index, "utf8")).entries).toEqual([]);
+		expect(await readFile(extra, "utf8")).toBe("保留");
+		await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+		const stores = join(storeRoot, "stores");
+		const pins = join(stores, (await readdir(stores))[0]!, "pins");
+		expect(await readdir(pins)).toEqual([target.manifestId + ".json"]);
+		expect(JSON.parse(await readFile(join(pins, target.manifestId + ".json"), "utf8")).reasons).toEqual(["其他操作"]);
+		for (const m of [target, current]) await store.assertComplete(m.manifestId);
+		const fresh = new RestoreEngine({ workspaceRoot: workspace, store, discovery });
+		const journal = new MutationJournal(join(await temporaryRoot("pi-undo-cache-fallback-"), "mutations.jsonl"), "cold-1");
+		const result = await fresh.apply(await fresh.plan(current, target, ["a.txt"]), target, {
+			opId: journal.operationId, mutationJournal: journal,
+		});
+		expect(result.code).toBe("ok");
+		expect(await readFile(join(workspace, "a.txt"), "utf8")).toBe("旧");
+	});
+
+	it("预制缓存按两端总量限额，超过单包预算不预热，超过磁盘预算淘汰较旧的包", async () => {
+		if (!await nativeRestoreAvailable()) return;
+		const workspace = await temporaryRoot("pi-undo-cache-limit-workspace-");
+		const storeRoot = await temporaryRoot("pi-undo-cache-limit-");
+		const discovery = new RootDiscovery(), store = new SnapshotStore({ storeRoot, discovery });
+		const engine = new RestoreEngine({ workspaceRoot: workspace, store, discovery });
+		const paths = ["a", "b", "c", "d", "e"];
+		const text = "a".repeat(4 * 1024 * 1024);
+		for (const path of paths) await writeFile(workspace, path, text);
+		const target = await store.capture(await discovery.discover(workspace));
+		for (const path of paths) await writeFile(workspace, path, "b" + text.slice(1));
+		const current = await store.capture(await discovery.discover(workspace));
+		const cache = join(storeRoot, "durable-cache");
+		await engine.prepareDurableRestore(current, target, paths);
+		await expect(lstat(join(cache, "index.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		for (const path of paths) await engine.prepareDurableRestore(current, target, [path]);
+		const index = JSON.parse(await readFile(join(cache, "index.json"), "utf8"));
+		expect(index.entries.map((item: { scopePaths: string[] }) => item.scopePaths)).toEqual([["c"], ["d"], ["e"]]);
+		expect((await measureStorage(cache)).total).toBeLessThan(32 * 1024 * 1024);
 	});
 
 	it("新 RestoreEngine 可通过持久化索引复用同一 store 的 durable pack", async () => {
