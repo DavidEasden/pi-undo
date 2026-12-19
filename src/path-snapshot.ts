@@ -6,12 +6,15 @@ import { deflateSync, inflateSync } from "node:zlib";
 import { fsyncDirectory, fsyncFile, writeContentAddressed } from "./atomic-fs.ts";
 import { assertManifest, canonicalJson, checksum, ignoredPresentClosure } from "./encoding.ts";
 import { loosePath, type CheckTree } from "./git-object-analysis.ts";
-import type { SnapshotManifest } from "./model.ts";
+import type { SnapshotManifest, SnapshotRoot } from "./model.ts";
 import { checkOperation } from "./operation-context.ts";
-import { sortedPathOverlaps } from "./path-safety.ts";
+import { sortedPathIsCovered, sortedPathOverlaps, sortedStartsWith } from "./path-safety.ts";
 import { checkDirectory, regularFile } from "./storage-maintenance.ts";
 
 type Entry = Parameters<CheckTree>[1][number];
+
+// 完整树中还要保留的小文件不计作变动路径；路径清单本身仍限量且受维护内存预算约束。
+export const MAX_PROJECTION_PATHS = 32_768;
 
 export function treeObjectClosure(treeId: string, entries: readonly Entry[]): string {
 	// 与 canonicalJson 的键序严格一致。分批编码，避免为大库的每棵树同时构造对象副本和整段 JSON。
@@ -30,12 +33,14 @@ export function treeObjectClosure(treeId: string, entries: readonly Entry[]): st
 }
 
 /** 只从已验证的树条目构造 Git 树，预演和发布使用相同的字节。目录按带尾斜杠的文件名字节排序。 */
-export function projectTree(entries: readonly Entry[], scope: readonly string[]) {
+export function projectTree(entries: readonly Entry[], scope: readonly string[], preserveDirectories = false) {
 	const selected = new Set(scope);
 	const leaves = entries.filter(e => selected.has(e.relativePath));
 	const paths = entries.map(e => e.relativePath);
 	const found = new Set(leaves.map(e => e.relativePath));
-	if (scope.some(p => !found.has(p) && sortedPathOverlaps(paths, p))) return;
+	// 旧检查点可以列出目录，但必须保留其全部叶子；文件挡住子路径时仍不能证明该子路径缺失。
+	const conflicts = preserveDirectories ? paths.filter(p => !selected.has(p)) : paths;
+	if (scope.some(p => !found.has(p) && (sortedPathIsCovered(paths, p) || sortedStartsWith(conflicts, p + "/")))) return;
 	type Child = { name: string; key: Buffer; mode: number; oid: string };
 	const dirs = new Map<string, Child[]>([["", []]]);
 	function add(dir: string, name: string, mode: number, oid: string) {
@@ -70,17 +75,36 @@ export function projectTree(entries: readonly Entry[], scope: readonly string[])
 
 export type Projection = NonNullable<ReturnType<typeof projectTree>>;
 
-export function pathManifest(source: SnapshotManifest, scope: string[], tree: Projection, historical: boolean) {
-	const root = source.roots[0]!;
-	if (source.coverage !== "complete" || source.roots.length !== 1 || root.state !== "active" ||
-		scope.some(p => sortedPathOverlaps(root.ignoredPresentPaths, p))) throw new Error("完整快照无法按文件范围投影");
-	const coverage = "paths:" + checksum(canonicalJson(scope));
-	const proof = { coverage: scope.length ? coverage : "none", ignorePolicy: "git-check-ignore-v1", ignoredPresentPaths: [] };
-	const projected = { ...root, ...proof, treeId: tree.treeId, ignoreClosure: ignoredPresentClosure(proof),
-		objectClosure: treeObjectClosure(tree.treeId, tree.leaves) };
+export interface PathRoot {
+	readonly root: SnapshotRoot;
+	readonly scope: string[];
+}
+
+export function projectRoot(root: SnapshotRoot, scope: string[], tree: Projection): PathRoot {
+	if (root.state !== "active" || scope.some(p => sortedPathOverlaps(root.ignoredPresentPaths, p))) {
+		throw new Error("完整快照无法按文件范围投影");
+	}
+	const proof = { coverage: scope.length ? "paths:" + checksum(canonicalJson(scope)) : "none",
+		ignorePolicy: "git-check-ignore-v1", ignoredPresentPaths: [] };
+	return { scope, root: { ...root, ...proof, treeId: tree.treeId, ignoreClosure: ignoredPresentClosure(proof),
+		objectClosure: treeObjectClosure(tree.treeId, tree.leaves) } };
+}
+
+/** 根覆盖使用根内路径；对外仍以原拓扑和工作区路径构造同一份清单。 */
+export function pathManifest(source: SnapshotManifest, parts: ReadonlyMap<string, PathRoot>) {
+	if (source.coverage !== "complete" || parts.size !== source.roots.length) throw new Error("精简清单根不完整");
+	const scope: string[] = [];
+	const roots = source.roots.map(({ relativeRoot }) => {
+		const part = parts.get(relativeRoot);
+		if (!part) throw new Error("缺少精简根");
+		for (const path of part.scope) scope.push(relativeRoot === "." ? path : relativeRoot + "/" + path);
+		return part.root;
+	});
+	if (scope.length > MAX_PROJECTION_PATHS) throw new Error("精简路径过多");
+	scope.sort();
 	const content = { schemaVersion: source.schemaVersion, workspaceIdentity: source.workspaceIdentity,
-		topologyFingerprint: source.topologyFingerprint, createdAt: source.createdAt, coverage, roots: [projected],
-		...(scope.length && { scopePaths: scope }), ...(historical && { slimSourceId: source.manifestId }) };
+		topologyFingerprint: source.topologyFingerprint, createdAt: source.createdAt, roots,
+		coverage: "paths:" + checksum(canonicalJson(scope)), ...(scope.length && { scopePaths: scope }), slimSourceId: source.manifestId };
 	return assertManifest({ ...content, manifestId: checksum(canonicalJson(content)) });
 }
 

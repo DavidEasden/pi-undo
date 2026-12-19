@@ -1,18 +1,22 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFile, lstat, mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readFile, readdir, rename, statfs, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { prepareCheckpointDiff } from "../src/diff-view.ts";
-import { canonicalJson, checksum } from "../src/encoding.ts";
+import { canonicalJson, checksum, topologyFingerprint } from "../src/encoding.ts";
 import { loosePath, MiB } from "../src/git-object-analysis.ts";
+import { isolatedGit } from "../src/git-repack.ts";
 import { maintainSessions } from "../src/global-history-dedup.ts";
-import { treeObjectClosure } from "../src/path-snapshot.ts";
+import { gitHelper } from "../src/native-git-delta.ts";
+import { projectTree, treeObjectClosure } from "../src/path-snapshot.ts";
+import { SlimRoot } from "../src/slim-root.ts";
 import { measureStorage } from "../src/storage-maintenance.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
+import { createGitRepo } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, readValue } from "./pi-sdk.fixture.ts";
 
 const faults = vi.hoisted(() => ({ stopAtLink: 0, afterLast: false }));
@@ -43,7 +47,7 @@ it("分批核验的树闭包与历史清单逐字节兼容，不计入额外字�
 	}
 });
 
-async function legacy(child = false) {
+async function legacy(child = false, multi = false) {
 	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1");
 	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
 	vi.stubEnv("PI_UNDO_FULL_CAPTURE", "1");
@@ -54,6 +58,13 @@ async function legacy(child = false) {
 	const extra = join(workspace, "素材.zip"), bytes = randomBytes(MiB);
 	await writeFile(extra, bytes);
 	await writeFile(join(workspace, "value.txt"), "before\n");
+	if (multi) {
+		await createGitRepo(workspace);
+		const repo = join(workspace, "lib/repo");
+		await createGitRepo(repo);
+		await writeFile(join(repo, "素材.zip"), randomBytes(MiB));
+		await writeFile(join(repo, "value.txt"), "子目录\n");
+	}
 	const open = (file?: string) => createHarness({ workspace, agentDir, tools: ["write", "bash"],
 		sessionManager: file ? SessionManager.open(file) : SessionManager.create(workspace, dir) });
 	const h = await open();
@@ -61,11 +72,12 @@ async function legacy(child = false) {
 		h.faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("bash", { command: "test -f value.txt && wc -c < value.txt" }), { stopReason: "toolUse" }),
 			fauxAssistantMessage(fauxToolCall("write", { path: "value.txt", content: "修改" }), { stopReason: "toolUse" }),
+			...(multi ? [fauxAssistantMessage(fauxToolCall("write", { path: "lib/repo/value.txt", content: "子修改" }), { stopReason: "toolUse" })] : []),
 			fauxAssistantMessage("完成"),
 		]);
 		await h.session.prompt("执行命令并修改");
 		const cp = h.runtime().controller.listCheckpoints().at(-1)!;
-		expect(cp?.changedPaths, JSON.stringify(h.notices)).toEqual(["value.txt"]);
+		expect(cp?.changedPaths, JSON.stringify(h.notices)).toEqual(multi ? ["lib/repo/value.txt", "value.txt"] : ["value.txt"]);
 		const file = h.session.sessionFile!;
 		await closeHarness(h, dir);
 		vi.stubEnv("PI_UNDO_FULL_CAPTURE", "0");
@@ -87,6 +99,178 @@ async function legacy(child = false) {
 		return { cp, root, base, file, dir, open, store, workspace, extra, bytes, id, objects, slim, pack, files, git, sessions };
 	} catch (e) { await closeHarness(h, dir); throw e; }
 }
+
+async function multiRoot() {
+	const t = await legacy(false, true);
+	const ids = [t.cp.beforeManifestId, t.cp.afterManifestId];
+	const before = await t.store.loadManifest(ids[0]!);
+	expect(before.roots.map(r => r.relativeRoot)).toEqual([".", "lib/repo"]);
+	const paths = [t.extra, join(t.workspace, "lib/repo/素材.zip")];
+	const blobs = [], gitDirs = [];
+	for (const { relativeRoot, sourceIdentity, privateRepositoryId } of before.roots) {
+		const db = checksum(canonicalJson({ relativeRoot, sourceIdentity, privateRepositoryId }));
+		const leaves = await t.store.listTree(ids[0]!, relativeRoot);
+		const oid = leaves.find(e => e.relativePath === "素材.zip")!.blobId!;
+		const git = join(t.base, "roots", db, "git");
+		gitDirs.push(git);
+		blobs.push(loosePath(join(git, "objects"), oid));
+	}
+	const trim = (execute: boolean) => maintainSessions("baseline-all", t.sessions, execute, () => true, undefined, 128, true);
+	return { ...t, ids, before, paths, blobs, gitDirs, trim };
+}
+
+it("多根未变副本：按原仓库比对同名文件，重启后支持 Diff、撤销、重做和树导航", async () => {
+	const t = await multiRoot();
+	const prior = await measureStorage(t.root), log = await readFile(t.file);
+	expect(await t.slim(false)).toContain("可精简 0 份");
+	const preview = await t.trim(false);
+	expect(preview).toContain("可精简 2 份");
+	expect(preview).toContain("预计逻辑净减少 2.0 MiB");
+	expect(await measureStorage(t.root)).toEqual(prior);
+	await t.store.pin(t.cp.beforeManifestId, "保护");
+	expect(await t.trim(true)).toContain("已精简 0 份");
+	await t.store.unpin(t.cp.beforeManifestId, "保护");
+	expect(await t.trim(true)).toContain("已精简 2 份");
+	for (const blob of t.blobs) await expect(lstat(blob)).rejects.toMatchObject({ code: "ENOENT" });
+	expect(await readFile(t.file)).toEqual(log);
+	expect((await measureStorage(t.root)).total).toBeLessThan(prior.total - MiB * 1.9);
+	expect(await t.trim(true)).toContain("逻辑净减少 0 B");
+	const fresh = new SnapshotStore({ storeRoot: t.root });
+	for (const id of t.ids) {
+		const m = await fresh.loadManifest(id);
+		expect(m.slimSourceId).toBe(id);
+		expect(m.topologyFingerprint).toBe(t.before.topologyFingerprint);
+		expect(m.scopePaths).toEqual(["README.md", "lib/repo/README.md", "lib/repo/value.txt", "value.txt"]);
+		for (const r of m.roots) {
+			expect(r.coverage).toBe("paths:" + checksum(canonicalJson(["README.md", "value.txt"])));
+			expect((await fresh.listTree(id, r.relativeRoot)).map(e => e.relativePath)).toEqual(["README.md", "value.txt"]);
+		}
+		await fresh.assertComplete(id);
+		await fresh.assertComplete(m.manifestId);
+	}
+	const h = await t.open(t.file);
+	try {
+		const child = join(t.workspace, "lib/repo/value.txt");
+		const diff = await (await prepareCheckpointDiff(fresh, t.cp)).loadAll();
+		expect(diff.map(d => d.diff)).toEqual(["-1 子目录\n+1 子修改", "-1 before\n+1 修改"]);
+		await h.session.prompt("/undo");
+		expect(await readValue(t.workspace), JSON.stringify(h.notices)).toBe("before\n");
+		expect(await readFile(child, "utf8")).toBe("子目录\n");
+		await h.session.prompt("/redo");
+		expect(await readValue(t.workspace)).toBe("修改");
+		expect(await readFile(child, "utf8")).toBe("子修改");
+		expect((await h.session.navigateTree(t.cp.userEntryId, { summarize: false })).cancelled).toBe(false);
+		expect(await readFile(child, "utf8")).toBe("子目录\n");
+		expect((await h.session.navigateTree(t.cp.endLeafId, { summarize: false })).cancelled).toBe(false);
+		expect(await readFile(child, "utf8")).toBe("子修改");
+	} finally { await closeHarness(h, t.dir); }
+});
+
+it("多根未变副本：子根现场不同保留原版本，父根仍可独立回收", async () => {
+	const t = await multiRoot();
+	await writeFile(t.paths[1]!, t.bytes);
+	expect(await t.trim(true)).toContain("已精简 2 份");
+	await expect(lstat(t.blobs[0]!)).rejects.toMatchObject({ code: "ENOENT" });
+	expect((await lstat(t.blobs[1]!)).size).toBeGreaterThan(MiB / 2);
+	for (const id of t.ids) {
+		const m = await t.store.loadManifest(id);
+		expect(m.scopePaths).toContain("lib/repo/素材.zip");
+		expect(m.scopePaths).not.toContain("素材.zip");
+		await t.store.assertComplete(id);
+	}
+});
+
+it.skipIf(process.platform !== "darwin")("多根未变副本：APFS 共享大对象不能抵扣新清单和树的开销", async ctx => {
+	const t = await multiRoot();
+	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "0");
+	if ((await statfs(t.root)).type !== 0x1a || !await gitHelper(t.root)) return ctx.skip();
+	const copies = t.blobs.map((_, i) => join(t.workspace, "clone" + i));
+	for (const [i, blob] of t.blobs.entries()) execFileSync("cp", ["-c", blob, copies[i]!]);
+	const prior = await measureStorage(t.root);
+	expect(await t.trim(false)).toContain("APFS 独占收益不足，保留 2 份");
+	expect(await t.trim(true)).toContain("已精简 0 份");
+	expect(await measureStorage(t.root)).toEqual(prior);
+	for (const id of t.ids) expect((await t.store.loadManifest(id)).coverage).toBe("complete");
+	await unlink(copies[1]!);
+	expect(await t.trim(true)).toContain("已精简 2 份");
+	for (const id of t.ids) await t.store.assertComplete(id);
+});
+
+it("多根未变副本：有其他完整清单引用父根时，仅回收独立子根的副本", async () => {
+	const t = await multiRoot();
+	const { manifestId, ...source } = t.before;
+	const roots = [source.roots[0]!];
+	const retained = { ...source, roots, topologyFingerprint: topologyFingerprint(source.workspaceIdentity, roots) };
+	const id = checksum(canonicalJson(retained));
+	const file = join(t.base, "manifests", id + ".json");
+	const content = canonicalJson({ ...retained, manifestId: id });
+	await writeFile(file, content);
+	expect(await t.trim(true)).toContain("已精简 2 份");
+	expect(await readFile(file, "utf8")).toBe(content);
+	expect((await lstat(t.blobs[0]!)).size).toBeGreaterThan(MiB / 2);
+	await expect(lstat(t.blobs[1]!)).rejects.toMatchObject({ code: "ENOENT" });
+	const migrated = await t.store.loadManifest(manifestId);
+	expect(migrated.scopePaths).toContain("素材.zip");
+	expect(migrated.scopePaths).not.toContain("lib/repo/素材.zip");
+	await t.store.assertComplete(manifestId);
+});
+
+it("多根未变副本：任一子根有额外引用时，不切换旧 ID，也不回收父根", async () => {
+	const t = await multiRoot();
+	await writeFile(join(t.gitDirs[1]!, "ORIG_HEAD"), t.before.roots[1]!.treeId + "\n");
+	expect(await t.trim(true)).toContain("已检查 0/1");
+	for (const id of t.ids) {
+		expect((await t.store.loadManifest(id)).coverage).toBe("complete");
+		await t.store.assertComplete(id);
+	}
+	for (const blob of t.blobs) expect((await lstat(blob)).size).toBeGreaterThan(MiB / 2);
+});
+
+it("多根未变副本：旧记录中的目录不能少保留叶子、隐去上级文件或改变普通投影", () => {
+	const entries = ["a/b", "a/c", "ab"].map(relativePath => ({
+		relativePath, objectId: "a".repeat(40), size: 1, mode: 0o100644,
+	}));
+	const scope = ["a", "a/b", "a/c"];
+	expect(projectTree(entries, scope, true)?.leaves).toEqual(entries.slice(0, 2));
+	expect(projectTree(entries, scope)).toBeUndefined();
+	expect(projectTree(entries, ["a", "a/b"], true)).toBeUndefined();
+	expect(projectTree(entries, ["a/b", "a/b/c"], true)).toBeUndefined();
+});
+
+it("多根未变副本：超过 8192 个未变小文件可以保留和重跑，同样数量的变动路径仍然拒绝", async () => {
+	const { workspace, agentDir } = await createTempRoot();
+	const git = await isolatedGit(agentDir, 128), objects = join(agentDir, "objects");
+	await mkdir(join(objects, "pack"));
+	const blob = (await git(objects, ["hash-object", "-w", "--stdin"], "test")).trim();
+	const files = Array.from({ length: 8200 }, (_, i) => "file" + i).sort();
+	const tree = (await git(objects, ["mktree"], files.map(p => "100644 blob " + blob + "\t" + p + "\n").join(""))).trim();
+	const check = (root: SlimRoot) => root.compare(workspace, git, 128, treeObjectClosure);
+	const original = new SlimRoot(objects, "lib/repo");
+	original.complete.add(tree);
+	expect((await check(original))?.scope).toEqual(files);
+	const retry = new SlimRoot(objects, "lib/repo");
+	retry.complete.add(tree);
+	for (const p of files) retry.previous.add(p);
+	expect((await check(retry))?.scope).toEqual(files);
+	const changing = new SlimRoot(objects, "lib/repo");
+	changing.complete.add(tree);
+	changing.complete.add((await git(objects, ["mktree"], "")).trim());
+	await expect(check(changing)).rejects.toThrow("变动路径过多");
+});
+
+it.for([false, true])("多根未变副本：切换中断后每个 ID 的全部根始终可读，重跑完成回收，已切完 %s", async after => {
+	const t = await multiRoot();
+	faults.stopAtLink = 2;
+	faults.afterLast = after;
+	expect(await t.trim(true)).toContain("已检查 0/1");
+	const views = await Promise.all(t.ids.map(id => t.store.loadManifest(id)));
+	expect(views.filter(m => m.slimSourceId)).toHaveLength(after ? 2 : 1);
+	for (const id of t.ids) await t.store.assertComplete(id);
+	for (const blob of t.blobs) expect((await lstat(blob)).size).toBeGreaterThan(MiB / 2);
+	expect(await t.trim(true)).toContain("已检查 1/1");
+	for (const blob of t.blobs) await expect(lstat(blob)).rejects.toMatchObject({ code: "ENOENT" });
+	for (const id of t.ids) await t.store.assertComplete(id);
+});
 
 it.for([false, true])("旧快照精简：子代理 %s，预演不落盘，旧 ID 在重启后支持 Diff、Undo、Redo 和 Tree", async child => {
 	const t = await legacy(child);

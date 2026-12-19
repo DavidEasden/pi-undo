@@ -236,7 +236,7 @@ export class SlimReferences {
 	}
 
 	scope(m: SnapshotManifest, root: string) {
-		if (m.coverage !== "complete" || m.roots.length !== 1 || m.roots[0]?.state !== "active" ||
+		if (m.coverage !== "complete" || (!this.baseline && m.roots.length !== 1) || m.roots.some(r => r.state !== "active") ||
 			this.protected.has(m.manifestId) || this.owners.get(m.manifestId) !== root ||
 			(this.baseline && this.workspaces.get(m.manifestId) !== m.workspaceIdentity)) return;
 		return this.paths.get(m.manifestId);

@@ -1,25 +1,24 @@
 import { lstat, mkdtemp, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { deflateSync } from "node:zlib";
 
 import { fsyncDirectory, stageJsonReplacement } from "./atomic-fs.ts";
 import { canonicalJson } from "./encoding.ts";
-import { inventory, MiB, stamp, type CheckTree, type ObjectInfo, type Source } from "./git-object-analysis.ts";
+import { MiB, stamp, type RunGit } from "./git-object-analysis.ts";
 import { isolatedGit } from "./git-repack.ts";
 import { slimLink } from "./manifest-storage.ts";
 import { GIT_DEPENDENCY_IGNORE_POLICY, type SnapshotManifest } from "./model.ts";
-import { checkOperation, operationHasUnconfirmedExit, reportOperationProgress } from "./operation-context.ts";
-import { sortedPathOverlaps } from "./path-safety.ts";
-import { pathManifest, projectTree, publishTrees, treeObjectClosure } from "./path-snapshot.ts";
-import { verifiedBaseline } from "./slim-baseline.ts";
+import { checkOperation, operationHasUnconfirmedExit } from "./operation-context.ts";
+import { sortedPathIsCovered, sortedPathOverlaps } from "./path-safety.ts";
+import { MAX_PROJECTION_PATHS, pathManifest, publishTrees } from "./path-snapshot.ts";
+import { SlimRoot, verifyPlan, type Candidate, type RootPlan, type VerifyTree } from "./slim-root.ts";
 import type { SlimPool } from "./slim-pool.ts";
-import { preparePrune, prune, verifyRemovals } from "./slim-prune.ts";
+import { hasPrivateGain, preparePrune, prune, verifyRemovals } from "./slim-prune.ts";
 import type { SlimReferences } from "./slim-references.ts";
 import { bytes, checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
 
 export function slimStats() {
-	return { total: 0, candidates: 0, protected: 0, unknown: 0, legacy: 0, multi: 0, pinned: 0, mixed: 0, reclaim: 0, retained: 0, orphan: 0, net: 0 };
+	return { total: 0, candidates: 0, protected: 0, unknown: 0, legacy: 0, multi: 0, pinned: 0, lowGain: 0, mixed: 0, reclaim: 0, retained: 0, orphan: 0, net: 0 };
 }
 type Stats = ReturnType<typeof slimStats>;
 
@@ -28,37 +27,45 @@ export function slimReport(stats: Stats, execute: boolean) {
 		(execute ? "已精简 " : "可精简 ") + stats.candidates + " 份清单",
 		"保留 " + stats.protected + " 份（多根 " + stats.multi + "、固定 " + stats.pinned + "、缺少写入凭据 " + stats.legacy +
 			"、未绑定 " + stats.unknown + "、其他 " + (stats.protected - stats.multi - stats.pinned - stats.legacy - stats.unknown) + "）",
+		...(stats.lowGain ? ["APFS 独占收益不足，保留 " + stats.lowGain + " 份"] : []),
 		(execute ? "已回收对象 " : "候选对象 ") + bytes(stats.reclaim) + "（含孤立 " + bytes(stats.orphan) + "）",
 		"混合包保留 " + bytes(stats.mixed), "其他保留 " + bytes(stats.retained),
 		(execute ? "逻辑净减少 " : "预计逻辑净减少 ") + bytes(stats.net)].join("，");
-}
-
-interface Tree {
-	full: boolean;
-	candidates: { source: SnapshotManifest; scope: string[] }[];
 }
 
 function paths(directory: string, id: string) {
 	return join(directory, "manifests", id + ".json");
 }
 
-function keepBases(keep: Set<string>, info: Map<string, ObjectInfo>) {
-	// Set 迭代会继续访问新加入的项，直至差量基链收敛。
-	for (const id of keep) {
-		const base = info.get(id)?.base;
-		if (base) keep.add(base);
+/** 每个检查点的路径必须能唯一归入一个根；根目录及其祖先不代表可精简的单个文件。 */
+function splitScope(m: SnapshotManifest, paths: readonly string[]) {
+	const scopes = new Map<string, string[]>();
+	for (const root of m.roots) {
+		const path = root.relativeRoot;
+		if (/(?:^|\/)\.git(?:\/|$)/i.test(path) || (path !== "." && sortedPathIsCovered(paths, path)) ||
+			!["git-check-ignore-v1", GIT_DEPENDENCY_IGNORE_POLICY].includes(root.ignorePolicy)) return;
+		scopes.set(path, []);
 	}
+	for (const path of paths) {
+		if (path === "." || /(?:^|\/)\.git(?:\/|$)/i.test(path)) return;
+		let end = path.lastIndexOf("/");
+		while (end > 0 && !scopes.has(path.slice(0, end))) end = path.lastIndexOf("/", end - 1);
+		scopes.get(end < 0 ? "." : path.slice(0, end))!.push(path.slice(end + 1));
+	}
+	for (const root of m.roots) {
+		if (scopes.get(root.relativeRoot)!.some(p => sortedPathOverlaps(root.ignoredPresentPaths, p))) return;
+	}
+	return scopes;
 }
 
 /** 根树可以被多份清单引用；对同一物理对象取所有分支、固定引用及未绑定快照所需范围的并集。 */
 export class SlimHistory {
-	private readonly trees = new Map<string, Map<string, Tree>>();
+	private readonly databases = new Map<string, SlimRoot>();
+	private readonly candidates: Candidate[] = [];
 	private readonly files = new Map<string, Awaited<ReturnType<typeof regularFile>>>();
 	private pins?: bigint;
-	private readonly ignored = new Set<string>();
-	private readonly required = new Set<string>();
-	private readonly migrated = new Set<string>();
-	private blocked = false;
+	private overflow = false;
+	private ignoredCount = 0;
 	private directory = "";
 	readonly stats = slimStats();
 	constructor(readonly references: SlimReferences, private readonly pool: SlimPool) {}
@@ -97,39 +104,55 @@ export class SlimHistory {
 
 	observe(m: SnapshotManifest, keys: string[], pinned: boolean) {
 		const paths = !pinned && this.references.scope(m, dirname(dirname(this.directory)));
-		const root = m.roots[0]!;
-		const scope = paths && paths.size <= 8192 && ["git-check-ignore-v1", GIT_DEPENDENCY_IGNORE_POLICY].includes(root.ignorePolicy) &&
-			![...paths].some(p => sortedPathOverlaps(root.ignoredPresentPaths, p)) ? [...paths].sort() : undefined;
-		if (this.references.baseline && m.coverage === "complete") {
-			// 任一完整树不能迁移时，其共同文件也不能回收。不对未知历史做路径推断。
-			if (!scope || m.roots.length !== 1) this.blocked = true;
-			if (!this.blocked && scope) for (const path of scope) {
-				this.required.add(path);
-				if (this.required.size > 8192) { this.blocked = true; break; }
-			}
-			if (!this.blocked) for (const path of root.ignoredPresentPaths) {
-				if (this.ignored.size >= 65536) { this.blocked = true; break; }
-				this.ignored.add(path);
-			}
-		}
-		if (!scope) {
+		const scope = paths && paths.size <= 8192 ? splitScope(m, [...paths].sort()) : undefined;
+		const baseline = this.references.baseline;
+		// 切换一半时，已发布投影中的变动范围不能在只剩一棵完整树时被重新判为未变。
+		const previous = baseline && m.slimSourceId && this.references.paths.has(m.slimSourceId)
+			? splitScope(m, m.scopePaths ?? []) : undefined;
+		let candidate: Candidate | undefined;
+		if (scope) {
+			// 忽略路径已检查过；避免让每份历史清单长期持有展开后的证明。
+			const source = { ...m, roots: m.roots.map(r => ({ ...r, ignoredPresentPaths: [] })) };
+			candidate = { source, parts: new Map(), selected: !baseline };
+			this.candidates.push(candidate);
+		} else {
 			this.stats.protected++;
-			if (m.roots.length > 1) this.stats.multi++;
-			else if (pinned) this.stats.pinned++;
+			if (pinned) this.stats.pinned++;
+			else if (m.roots.length > 1) this.stats.multi++;
 			else if (this.references.legacy.has(m.manifestId)) this.stats.legacy++;
 			else if (!m.slimSourceId && !this.references.paths.has(m.manifestId) && !this.references.protected.has(m.manifestId)) this.stats.unknown++;
 		}
 		for (const [index, root] of m.roots.entries()) {
 			if (!root.treeId) continue;
-			const key = keys[index]!;
-			if (m.slimSourceId && this.references.paths.has(m.slimSourceId)) this.migrated.add(key);
-			const db = this.trees.get(key) ?? new Map<string, Tree>();
-			this.trees.set(key, db);
-			const tree = db.get(root.treeId) ?? { full: false, candidates: [] };
-			// 忽略路径已检查过，不能在内存中积累全部历史的展开列表。
-			if (scope) tree.candidates.push({ source: { ...m, roots: [{ ...root, ignoredPresentPaths: [] }] }, scope });
-			else tree.full = true;
-			db.set(root.treeId, tree);
+			const key = keys[index]!, path = root.relativeRoot;
+			const db = this.databases.get(key) ?? new SlimRoot(join(this.directory, "roots", key, "git", "objects"), path);
+			this.databases.set(key, db);
+			const local = scope?.get(path);
+			db.add(candidate?.source.roots[index] ?? root, candidate, local);
+			if (!baseline || this.overflow) continue;
+			if (previous) {
+				db.migrated = true;
+				for (const p of previous.get(path)!) {
+					db.previous.add(p);
+					if (db.previous.size > MAX_PROJECTION_PATHS) { this.overflow = true; break; }
+				}
+			}
+			if (!local) {
+				if (m.coverage === "complete") db.blocked = true;
+				continue;
+			}
+			for (const p of local) {
+				db.required.add(p);
+				if (db.required.size > 8192) { this.overflow = true; break; }
+			}
+			for (const p of root.ignoredPresentPaths) {
+				if (db.ignored.has(p)) continue;
+				if (++this.ignoredCount > 65536) { this.overflow = true; break; }
+				db.ignored.add(p);
+			}
+			for (const child of m.roots) if (child.parentRoot === path) {
+				db.children.add(path === "." ? child.relativeRoot : child.relativeRoot.slice(path.length + 1));
+			}
 		}
 	}
 
@@ -156,149 +179,123 @@ export class SlimHistory {
 		this.files.set(path, await regularFile(path));
 	}
 
-	async inspect(objects: string, key: string, memory: number, verify: (...args: Parameters<CheckTree>) => string, execute: boolean, workspace: string) {
-		const db = this.trees.get(key)!;
-		const complete = [...db].filter(([, tree]) => tree.candidates.length);
-		const skip = () => {
-			for (const [, tree] of complete) this.stats.protected += tree.candidates.length;
-		};
-		// 切完最后一个旧 ID 也可能在回收对象前中断。重跑时仍从已经发布的路径清单重新计算可达集。
-		const compare = this.references.baseline && complete.length > 0;
-		if (this.references.baseline && (this.blocked || (!compare && !this.migrated.has(key)) ||
-			complete.some(([, tree]) => tree.full))) return skip();
-		await preparePrune(objects, execute);
+	async inspect(memory: number, verify: VerifyTree, execute: boolean, workspace: string) {
+		const dbs = [...this.databases.values()];
+		const baseline = this.references.baseline;
+		// 只有单根主库可能有 --slim 候选。其他根仍按原来的方式逐个核验和回收。
+		if (baseline && (this.overflow || !dbs.some(db => db.migrated || (!db.blocked && db.complete.size)))) {
+			this.stats.protected += this.candidates.length;
+			return;
+		}
 		const work = await mkdtemp(join(await realpath(tmpdir()), "pi-undo-slim-"));
 		try {
 			const git = await isolatedGit(work, memory);
-			const baseline = compare ? await verifiedBaseline(objects, new Set(complete.map(([id]) => id)),
-				git, memory, verify, workspace, new Set(this.required), [...this.ignored].sort()) : undefined;
-			if (compare && !baseline) return skip();
-			const keep = new Set<string>(), original = new Set<string>();
-			const plans: SnapshotManifest[] = [];
-			const roots = new Map<string, string>();
-			const trees = new Map<string, Buffer>();
-			let planned = 0, overhead = 0;
-			reportOperationProgress("核对 Git 引用与待保留版本");
-			const { sources, info } = await inventory(objects, new Set(db.keys()), git, memory, (id, entries, subtrees) => {
-				const closure = verify(id, entries, subtrees);
-				const tree = db.get(id)!;
-				original.add(id);
-				for (const sub of subtrees) original.add(sub);
-				for (const entry of entries) original.add(entry.objectId);
-				const start = plans.length;
-				const added: string[] = [];
-				if (!tree.full) for (const candidate of tree.candidates) {
-					const scope = baseline?.scope ?? candidate.scope;
-					const projection = projectTree(entries, scope);
-					if (baseline && !projection) throw new Error("未变文件精简范围与历史树不相容");
-					if (!projection) { tree.full = true; break; }
-					const m = pathManifest(candidate.source, scope, projection, true);
-					for (const [oid, raw] of projection.trees) {
-						if (trees.has(oid)) continue;
-						added.push(oid);
-						planned += raw.length;
-						trees.set(oid, raw);
-					}
-					planned += Buffer.byteLength(canonicalJson(m));
-					if (planned > memory * MiB / 8) throw new Error("路径投影超出工作预算");
-					plans.push(m);
-				}
-				if (tree.full) {
-					// 同一旧树的任一范围无法投影时，撤销本组计划，不发布无引用的小树。
-					for (const oid of added) trees.delete(oid);
-					plans.length = start;
-					this.stats.protected += tree.candidates.length;
-					roots.set(id, closure);
-					keep.add(id);
-					for (const sub of subtrees) keep.add(sub);
-					for (const entry of entries) keep.add(entry.objectId);
-					return;
-				}
-				for (let i = start; i < plans.length; i++) {
-					const m = plans[i]!;
-					const root = m.roots[0]!;
-					roots.set(root.treeId!, root.objectClosure);
-					const selected = new Set(m.scopePaths);
-					for (const entry of entries) if (selected.has(entry.relativePath)) keep.add(entry.objectId);
-				}
-			});
-			for (const [id, raw] of trees) {
-				keep.add(id);
-				if (!info.has(id)) overhead += deflateSync(raw, { level: 1 }).length;
+			if (baseline) {
+				await this.process(dbs.filter(db => db.complete.size || db.migrated), this.candidates, git, memory, verify, execute, workspace);
+			} else {
+				for (const db of dbs) await this.process([db], db.complete.size ? this.candidates : [], git, memory, verify, execute, workspace);
 			}
-			keepBases(keep, info);
-			for (const m of plans) {
-				if (!this.files.has(paths(this.directory, m.manifestId))) overhead += Buffer.byteLength(canonicalJson(m));
-				overhead += Buffer.byteLength(canonicalJson(slimLink(m))) - Number(this.files.get(paths(this.directory, m.slimSourceId!))!.size);
-			}
-			// 即使精简不划算而退回原根，也不能回收其差量基础。
-			keepBases(original, info);
-			const remove: Source[] = [];
-			let reclaimed = 0, orphan = 0;
-			for (const source of sources) {
-				checkOperation();
-				this.stats.total += source.bytes;
-				if (source.ids.some(id => keep.has(id))) {
-					if (source.ids.some(id => !keep.has(id))) this.stats.mixed += source.bytes;
-					else this.stats.retained += source.bytes;
-				} else {
-					remove.push(source);
-					reclaimed += source.bytes;
-					if (!source.ids.some(id => original.has(id))) orphan += source.bytes;
-				}
-			}
-			// 不为零收益或零碎树对象改写历史；没有收益时仍可单独回收原本就无引用的来源。
-			if (plans.length && reclaimed - orphan - overhead < 4096) {
-				this.stats.protected += plans.length;
-				this.stats.retained += reclaimed - orphan;
-				plans.length = 0;
-				overhead = 0;
-				reclaimed = orphan;
-				for (let i = remove.length - 1; i >= 0; i--) {
-					if (remove[i]!.ids.some(id => original.has(id))) remove.splice(i, 1);
-				}
-			}
-			this.stats.candidates += plans.length;
-			this.stats.orphan += orphan;
-			this.stats.reclaim += reclaimed;
-			this.stats.net += reclaimed - overhead;
-			const track = () => this.pool.track(workspace, dirname(this.directory), objects, sources, remove);
-			await verifyRemovals(objects, remove);
-			if (!execute || (!remove.length && !plans.length)) return track();
-			await this.unchanged();
-			if (plans.length) {
-				await this.references.checkLogs();
-				await baseline?.recheck();
-				await publishTrees(objects, { trees }, new Set(info.keys()));
-				for (const m of plans) await this.publish(m.manifestId, m, false);
-			}
-			// 从磁盘重读最终所有根，不借用预演缓存。保留项（含任何差量的基础对象）不能在删除列表里。
-			const live = new Set<string>();
-			const checked = await inventory(objects, plans.length ? new Set(roots.keys()) : new Set(db.keys()), git, memory,
-				(id, entries, subtrees) => {
-					if (!plans.length) verify(id, entries, subtrees);
-					else {
-						entries.sort((a, b) => a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0);
-						if (treeObjectClosure(id, entries) !== roots.get(id)) throw new Error("精简后的树闭包不匹配");
-					}
-					live.add(id);
-					for (const sub of subtrees) live.add(sub);
-					for (const entry of entries) live.add(entry.objectId);
-				});
-			keepBases(live, checked.info);
-			if (remove.some(s => s.ids.some(id => live.has(id)))) throw new Error("候选仍被历史引用");
-			if (plans.length) {
-				await this.references.checkLogs();
-				await this.unchanged();
-				await baseline?.recheck();
-				for (const m of plans) await this.publish(m.slimSourceId!, slimLink(m), true);
-			}
-			await this.unchanged();
-			await preparePrune(objects, false);
-			await prune(objects, remove);
-			track();
 		} finally {
 			if (!operationHasUnconfirmedExit()) await rm(work, { recursive: true, force: true });
 		}
+	}
+
+	private async process(dbs: SlimRoot[], candidates: Candidate[], git: RunGit, memory: number, verify: VerifyTree,
+		execute: boolean, workspace: string) {
+		const plans: RootPlan[] = [];
+		const manifests: SnapshotManifest[] = [];
+		let planned = 0, added = 0, newFiles = 0, replaced = 0, gain = 0;
+		const reserve = (bytes: number) => {
+			planned += bytes;
+			if (planned > memory * MiB / 4) throw new Error("路径投影超出工作预算");
+		};
+		if (this.references.baseline && candidates.length) await checkDirectory(workspace);
+		for (const db of dbs) {
+			await preparePrune(db.objects, execute);
+			if (!this.references.baseline || !db.complete.size) continue;
+			const result = await db.compare(join(workspace, db.relativeRoot), git, memory, verify);
+			if (!result) {
+				this.stats.protected += candidates.length;
+				return;
+			}
+			reserve(result.matches * 512 + result.scope.length * 128);
+		}
+		for (const db of dbs) {
+			if (this.references.baseline && !db.migrated && !db.selected()) continue;
+			const plan = await db.plan(git, memory, verify, reserve);
+			plans.push(plan);
+			gain += plan.reclaimed - plan.orphan;
+			added += plan.overhead;
+			newFiles += plan.trees.size;
+		}
+		for (const candidate of candidates) {
+			if (!candidate.selected) continue;
+			const m = pathManifest(candidate.source, candidate.parts);
+			const size = Buffer.byteLength(canonicalJson(m));
+			reserve(size);
+			manifests.push(m);
+			if (!this.files.has(paths(this.directory, m.manifestId))) {
+				added += size;
+				newFiles++;
+			}
+			added += Buffer.byteLength(canonicalJson(slimLink(m)));
+			replaced += Number(this.files.get(paths(this.directory, m.slimSourceId!))!.size);
+		}
+		// 旧 ID 是整份清单的提交点；树、清单和映射的净收益也须按整组计算，不能逐根决定。
+		let overhead = added - replaced;
+		// 中断后如果树和投影均已落盘，只需继续切换旧 ID，不重复估算已支付的分配量。
+		const checkGain = gain - overhead >= 4096 && newFiles > 0 && manifests.some(m => m.roots.length > 1);
+		const enough = () => hasPrivateGain(this.directory, plans, added, newFiles + manifests.length);
+		const lowGain = checkGain && !await enough();
+		if (lowGain) this.stats.lowGain += manifests.length;
+		if (manifests.length && (gain - overhead < 4096 || lowGain)) {
+			manifests.length = 0;
+			overhead = 0;
+			for (const plan of plans) {
+				plan.remove = plan.orphans;
+				plan.retained += plan.reclaimed - plan.orphan;
+				plan.reclaimed = plan.orphan;
+				plan.roots = plan.originalRoots;
+			}
+		}
+		this.stats.protected += candidates.length - manifests.length;
+		this.stats.candidates += manifests.length;
+		for (const plan of plans) {
+			this.stats.total += plan.total;
+			this.stats.mixed += plan.mixed;
+			this.stats.retained += plan.retained;
+			this.stats.orphan += plan.orphan;
+			this.stats.reclaim += plan.reclaimed;
+			this.stats.net += plan.reclaimed;
+			await verifyRemovals(plan.objects, plan.remove);
+		}
+		this.stats.net -= overhead;
+		if (execute && (manifests.length || plans.some(p => p.remove.length))) {
+			const recheck = async () => {
+				await this.unchanged();
+				if (!manifests.length) return;
+				await this.references.checkLogs();
+				for (const db of dbs) await db.baseline?.recheck();
+			};
+			await recheck();
+			if (manifests.length) {
+				// 核验日志和原文件期间可能出现新的写时复制对端。
+				if (checkGain && !await enough()) throw new Error("独占分配量已变化，停止精简");
+				for (const plan of plans) await publishTrees(plan.objects, plan);
+				for (const m of manifests) await this.publish(m.manifestId, m, false);
+			}
+			for (const plan of plans) {
+				await verifyPlan(plan, git, memory);
+				await preparePrune(plan.objects, false);
+			}
+			await recheck();
+			for (const m of manifests) await this.publish(m.slimSourceId!, slimLink(m), true);
+			await this.unchanged();
+			for (const plan of plans) {
+				await preparePrune(plan.objects, false);
+				await prune(plan.objects, plan.remove);
+			}
+		}
+		for (const plan of plans) this.pool.track(workspace, dirname(this.directory), plan.objects, plan.sources, plan.remove);
 	}
 }

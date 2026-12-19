@@ -1847,19 +1847,22 @@ export class SnapshotStore {
 			const git = repackStats();
 			if (gitMode) {
 				const action = mode === "resume" ? "resume" : mode === "usage-all" ? "usage" : execute ? "collect" : "preview";
+				const verify = (tree: string, entries: CapturedTreeEntry[]) => {
+					entries.sort((a, b) => comparePaths(a.relativePath, b.relativePath));
+					const closure = treeObjectClosure(tree, entries);
+					if (closure !== closures.get(tree)) throw new Error("清单与 Git 树内容不一致");
+					return closure;
+				};
+				if (slim) {
+					for (const root of index.trees.keys()) {
+						if (!targets.has(join(directory, "roots", root, "git", "objects"))) throw new Error("私有 Git 根不匹配");
+					}
+					await slim.inspect(memory, verify, execute, workspace);
+					return { git, shared: undefined };
+				}
 				for (const [root, trees] of index.trees) {
 					const objects = join(directory, "roots", root, "git", "objects");
 					if (!targets.has(objects)) throw new Error("私有 Git 根不匹配");
-					const verify = (tree: string, entries: CapturedTreeEntry[]) => {
-						entries.sort((a, b) => comparePaths(a.relativePath, b.relativePath));
-						const closure = treeObjectClosure(tree, entries);
-						if (closure !== closures.get(tree)) throw new Error("清单与 Git 树内容不一致");
-						return closure;
-					};
-					if (slim) {
-						await slim.inspect(objects, root, memory, verify, execute, workspace);
-						continue;
-					}
 					const part = repackStats();
 					const retained = mode === "deep-all" && packPool ? new Map<string, number>() : undefined;
 					try {

@@ -1,10 +1,12 @@
-import { lstat, readFile, rename, unlink } from "node:fs/promises";
+import { lstat, readFile, rename, statfs, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { fsyncDirectory } from "./atomic-fs.ts";
 import { checkPack, loosePath, packBase, packIndex, stamp, type Source } from "./git-object-analysis.ts";
 import { repackPending } from "./git-repack-transaction.ts";
+import { gitHelper, unshared } from "./native-git-delta.ts";
 import { checkOperation, reportOperationProgress } from "./operation-context.ts";
+import type { RootPlan } from "./slim-root.ts";
 import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
 
 const pending = /^pi-undo-slim-([a-f0-9]{40})\.idx$/;
@@ -60,6 +62,30 @@ async function confirm(objects: string, source: Source) {
 		if (stamp(await regularFile(path)) !== source.stamps[i]) throw new Error("精简来源已变化");
 	}
 	return files;
+}
+
+/** 只以迁移新增的独占回收量抵扣开销，不把孤立对象、共享块或旧清单算成必然收益。 */
+export async function hasPrivateGain(directory: string, plans: RootPlan[], bytes: number, files: number) {
+	if (process.platform !== "darwin") return true;
+	const disk = await statfs(directory);
+	if (disk.type !== 0x1a) return true;
+	const helper = await gitHelper(directory);
+	if (!helper) return true;
+	// 每个新文件至多再占一个块的取整开销，另留一块余量。
+	let needed = bytes + files * (disk.bsize - 1) + disk.bsize;
+	for (const { objects, remove, orphans } of plans) {
+		const excluded = new Set(orphans);
+		for (const source of await unshared(helper, objects, remove.filter(s => !excluded.has(s)))) {
+			checkOperation();
+			for (const [index, path] of paths(objects, source).entries()) {
+				const stat = await regularFile(path);
+				if (stamp(stat) !== source.stamps[index]) throw new Error("精简来源已变化");
+				needed -= Number(stat.blocks * 512n);
+			}
+			if (needed <= 0) return true;
+		}
+	}
+	return false;
 }
 
 export async function verifyRemovals(objects: string, remove: readonly Source[]) {
