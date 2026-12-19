@@ -11,6 +11,7 @@ import { bytes, checkDirectory } from "./storage-maintenance.ts";
 
 const CAPABILITY = "dedup-objects-v1";
 const PACK_CAPABILITY = "dedup-packs-v1";
+const POOL_CAPABILITY = "dedup-pool-v1";
 const SKIPPED = "已跳过去重：需要启用支持写时复制的原生助手和本地 APFS";
 const MAX_IDLE_OBJECTS = 128;
 export const IDLE_MIN_BYTES = 128 * 1024;
@@ -29,6 +30,7 @@ export function dedupReport(result: DedupResult | undefined, execute: boolean) {
 /** 只保留近期捕获的库内对象名。不保存全局索引、其他会话路径或引用计数。 */
 export class NativeObjectDedup {
 	private supported?: boolean;
+	private poolSupported?: boolean;
 	private readonly pending = new Map<string, Set<string>>();
 	private readonly recent = new Set<string>();
 	private queued = 0;
@@ -98,11 +100,21 @@ export class NativeObjectDedup {
 		return total;
 	}
 
+	async poolHelper(stores: string) {
+		if (!this.executable || !this.sessionsRoot || !await this.available(stores)) return;
+		this.poolSupported ??= await probeNativeCapability(this.executable, POOL_CAPABILITY, stores);
+		if (this.poolSupported) return this.executable;
+	}
+
 	async share(stores: string, targets: ReadonlyMap<string, ReadonlySet<string> | undefined>, execute: boolean,
-		peer?: string): Promise<DedupResult | undefined> {
+		peer?: string | { directory: string; kind: "loose" | "pack" }): Promise<DedupResult | undefined> {
 		if (!await this.available(stores) || !this.executable) return;
 		const root = privateRoot(stores);
+		const pool = typeof peer === "object" ? peer : undefined;
 		const siblings = this.sessionsRoot && dirname(dirname(root)) === await realpath(this.sessionsRoot).catch(() => undefined);
+		if (pool && (!await this.poolHelper(stores) || await repackPending(pool.directory))) return;
+		const capability = pool ? POOL_CAPABILITY : peer ? PACK_CAPABILITY : CAPABILITY;
+		const source = pool ? [this.sessionsRoot!, pool.directory] : typeof peer === "string" ? [peer] : [];
 		let count = 0, size = 0, index = 0;
 		for (const [directory, ids] of targets) {
 			checkOperation();
@@ -116,8 +128,8 @@ export class NativeObjectDedup {
 			const salt = randomBytes(16).toString("hex");
 			const result = await runSupervisedProcess({
 				command: this.executable, cwd: directory,
-				args: ["--" + (peer ? PACK_CAPABILITY : CAPABILITY), directory, String(meta.dev), String(meta.ino), execute ? "apply" : "preview",
-					siblings ? "siblings" : "local", salt, ...(peer ? [peer] : []), ...(ids ?? [])],
+				args: ["--" + capability, directory, String(meta.dev), String(meta.ino), execute ? "apply" : "preview",
+					pool?.kind ?? (siblings ? "siblings" : "local"), salt, ...source, ...(ids ?? [])],
 				...operationProcessOptions(3_600_000), outputLimitBytes: 8192, outputOverflow: "terminate",
 				diagnosticCommand: "native:dedup-objects",
 			});

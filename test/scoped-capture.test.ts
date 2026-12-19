@@ -93,12 +93,59 @@ it.for(["git", "files"])("%s 只采集可核验 Bash 目标，删除可恢复；
 			invoke("bash", { command: "test -f value.txt && wc -c < value.txt" }), fauxAssistantMessage("完成")]);
 		await h.session.prompt("修改后执行未知命令");
 		const second = await snapshot(h);
-		expect(second.before.coverage).toBe("complete");
 		expect(second.cp.changedPaths).toEqual(["value.txt"]);
-		expect(await storedBytes(temp.sessionDir, backend)).toBeGreaterThan(2 * 1024 * 1024);
+		if (backend === "git") {
+			expect(second.before.scopePaths).toEqual(second.cp.changedPaths);
+			expect(second.after.scopePaths).toEqual(second.cp.changedPaths);
+			expect(await storedBytes(temp.sessionDir, backend)).toBeLessThan(1024 * 1024);
+		} else {
+			expect(second.before.coverage).toBe("complete");
+			expect(await storedBytes(temp.sessionDir, backend)).toBeGreaterThan(2 * 1024 * 1024);
+		}
 		await h.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("before\n");
 	} finally { await closeHarness(h, temp.sessionDir); }
+});
+
+it.for(["0", "1"])("Git 完整观察后按归属保留压缩文件，重启可撤销重做；强制完整捕获=%s", async (full) => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+	vi.stubEnv("PI_UNDO_FULL_CAPTURE", full);
+	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
+	let next: SdkHarness | undefined;
+	const other = join(temp.workspace, "无关.pkg"), target = join(temp.workspace, "修改.ZIP");
+	const asset = randomBytes(16 * 1024 * 1024), original = randomBytes(256 * 1024);
+	try {
+		await writeFile(other, asset);
+		await writeFile(target, original);
+		h.faux.setResponses([
+			invoke("bash", { command: "test -f value.txt && wc -c < value.txt" }),
+			invoke("write", { path: "修改.ZIP", content: "新版本" }), fauxAssistantMessage("完成"),
+		]);
+		await h.session.prompt("运行脚本，再替换压缩文件");
+		const { cp, before, after } = await snapshot(h);
+		expect(cp.changedPaths).toEqual(["修改.ZIP"]);
+		const size = await storedBytes(temp.sessionDir, "git");
+		if (full === "1") {
+			expect(before.coverage).toBe("complete");
+			expect(size).toBeGreaterThan(asset.length);
+		} else {
+			expect(before.scopePaths).toEqual(cp.changedPaths);
+			expect(after.scopePaths).toEqual(cp.changedPaths);
+			expect(size).toBeLessThan(1024 * 1024);
+		}
+		const file = h.session.sessionFile!;
+		await closeHarness(h, temp.sessionDir);
+		next = await createHarness({ workspace: temp.workspace, agentDir: temp.agentDir, tools, sessionManager: SessionManager.open(file) });
+		await next.session.prompt("/undo");
+		expect((await readFile(target)).equals(original)).toBe(true);
+		await next.session.prompt("/redo");
+		expect(await readFile(target, "utf8")).toBe("新版本");
+		expect((await readFile(other)).equals(asset)).toBe(true);
+		if (full === "0") expect(await storedBytes(temp.sessionDir, "git")).toBeLessThan(1024 * 1024);
+	} finally {
+		if (next) await closeHarness(next, temp.sessionDir);
+		await closeHarness(h, temp.sessionDir);
+	}
 });
 
 it.for(["git", "files"])("%s 字面量重命名保留源和目标旧版本，不捕获无关内容", async (backend) => {

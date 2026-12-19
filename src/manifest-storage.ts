@@ -4,8 +4,8 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { gzip, gunzip } from "node:zlib";
 
 import { fsyncDirectory, stageJsonReplacement, writeContentAddressed } from "./atomic-fs.ts";
-import { canonicalJson, checksum } from "./encoding.ts";
-import type { SnapshotManifest } from "./model.ts";
+import { canonicalJson, checksum, parseInspectionProof } from "./encoding.ts";
+import type { ManifestId, SnapshotManifest } from "./model.ts";
 import { checkOperation, reportOperationProgress } from "./operation-context.ts";
 import { checkDirectory, regularFile, recheckFile } from "./storage-maintenance.ts";
 
@@ -14,6 +14,24 @@ export const PROOF_DIRECTORY = "ignored-v1";
 export const MIN_PROOF_BYTES = 8 * 1024;
 const MAX_EXPANDED_BYTES = 256 * 1024 * 1024;
 const FORMAT = "pi-undo:compact-v1";
+
+const SLIM = "pi-undo:slim-v1";
+
+export function slimLink(manifest: SnapshotManifest) {
+	const link = { format: SLIM, source: manifest.slimSourceId, target: manifest.manifestId };
+	return { ...link, checksum: checksum(canonicalJson(link)) };
+}
+
+/** 旧 ID 只允许解析到同库、与原 ID 双向绑定的内容寻址清单。不接受文件路径或链式跳转。 */
+export function slimTarget(value: unknown, source: ManifestId): ManifestId | undefined {
+	const link = value as ReturnType<typeof slimLink> | null;
+	if (link?.format !== SLIM) return;
+	if (link.source !== source || typeof link.target !== "string" || !/^[0-9a-f]{64}$/.test(link.target) ||
+		link.target === source || link.checksum !== checksum(canonicalJson({ format: SLIM, source, target: link.target }))) {
+		throw new Error("精简清单引用损坏");
+	}
+	return link.target;
+}
 
 interface ProofReference { gzip: string; bytes: number }
 export interface ProofStamp { id: string; digest: string }
@@ -54,7 +72,30 @@ export async function verifyProofStamps(directory: string, stamps: readonly Proo
 	}
 }
 
-export async function decodeManifest(directory: string, bytes: Buffer) {
+/** 只在一个库的精简扫描期间持有。每次重新读取并核对压缩字节，限制常驻的展开量。 */
+export class InspectionProofCache {
+	private readonly proofs = new Map<string, readonly string[]>();
+	private bytes = 0;
+
+	async read(packed: Buffer, ref: ProofReference, digest: string) {
+		const key = ref.gzip + ":" + ref.bytes + ":" + digest;
+		const found = this.proofs.get(key);
+		if (found) return found;
+		const raw = await expand(packed, ref);
+		const limit = 16 * 1024 * 1024;
+		if (raw.length > limit) return JSON.parse(raw.toString("utf8"));
+		const parsed = parseInspectionProof(raw);
+		if (this.bytes + raw.length > limit) {
+			this.proofs.clear();
+			this.bytes = 0;
+		}
+		this.proofs.set(key, parsed);
+		this.bytes += raw.length;
+		return parsed;
+	}
+}
+
+export async function decodeManifest(directory: string, bytes: Buffer, cache?: InspectionProofCache) {
 	const value = JSON.parse(bytes.toString("utf8"));
 	if (value?.format !== FORMAT) return { value, stamps: undefined };
 	const manifest = value.manifest;
@@ -73,8 +114,9 @@ export async function decodeManifest(directory: string, bytes: Buffer) {
 		}
 		remaining -= ref.bytes;
 		const packed = await readProof(dir, ref.gzip);
-		root.ignoredPresentPaths = JSON.parse((await expand(packed, ref)).toString("utf8"));
-		stamps.push({ id: ref.gzip, digest: checksum(packed) });
+		const digest = checksum(packed);
+		root.ignoredPresentPaths = cache ? await cache.read(packed, ref, digest) : JSON.parse((await expand(packed, ref)).toString("utf8"));
+		stamps.push({ id: ref.gzip, digest });
 	}
 	if (!stamps.length) throw new Error("压缩清单缺少路径引用");
 	return { value: manifest, stamps };
@@ -126,7 +168,7 @@ export async function compactManifest(path: string,
 	const original = await readFile(path);
 	if (verified && checksum(original) !== validate.verifiedDigest) throw new Error("核验后清单已变化");
 	const value = JSON.parse(original.toString("utf8"));
-	if (value?.format === FORMAT) return;
+	if (value?.format === FORMAT || value?.format === SLIM) return;
 	const manifest = verified ? value as SnapshotManifest : validate(value);
 	if (!manifest) return;
 	const encoded = await encodeManifest(directory, manifest, preview);

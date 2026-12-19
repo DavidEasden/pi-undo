@@ -1,0 +1,207 @@
+import { createReadStream } from "node:fs";
+import { lstat, readFile, readdir } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { createInterface } from "node:readline";
+
+import { assertCursor, canonicalJson, checksum } from "./encoding.ts";
+import type { SnapshotManifest } from "./model.ts";
+import { checkOperation, reportOperationProgress } from "./operation-context.ts";
+import { checkpointFromEntry, isCheckpointChainTrusted, type SessionEntry } from "./session-state.ts";
+import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
+
+function id(value: unknown): string {
+	if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)) throw new Error("历史引用格式无效");
+	return value;
+}
+
+async function exists(path: string) {
+	return lstat(path).catch(error => { if (error.code !== "ENOENT") throw error; });
+}
+
+async function json(path: string) {
+	if ((await regularFile(path)).size > 32n * 1024n * 1024n) throw new Error("历史索引过大");
+	return JSON.parse(await readFile(path, "utf8"));
+}
+
+/** 不按当前分支裁剪。子代理、分叉及归档会话可能引用同一个旧 ID。 */
+export class SlimReferences {
+	readonly roots: string[] = [];
+	readonly paths = new Map<string, Set<string>>();
+	readonly protected = new Set<string>();
+	readonly legacy = new Set<string>();
+	private readonly owners = new Map<string, string>();
+	private readonly directories = new Map<string, string>();
+	private readonly starts = new Set<string>();
+	private readonly files = new Map<string, string>();
+
+	private async stamp(path: string) {
+		const s = await regularFile(path);
+		return [s.dev, s.ino, s.size, s.ctimeNs].join(":");
+	}
+
+	private async scanLog(file: string) {
+		const stamp = await this.stamp(file);
+		const stream = createReadStream(file, { encoding: "utf8" });
+		const lines = createInterface({ input: stream, crlfDelay: Infinity });
+		const starts = new Map<string, string>();
+		const entries = new Map<string, SessionEntry>(), positions = new Map<string, number>();
+		const seen = new Set<string>();
+		let header: string | undefined;
+		try {
+			for await (const line of lines) {
+				checkOperation();
+				if (!line.trim()) continue;
+				const entry = JSON.parse(line);
+				if (header === undefined) {
+					// 旁置日志也可能是 JSONL。没有合法会话头时只保护引用，不授予精简权限。
+					header = entry?.type === "session" && [entry.id, entry.timestamp, entry.cwd].every(v => typeof v === "string")
+						? checksum(canonicalJson({ id: entry.id, timestamp: entry.timestamp, cwd: entry.cwd })) : "";
+				}
+				if (header && typeof entry?.id === "string" && entry.type !== "session") {
+					if (entries.has(entry.id)) throw new Error("会话记录 ID 重复");
+					positions.set(entry.id, entries.size);
+					// 链校验只用父子关系和角色，不保留消息、工具输出及附件。
+					const { id, type, parentId, customType } = entry;
+					const stub = { id, type, parentId, customType, message: { role: entry.message?.role },
+						data: customType === "pi-undo:barrier" ? entry.data : undefined };
+					entries.set(id, stub);
+				}
+				if (entry?.type !== "custom" || !entry.customType?.startsWith("pi-undo:")) continue;
+				const data = entry.data;
+				switch (entry.customType) {
+					case "pi-undo:checkpoint": {
+						const cp = checkpointFromEntry(entry, data.sessionIdentity);
+						if (seen.has(cp.checkpointId)) throw new Error("检查点 ID 重复");
+						seen.add(cp.checkpointId);
+						let trusted = !!header && isCheckpointChainTrusted(cp, entry.id, positions, entries);
+						// 文件顺序包含分叉。不能仅凭一个更早出现的用户节点授权另一条分支上的投影。
+						let ancestor: string | null | undefined = cp.endLeafId;
+						while (trusted && ancestor !== cp.userEntryId) {
+							const parent: string | null | undefined = ancestor && entries.get(ancestor)?.parentId;
+							if (!parent || !ancestor || !positions.has(parent) || positions.get(parent)! >= positions.get(ancestor)!) trusted = false;
+							ancestor = parent;
+						}
+						const owner = join(dirname(file), ".pi-undo");
+						const paths = [...cp.changedPaths, ...(cp.review ?? []).map(f => f.path)];
+						const start = starts.get(cp.startEntryId);
+						if (start === cp.beforeManifestId) starts.delete(cp.startEntryId);
+						for (const key of [cp.beforeManifestId, cp.afterManifestId]) {
+							if (!cp.writeScope) this.legacy.add(key);
+							if (!trusted || !cp.writeScope || cp.sessionIdentity.headerChecksum !== header || resolve(cp.sessionIdentity.path) !== file ||
+								(this.owners.has(key) && this.owners.get(key) !== owner) ||
+								paths.length > 8192 || paths.includes(".") || (paths.length && cp.beforeManifestId === cp.afterManifestId)) {
+								this.protected.add(key);
+								continue;
+							}
+							this.owners.set(key, owner);
+							const scope = this.paths.get(key) ?? new Set<string>();
+							for (const path of paths) scope.add(path);
+							this.paths.set(key, scope);
+						}
+						break;
+					}
+					case "pi-undo:start":
+						if (starts.has(entry.id)) throw new Error("重复的轮次起点");
+						if (data.beforeManifestId !== undefined) starts.set(entry.id, id(data.beforeManifestId));
+						break;
+					case "pi-undo:cursor": {
+						const cursor = assertCursor(data);
+						this.protected.add(cursor.targetManifestId);
+						this.protected.add(cursor.rollbackManifestId);
+						break;
+					}
+					case "pi-undo:barrier":
+					case "pi-undo:review":
+						for (const m of line.match(/[a-f0-9]{64}/g) ?? []) this.protected.add(m);
+						break;
+					default: throw new Error("未知的撤销控制记录，无法确认精简范围");
+				}
+			}
+		} finally { lines.close(); stream.destroy(); }
+		for (const key of starts.values()) this.starts.add(key);
+		if (stamp !== await this.stamp(file)) throw new Error("会话日志在核对期间发生变化");
+		this.files.set(file, stamp);
+	}
+
+	async scan(sessions: string) {
+		const visit = async (dir: string, depth: number) => {
+			if (depth > 32) throw new Error("会话目录嵌套过深");
+			await checkDirectory(dir);
+			this.directories.set(dir, String((await lstat(dir, { bigint: true })).ctimeNs));
+			for (const item of await readdir(dir, { withFileTypes: true })) {
+				checkOperation();
+				const path = join(dir, item.name);
+				if (item.isSymbolicLink()) throw new Error("会话目录存在链接，无法确认引用");
+				if (item.name === ".pi-undo") {
+					await checkDirectory(path);
+					const parts = relative(sessions, dir).split(sep);
+					if (/^--.*--$/.test(parts[0]!) && (parts.length === 1 || /^run-\d+$/.test(parts.at(-1)!))) this.roots.push(path);
+					await this.protectIndexes(path);
+				} else if (item.isDirectory()) await visit(path, depth + 1);
+				else if (item.name.endsWith(".jsonl")) {
+					reportOperationProgress("核对会话引用 " + (this.files.size + 1));
+					await this.scanLog(path);
+				}
+			}
+		};
+		await visit(sessions, 0);
+		for (const key of this.starts) this.protected.add(key);
+		// 片段合并需要检查点之外的原始版本。无法核验的登记不当作无引用。
+		const lineage = join(sessions, "..", "pi-undo-workspaces-v1", "file-versions-v1", "lineage-v1");
+		if (await exists(lineage)) {
+			await checkDirectory(lineage);
+			this.directories.set(lineage, String((await lstat(lineage, { bigint: true })).ctimeNs));
+		}
+		if (this.directories.has(lineage)) for (const name of await directoryNames(lineage)) {
+			checkOperation();
+			if (!name.startsWith("edge-")) continue;
+			const file = join(lineage, name);
+			this.files.set(file, await this.stamp(file));
+			const { value, digest } = await json(file);
+			if (digest !== checksum(canonicalJson(["edge", value.after, value]))) throw new Error("片段版本无法核验");
+			if (value.backend !== "git") continue;
+			for (const key of [id(value.left), id(value.right)]) {
+				if (!this.paths.get(key)?.has(value.path)) this.protected.add(key);
+			}
+		}
+	}
+
+	async checkLogs() {
+		for (const [dir, stamp] of this.directories) {
+			await checkDirectory(dir);
+			if (String((await lstat(dir, { bigint: true })).ctimeNs) !== stamp) throw new Error("会话目录已变化，请重试");
+		}
+		for (const [file, stamp] of this.files) {
+			checkOperation();
+			if (stamp !== await this.stamp(file)) throw new Error("会话日志已变化，请重试");
+		}
+	}
+
+	async protectIndexes(root: string) {
+		const index = join(root, "checkpoint-after");
+		if (await exists(index)) for (const sub of await directoryNames(index)) {
+			for (const name of await directoryNames(join(index, sub))) {
+				checkOperation();
+				const { checksum: digest, ...item } = await json(join(index, sub, name));
+				if (digest !== checksum(canonicalJson(item))) throw new Error("物化索引无法核验");
+				this.protected.add(id(item.beforeManifestId));
+				this.protected.add(id(item.afterManifestId));
+			}
+		}
+		const cache = join(root, "durable-cache");
+		if (await exists(cache) && (await directoryNames(cache)).includes("index.json")) {
+			const index = await json(join(cache, "index.json"));
+			if (index.schemaVersion !== 1 || !Array.isArray(index.entries)) throw new Error("恢复缓存索引无法核验");
+			for (const item of index.entries) {
+				this.protected.add(id(item.currentManifestId));
+				this.protected.add(id(item.targetManifestId));
+			}
+		}
+	}
+
+	scope(m: SnapshotManifest, root: string) {
+		if (m.coverage !== "complete" || m.roots.length !== 1 || m.roots[0]?.state !== "active" ||
+			this.protected.has(m.manifestId) || this.owners.get(m.manifestId) !== root) return;
+		return this.paths.get(m.manifestId);
+	}
+}

@@ -208,8 +208,7 @@ fn session_name(name: &str) -> bool {
     name.starts_with("--") && name.ends_with("--")
 }
 
-/// 仅在 Pi 默认会话布局中读取平级私有库。自定义会话目录绝不向上搜索。
-fn peers(path: &Path, siblings: bool) -> Result<Vec<PathBuf>, String> {
+fn private_root(path: &Path) -> Result<&Path, String> {
     let files = path.ends_with("blobs");
     let ancestor = |n| path.ancestors().nth(n).ok_or("对象库路径无效");
     let store = ancestor(if files { 1 } else { 4 })?;
@@ -228,6 +227,41 @@ fn peers(path: &Path, siblings: bool) -> Result<Vec<PathBuf>, String> {
     {
         return Err("不是私有对象目录".into());
     }
+    Ok(private)
+}
+
+// 精简池只接受本轮显式指定的单个 Git 对端。不遍历子代理的上级目录寻找其他库。
+fn pool_member(path: &Path, sessions: &Path) -> Result<(), String> {
+    let private = private_root(path)?;
+    let relative = private
+        .parent()
+        .and_then(|p| p.strip_prefix(sessions).ok())
+        .ok_or("对象库不在会话根内")?;
+    let mut parts = relative.iter();
+    let top = parts.next().and_then(OsStr::to_str).ok_or("缺少会话名")?;
+    let child = parts.as_path();
+    if !path.ends_with("git/objects")
+        || !sessions.ends_with("sessions")
+        || !sessions.is_absolute()
+        || !session_name(top)
+        || child.iter().any(|n| n == ".pi-undo")
+        || (!child.as_os_str().is_empty()
+            && !child
+                .file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|s| s.strip_prefix("run-"))
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+        || fs::canonicalize(path).as_deref().ok() != Some(path)
+    {
+        return Err("精简池对象库路径无效".into());
+    }
+    Ok(())
+}
+
+/// 仅在 Pi 默认会话布局中读取平级私有库。自定义会话目录绝不向上搜索。
+fn peers(path: &Path, siblings: bool) -> Result<Vec<PathBuf>, String> {
+    let files = path.ends_with("blobs");
+    let private = private_root(path)?;
     let session = private.parent().ok_or("缺少会话目录")?;
     let mut roots = vec![private.to_owned()];
     if siblings
@@ -274,10 +308,10 @@ fn share(
     name: &str,
     device: u64,
     stage: Option<&Stage>,
+    directed: bool,
 ) -> io::Result<u64> {
     let (original, before) = regular(&target.directory, name, device)?;
-    let pack = shard == "pack";
-    if pack && !private_data(&original)? {
+    if directed && !private_data(&original)? {
         return Ok(0);
     }
     let mut lowest = clone_id(&original)?;
@@ -303,8 +337,8 @@ fn share(
             continue;
         }
         let Ok(id) = clone_id(&source) else { continue };
-        // 整包只向本轮先核验且保留的唯一来源合并，松散对象仍按克隆 ID 排序。
-        if id < lowest || (pack && id != lowest) {
+        // 定向池已核验唯一来源；普通去重仍按克隆 ID 排序。
+        if id < lowest || (directed && id != lowest) {
             lowest = id;
             selected = Some((source, meta));
         }
@@ -323,7 +357,7 @@ fn share(
     Ok(before.len())
 }
 
-pub(crate) fn run(mut args: impl Iterator<Item = String>, packs: bool) -> Result<(), String> {
+pub(crate) fn run(mut args: impl Iterator<Item = String>, command: &str) -> Result<(), String> {
     let path = PathBuf::from(args.next().ok_or("缺少目标目录")?);
     let dev: u64 = args
         .next()
@@ -338,7 +372,17 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, packs: bool) -> Result
         Some("preview") => false,
         _ => return Err("无效的去重参数".into()),
     };
-    let siblings = args.next().as_deref() == Some("siblings");
+    let mode = args.next().ok_or("缺少去重范围")?;
+    let pool = command == "--dedup-pool-v1";
+    let packs = if pool {
+        match mode.as_str() {
+            "pack" => true,
+            "loose" => false,
+            _ => return Err("精简池对象类型无效".into()),
+        }
+    } else {
+        command == "--dedup-packs-v1"
+    };
     let salt = args
         .next()
         .filter(|s| hex(s, 32))
@@ -357,9 +401,20 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, packs: bool) -> Result
         println!(r#"{{"ok":true,"unsupported":true}}"#);
         return Ok(());
     }
-    let mut sources = peers(&path, siblings)?;
     let files = path.ends_with("blobs");
-    if packs {
+    let mut sources = if pool {
+        let sessions = PathBuf::from(args.next().ok_or("缺少会话根目录")?);
+        let peer = PathBuf::from(args.next().ok_or("缺少精简池来源库")?);
+        pool_member(&path, &sessions)?;
+        pool_member(&peer, &sessions)?;
+        if path == peer {
+            return Err("精简池不能引用自身".into());
+        }
+        vec![peer]
+    } else {
+        peers(&path, mode == "siblings")?
+    };
+    if packs && !pool {
         if files {
             return Err("文件后端不支持 Git 整包去重".into());
         }
@@ -387,8 +442,8 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, packs: bool) -> Result
             .or_default()
             .push(name.to_owned());
     }
-    if packs && wanted.is_empty() {
-        return Err("缺少待核验的包".into());
+    if (packs || pool) && wanted.is_empty() {
+        return Err("缺少待核验的对象".into());
     }
     let mut count = 0u64;
     let mut bytes = 0u64;
@@ -434,8 +489,15 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, packs: bool) -> Result
             }
             for name in names {
                 // 竞争、缺失、权限或字节不匹配时不借用；目录绑定变化则中止整次维护。
-                if let Ok(size) = share(&dir, &sources, &shard, &name, dev, stage.as_ref())
-                    && size > 0
+                if let Ok(size) = share(
+                    &dir,
+                    &sources,
+                    &shard,
+                    &name,
+                    dev,
+                    stage.as_ref(),
+                    packs || pool,
+                ) && size > 0
                 {
                     count += 1;
                     bytes += size;

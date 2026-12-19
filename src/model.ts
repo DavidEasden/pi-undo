@@ -70,6 +70,8 @@ export interface SnapshotManifest {
 	readonly coverage: string;
 	/** 工具快照额外保存已核验的路径全集；未列出的路径既不证明存在，也不证明缺失。 */
 	readonly scopePaths?: readonly string[];
+	/** 历史投影绑定原始清单 ID，禁止用其他路径清单替换。 */
+	readonly slimSourceId?: ManifestId;
 	readonly roots: readonly SnapshotRoot[];
 	readonly createdAt: string;
 }

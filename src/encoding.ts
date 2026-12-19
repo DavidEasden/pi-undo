@@ -125,6 +125,12 @@ export function assertManifest(value: unknown): SnapshotManifest {
 	const record = assertRecord(value, "invalid_manifest", "manifest 必须是对象");
 	assertSchemaVersion(record, "manifest");
 	assertManifestFields(record);
+	if (record.slimSourceId !== undefined) {
+		assertManifestId(record.slimSourceId);
+		if (record.scopePaths === undefined && record.coverage !== "paths:" + checksum("[]")) {
+			fail("invalid_manifest", "精简清单缺少路径范围");
+		}
+	}
 	if (record.scopePaths !== undefined) {
 		const paths = record.scopePaths;
 		if (!record.coverage.startsWith("paths:") || !Array.isArray(paths) || !paths.length ||
@@ -276,6 +282,17 @@ function sameStrings(left: readonly string[], right: readonly string[]): boolean
 	return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
+// 仅收录由本模块解析、完整校验并冻结的纯字符串数组；不信任外部传入的冻结对象。
+const proofJson = new WeakMap<readonly string[], string>();
+
+export function parseInspectionProof(raw: Buffer) {
+	const paths: unknown = JSON.parse(raw.toString("utf8"));
+	assertIgnoredPresentPaths(paths);
+	Object.freeze(paths);
+	proofJson.set(paths, JSON.stringify(paths));
+	return paths;
+}
+
 function encodeJson(value: unknown, ancestors: Set<object>): string {
 	if (value === null) {
 		return "null";
@@ -307,6 +324,8 @@ function encodeJson(value: unknown, ancestors: Set<object>): string {
 	}
 
 	if (Array.isArray(value)) {
+		const proof = proofJson.get(value);
+		if (proof !== undefined) return proof;
 		ancestors.add(value);
 		try {
 			if (Object.getOwnPropertySymbols(value).length > 0) {
@@ -464,6 +483,7 @@ function assertIgnoredPresentPaths(value: unknown): asserts value is string[] {
 	if (!Array.isArray(value)) {
 		fail("invalid_manifest", "root ignoredPresentPaths 必须是数组");
 	}
+	if (proofJson.has(value)) return;
 	let previous: string | undefined;
 	const paths = new Set<string>();
 	for (let index = 0; index < value.length; index += 1) {

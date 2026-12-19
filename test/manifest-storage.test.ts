@@ -7,7 +7,7 @@ import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import { optimizeSessions } from "../src/global-history-dedup.ts";
-import { PROOF_DIRECTORY } from "../src/manifest-storage.ts";
+import { decodeManifest, InspectionProofCache, PROOF_DIRECTORY } from "../src/manifest-storage.ts";
 import type { ManifestId, SnapshotManifest } from "../src/model.ts";
 import { currentOperationContext } from "../src/operation-context.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
@@ -68,6 +68,24 @@ it.for(["git", "files"])("%s 重复观察复用清单但不复用对象身份；
 			expect(await restarted.loadManifest(m.manifestId)).toEqual(m);
 			await restarted.assertComplete(m.manifestId);
 		}
+	} finally { await t.discovery.dispose(); }
+});
+
+it("精简扫描复用已校验的不可变路径列表，但不会掩盖磁盘损坏或错误的引用长度", async () => {
+	const t = await fixture();
+	try {
+		const cache = new InspectionProofCache();
+		const bytes = await readFile(t.path(t.first));
+		const read = async () => (await decodeManifest(t.dir, bytes, cache)).value;
+		const first = await read(), second = await read();
+		expect(first.roots[0].ignoredPresentPaths).toBe(second.roots[0].ignoredPresentPaths);
+		expect(Object.isFrozen(first.roots[0].ignoredPresentPaths)).toBe(true);
+		expect(canonicalJson(first)).toEqual(canonicalJson(t.first));
+		const invalid = JSON.parse(bytes.toString());
+		invalid.manifest.roots[0].ignoredPresentPaths.bytes++;
+		await expect(decodeManifest(t.dir, Buffer.from(JSON.stringify(invalid)), cache)).rejects.toThrow();
+		await writeFile(t.proof, "损坏");
+		await expect(read()).rejects.toThrow();
 	} finally { await t.discovery.dispose(); }
 });
 

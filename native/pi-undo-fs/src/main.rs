@@ -144,7 +144,7 @@ fn run() -> Result<(), String> {
             // 增量变更探测目前只在 macOS 的 FSEvents 监听上提供；
             // Linux 继续使用 inotify 的目录缓存路径，避免把未验证语义当成完整覆盖。
             #[cfg(target_os = "macos")]
-            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3","publish-small-blobs-v1","dedup-objects-v1","dedup-packs-v1","sync-pack-targets-v1","sync-version-shards-v1","git-read-batch-v1","git-delta-v1","git-delta-many-v1"]}"#;
+            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3","publish-small-blobs-v1","dedup-objects-v1","dedup-packs-v1","dedup-pool-v1","sync-pack-targets-v1","sync-version-shards-v1","git-read-batch-v1","git-delta-v1","git-delta-many-v1"]}"#;
             #[cfg(target_os = "linux")]
             let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","restore-files-v2","restore-files-v3","git-delta-v1","git-delta-many-v1"]}"#;
             println!("{capabilities}");
@@ -173,8 +173,11 @@ fn run() -> Result<(), String> {
         return git_delta::run(std::env::args().skip(2));
     }
     #[cfg(target_os = "macos")]
-    if first == "--dedup-objects-v1" || first == "--dedup-packs-v1" {
-        return dedup::run(std::env::args().skip(2), first == "--dedup-packs-v1");
+    if matches!(
+        first.as_str(),
+        "--dedup-objects-v1" | "--dedup-packs-v1" | "--dedup-pool-v1"
+    ) {
+        return dedup::run(std::env::args().skip(2), &first);
     }
     #[cfg(target_os = "macos")]
     if first == "--git-read-batch-v1" {

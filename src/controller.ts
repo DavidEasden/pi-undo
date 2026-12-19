@@ -51,6 +51,10 @@ export interface ControllerDependencies {
 	readonly ownedPaths?: (paths: readonly string[]) => Promise<readonly string[]>;
 	readonly beginToolWrites?: () => void;
 	readonly takeToolWrites?: () => Promise<RunWrites | undefined>;
+	readonly persistToolSnapshots?: (before: SnapshotManifest, after: SnapshotManifest, paths: readonly string[],
+		review: readonly ManualFile[], run: RunWrites) => Promise<{ before: SnapshotManifest; after: SnapshotManifest }>;
+	readonly isObservation?: (id: ManifestId) => Promise<boolean>;
+	readonly discardObservations?: () => Promise<void>;
 	readonly requiresToolProof?: () => boolean;
 	readonly getPhysicalLeafId?: () => string | null;
 	readonly archivedCheckpoints?: () => readonly CheckpointRecord[];
@@ -713,7 +717,8 @@ export class UndoControllerImpl implements UndoController {
 		try {
 			staged.startEntryId = await this.dependencies.appendControl("pi-undo:start", {
 				schemaVersion: 1,
-				beforeManifestId: staged.before.manifestId,
+				...((await this.dependencies.isObservation?.(staged.before.manifestId))
+					? { inputCapturePending: true } : { beforeManifestId: staged.before.manifestId }),
 				sourceLogicalLeaf: staged.sourceLogicalLeaf,
 			});
 			if (this.staged.startEntryId === null) {
@@ -837,7 +842,10 @@ export class UndoControllerImpl implements UndoController {
 		const settled = this.runBackground(async () => {
 			const writes = await this.dependencies.takeToolWrites?.();
 			try { await this.settleRun(run, writes); }
-			finally { await writes?.versionsReady; }
+			finally {
+				try { await writes?.versionsReady; }
+				finally { await this.dependencies.discardObservations?.().catch(rethrowOperationFailure); }
+			}
 		}, true);
 		this.settling = settled.finally(() => {
 			this.settling = undefined;
@@ -1026,6 +1034,14 @@ export class UndoControllerImpl implements UndoController {
 			if (toolWrites?.witnesses && after.manifestId !== checkpointBefore.manifestId) {
 				const known = new Set([...changedPaths, ...(draft?.files.map((f) => f.path) ?? [])]);
 				for (const path of toolWrites.witnesses.keys()) if (!known.has(path)) unverified.add(path);
+			}
+			if (!toolWrites && await this.dependencies.isObservation?.(checkpointBefore.manifestId)) {
+				throw new Error("临时观察缺少写入凭据");
+			}
+			if (toolWrites && this.dependencies.persistToolSnapshots) {
+				const stored = await this.dependencies.persistToolSnapshots(checkpointBefore, after, changedPaths, draft?.files ?? [], toolWrites);
+				checkpointBefore = stored.before;
+				after = stored.after;
 			}
 			const checkpoint = createCheckpoint(this.dependencies.sessionIdentity, { ...staged, before: checkpointBefore }, after, changedPaths, userEntryId,
 				endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)), draft, unverified.size);

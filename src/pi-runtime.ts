@@ -131,7 +131,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		: new SnapshotStore({ storeRoot: privateRoot, discovery, sessionsRoot });
 	// 工具窗口内每侧的真实 HEAD 独立绑定快照，不能从当前 HEAD 或按拓扑 fingerprint 覆盖的缓存倒推。
 	const toolTopologies = new WeakMap<SnapshotManifest, RootTopology>();
-	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, (paths) => capture(paths),
+	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, (paths) => capture(paths, undefined, true),
 		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths, excluded) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
 			return manualObservationConflicts(restore, left, right, paths, excluded);
@@ -166,18 +166,22 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		}
 		return topology;
 	};
-	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void) => {
+	const temporary = (topology: RootTopology) => backend === "git" && proofEnabled && process.env.PI_UNDO_FULL_CAPTURE !== "1" &&
+		topology.roots.length === 1 && topology.roots[0]?.state === "active";
+	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing = false) => {
 		await ownership.checkIdentity();
 		const topology = rememberTopology(await discovery.discover(context.cwd));
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
-		const manifest = await store.capture(topology, scopePaths, {
+		const captureOptions = {
 			onWorkspaceObserved, topologyAlreadyValidated: true, recordScope: true,
 			// 此处刚完成 discover；工具链结算另按实际写入凭据核对范围，
 			// post-capture topology 校验在锁内是冗余的，跳过以节省一次全量目录扫描。
 			skipPostTopologyCheck: true,
-		});
+		};
+		const manifest = observing && !scopePaths && temporary(topology) ? await store.observe(topology, captureOptions)
+			: await store.capture(topology, scopePaths, captureOptions);
 		toolTopologies.set(manifest, topology);
 		return manifest;
 	};
@@ -213,7 +217,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		}
 		rememberTopology(topology);
 		const scope = onWorkspaceObserved ? undefined : baseline.scopePaths;
-		return store.captureBaseline(topology, baseline, scope, {
+		const captureOptions = {
 			onWorkspaceObserved, topologyAlreadyValidated: true, recordScope: true,
 			deferMaintenance: true,
 			...(options.skipBaselineProbe === true ? { skipBaselineProbe: true } : {}),
@@ -222,7 +226,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			skipPostTopologyCheck: true,
 			onDiagnostics,
 			onTiming,
-		});
+		};
+		return !scope && temporary(topology) && (onWorkspaceObserved || await store.isObservation(baseline.manifestId))
+			? store.observe(topology, captureOptions, baseline) : store.captureBaseline(topology, baseline, scope, captureOptions);
 	};
 	const recoveryBackups: string[] = [];
 	let preservedCurrent = false;
@@ -572,7 +578,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return boundary < 0 ? [] : sessionStateFor(session, branch[boundary]!.id as string).getCheckpoints(sessionIdentity);
 		},
 		reviewOpaque: async (before, run) => {
-			const after = await withCaptureRetry(() => capture(before.scopePaths));
+			const after = await withCaptureRetry(() => capture(before.scopePaths, undefined, true));
 			if (before.coverage !== after.coverage || (!before.scopePaths && before.coverage !== "complete") ||
 				before.topologyFingerprint !== after.topologyFingerprint) return { after };
 			const delta = await dependencies.changedPaths(before, after);
@@ -619,9 +625,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return admitManualFiles(store, ownership, restore, before, after, await capture(files.map((f) => f.path)), files, undefined, claimBudgetMs);
 		},
 		captureObservedInput: (baseline, observed, paths) =>
-			baseline && !paths ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(paths, observed),
+			baseline && !paths ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(paths, observed, true),
 		expandInput: async (before, paths) => {
-			const current = await capture(paths);
+			const current = await capture(paths, undefined, true);
 			const topology = toolTopologies.get(current)!;
 			return overlayVersions(store, topology, current, new Map(before.scopePaths!.map((p) => [p, before.manifestId])), true);
 		},
@@ -631,14 +637,23 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const settled = await settleToolWrites(store, ownership, topology, before, after, run, () => dependencies.changedPaths(before, after));
 			await run.versionsReady;
 			if (run.failure) throw run.failure;
-			for (const path of settled.changedPaths) {
-				const change = run.files.get(path), edge = run.versions.get(path);
+			return settled;
+		},
+		isObservation: id => store.isObservation(id),
+		discardObservations: () => store.discardObservations(),
+		persistToolSnapshots: async (before, after, changed, review, run) => {
+			const scope = [...new Set([...changed, ...review.map(f => f.path)])].sort();
+			const left = await store.persistObservation(before, scope);
+			const right = before.manifestId === after.manifestId ? left : await store.persistObservation(after, scope);
+			const files = run.failure ? run.handoffs : run.files;
+			for (const path of changed) {
+				const change = files?.get(path), edge = run.versions.get(path);
 				if (!edge || !change?.before || change.before.mode !== change.after.mode ||
 					Math.max(change.before.bytes.length, change.after.bytes.length) > FRAGMENT_BYTES) continue;
 				await ownership.versions.lineage.register({ ...edge, ...(change.append ? { append: true } : {}), root: originRoot, backend, workspace: ownership.workspace,
-					left: settled.before.manifestId, right: settled.after.manifestId });
+					left: left.manifestId, right: right.manifestId });
 			}
-			return settled;
+			return { before: left, after: right };
 		},
 		treeWriteScope: (current, target, origin, destination) => treeWriteScope(store, ownership, current, target, origin, destination,
 			(a, b, paths) => restore.manifestConflicts(a, b, paths), toolTopologies.get(current)),
@@ -982,7 +997,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 				// 全局命令在每个目标库内单独取锁，不跨项目持有发起窗口的工作区锁。
 				const global = mode === "dedup-all" || mode === "optimize-all" || mode === "repack-all" ||
-					mode === "deep-all" || mode === "usage-all";
+					mode === "deep-all" || mode === "usage-all" || mode === "slim-all";
 				const lease = global ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
 				try {
 					await ownership.checkIdentity();
@@ -1040,6 +1055,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				await maintenance.dispose();
 				await activeController.dispose();
 				await writes.dispose();
+				await store.discardObservations().catch(rethrowOperationFailure);
 				await finalizationQueue;
 				if (sessionless) await sessionless.flush();
 				if (isUnconfirmedExit(finalizationFailure)) throw finalizationFailure;

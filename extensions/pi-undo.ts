@@ -473,10 +473,10 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		const storageModes = new Map<string, StorageCommandMode>([
 			["", "objects"], ["--compact", "compact"], ["--temp", "temp"], ["--dedup", "dedup"],
 			["--all --dedup", "dedup-all"], ["--all --optimize", "optimize-all"],
-			["--all --repack", "repack-all"], ["--all --deep --optimize", "deep-all"],
+			["--all --slim", "slim-all"], ["--all --repack", "repack-all"], ["--all --deep --optimize", "deep-all"],
 		]);
 		pi.registerCommand("undo-gc", {
-			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all [--deep] 优化全部会话，--repack --all 仅重打包，--dry-run 预演，--details 显示重打包明细",
+			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all [--deep] 优化全部会话，--slim --all 精简 Git 历史，--repack --all 仅重打包，--dry-run 预演，--details 显示重打包明细",
 			handler: async (args, context) => {
 				const argsList = args.trim().split(/\s+/).filter(Boolean);
 				const index = argsList.indexOf("--memory");
@@ -486,10 +486,10 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				const preview = flags.delete("--dry-run");
 				const details = flags.delete("--details");
 				const mode = storageModes.get([...flags].sort().join(" "));
-				const repack = mode === "deep-all" || mode === "repack-all";
+				const repack = mode === "deep-all" || mode === "repack-all" || mode === "slim-all";
 				if (!mode || flags.size + Number(preview) + Number(details) !== argsList.length || (details && !repack) ||
 					(memory !== undefined && (!repack || !/^[1-9]\d*$/.test(value!) || memory < 128 || memory > 4096))) {
-					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all [--deep] | --repack --all] [--dry-run]；仅深度优化或重打包可加 --details 和 --memory 128～4096", "warning"); return;
+					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all [--deep] | --repack --all | --slim --all] [--dry-run]；仅深度优化、精简或重打包可加 --details 和 --memory 128～4096", "warning"); return;
 				}
 				await runStorage(preview ? "preview" : "collect", context, mode, memory, details);
 			},

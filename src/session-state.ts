@@ -335,7 +335,7 @@ function assertSessionEntry(value: unknown): SessionEntry {
 	return value as unknown as SessionEntry;
 }
 
-function checkpointFromEntry(entry: SessionEntry, expectedIdentity: SessionFileIdentity): CheckpointRecord {
+export function checkpointFromEntry(entry: SessionEntry, expectedIdentity: SessionFileIdentity): CheckpointRecord {
 	if (!isRecord(entry.data) || !hasOnlyEnumerableDataProperties(entry.data)) {
 		throw new Error("checkpoint entry 无效");
 	}
@@ -378,7 +378,7 @@ function checkpointFromEntry(entry: SessionEntry, expectedIdentity: SessionFileI
 	return record as unknown as CheckpointRecord;
 }
 
-function isCheckpointChainTrusted(
+export function isCheckpointChainTrusted(
 	checkpoint: CheckpointRecord,
 	checkpointEntryId: string,
 	positions: ReadonlyMap<string, number>,

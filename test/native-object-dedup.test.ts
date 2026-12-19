@@ -27,8 +27,9 @@ async function supported(root: string) {
 		(await statfs(root)).type === 0x1a && await probeNativeCapability(executable, "dedup-objects-v1", root);
 }
 
-async function fixture(sessions: string, backend: string, project: string, data: Buffer) {
-	const root = join(sessions, "--" + project + "--", ".pi-undo"), workspace = join(dirname(sessions), project);
+async function fixture(sessions: string, backend: string, project: string, data: Buffer, child = false) {
+	const root = join(sessions, "--" + project + "--", child ? "parent/agent/run-0" : "", ".pi-undo");
+	const workspace = join(dirname(sessions), project);
 	await mkdir(workspace, { recursive: true }); await mkdir(root, { recursive: true });
 	await writeFile(join(workspace, "资源"), data);
 	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
@@ -187,12 +188,13 @@ it("全局取消会归还锁且不启动下一库，助手未确认退出不作�
 });
 
 describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => {
-	it("仅深度优化对核验保留的完整 Git 包做独立克隆；不改索引，不计入逻辑减量", async (ctx) => {
+	it.for(["deep-all", "slim-all"] as const)("%s 对核验保留的完整 Git 包做独立克隆；不改索引，不计入逻辑减量", async (mode, ctx) => {
 		const { sessionDir } = await createTempRoot();
-		if (!await supported(sessionDir) || !await probeNativeCapability(nativeExecutable()!, "dedup-packs-v1", sessionDir)) return ctx.skip();
+		const capability = mode === "slim-all" ? "dedup-pool-v1" : "dedup-packs-v1";
+		if (!await supported(sessionDir) || !await probeNativeCapability(nativeExecutable()!, capability, sessionDir)) return ctx.skip();
 		const data = randomBytes(256 * 1024);
 		const prepare = async (label: string) => {
-			const f = await fixture(sessionDir, "git", label, data);
+			const f = await fixture(sessionDir, "git", label, data, mode === "slim-all" && label === "two");
 			ctx.onTestFinished(() => f.discovery.dispose());
 			const git = dirname(f.objects);
 			const hash = execFileSync("git", ["--git-dir", git, "pack-objects", "-q", join(f.objects, "pack", "pack")],
@@ -202,7 +204,7 @@ describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => 
 			return { ...f, base, pack: base + ".pack" };
 		};
 		const b = await prepare("two"), a = await prepare("one");
-		const run = (execute: boolean) => maintainSessions("deep-all", sessionDir, execute, () => true, undefined, 512, true);
+		const run = (execute: boolean) => maintainSessions(mode, sessionDir, execute, () => true, undefined, 512, true);
 		const before = await lstat(b.pack), idx = await lstat(b.base + ".idx");
 		await deduplicateSessions(sessionDir, true, () => true);
 		await optimizeSessions(sessionDir, true, () => true);
@@ -212,22 +214,53 @@ describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => 
 		expect(await run(true)).not.toContain("完整 Git 包");
 		expect((await lstat(b.pack)).ino).toBe(before.ino);
 		await unlink(b.base + ".keep");
-		expect(await run(false)).toContain("预计可共享 1 个完整 Git 包");
+		expect(await run(false)).toContain(mode === "deep-all" ? "预计可共享 1 个完整 Git 包" : "预计可共享 0 个松散对象、1 个完整包");
 		expect((await lstat(b.pack)).ino).toBe(before.ino);
 		const report = await run(true);
-		expect(report).toContain("已共享 1 个完整 Git 包");
+		expect(report).toContain(mode === "deep-all" ? "已共享 1 个完整 Git 包" : "已共享 0 个松散对象、1 个完整包");
 		expect(report).toContain("减少 0 B");
-		expect(report).toContain("另已共享 1 个完整包");
+		expect(report).toContain(mode === "deep-all" ? "另已共享 1 个完整包" : "不计入逻辑减量");
 		const after = await lstat(b.pack);
 		expect(after.ino).not.toBe(before.ino);
 		expect(after.nlink).toBe(1);
 		expect(after.ino).not.toBe((await lstat(a.pack)).ino);
 		expect((await lstat(b.base + ".idx")).ino).toBe(idx.ino);
-		expect(await run(true)).not.toContain("完整 Git 包");
+		expect(await run(true)).not.toMatch(/1 个完整( Git )?包/);
 		expect((await lstat(b.pack)).ino).toBe(after.ino);
 		await a.verify();
 		await rm(a.root, { recursive: true });
 		await b.verify();
+	});
+
+	it("精简池只匹配核验过的主会话和子代理，已有共享块可作来源，不引入硬链接", async (ctx) => {
+		const { sessionDir } = await createTempRoot();
+		if (!await supported(sessionDir) || !await probeNativeCapability(nativeExecutable()!, "dedup-pool-v1", sessionDir)) return ctx.skip();
+		const data = randomBytes(512 * 1024);
+		const a = await fixture(sessionDir, "git", "one", data, true), b = await fixture(sessionDir, "git", "two", data);
+		ctx.onTestFinished(async () => { await Promise.all([a.discovery.dispose(), b.discovery.dispose()]); });
+		const run = (execute: boolean) => maintainSessions("slim-all", sessionDir, execute, () => true);
+		const initial = await lstat(b.path);
+		const closed = await maintainSessions("slim-all", sessionDir, true, root => root !== a.root);
+		expect(closed).toContain("已检查 1/2");
+		expect((await lstat(b.path)).ino).toBe(initial.ino);
+		expect(await run(false)).toContain("预计可共享 1 个松散对象");
+		expect((await lstat(b.path)).ino).toBe(initial.ino);
+		expect(await run(true)).toContain("已共享 1 个松散对象");
+		expect((await lstat(b.path)).ino).not.toBe(initial.ino);
+		expect((await lstat(b.path)).nlink).toBe(1);
+		expect(await run(true)).toContain("已共享 0 个松散对象");
+		// 让新增的独占副本排在已共享的来源之前。
+		const c = await fixture(sessionDir, "git", "first", data);
+		ctx.onTestFinished(() => c.discovery.dispose());
+		const before = await Promise.all([a.path, b.path, c.path].map(path => lstat(path)));
+		expect(await run(false)).toContain("预计可共享 1 个松散对象");
+		expect(await run(true)).toContain("已共享 1 个松散对象");
+		expect((await lstat(a.path)).ino).toBe(before[0]!.ino);
+		expect((await lstat(b.path)).ino).toBe(before[1]!.ino);
+		expect((await lstat(c.path)).ino).not.toBe(before[2]!.ino);
+		await rm(a.root, { recursive: true });
+		await b.verify();
+		await c.verify();
 	});
 
 	it.for(["git", "files"].flatMap((backend) => [

@@ -32,6 +32,12 @@ function file(objects: string, source: Source) {
 	return source.kind === "loose" ? loosePath(objects, source.hash) : packBase(objects, source.hash) + ".pack";
 }
 
+export async function privateFiles(helper: string, objects: string, paths: string[]) {
+	const bits = await native(helper, objects, "unshared", ...paths);
+	if (bits.length !== paths.length || /[^01]/.test(bits)) throw new Error("共享块标志无效");
+	return bits;
+}
+
 export async function unshared(helper: string | undefined, objects: string, sources: Source[]) {
 	if (process.platform !== "darwin" || (await statfs(objects)).type !== 0x1a) return sources;
 	if (!helper) return [];
@@ -41,8 +47,7 @@ export async function unshared(helper: string | undefined, objects: string, sour
 		// 整包发布会一起移除索引与反向索引，不能只检查数据文件。
 		const paths = batch.flatMap((s) => s.kind === "loose" ? [file(".", s)]
 			: [".idx", ".pack", ".rev"].slice(0, s.stamps.length).map((ext) => packBase(".", s.hash) + ext));
-		const bits = await native(helper, objects, "unshared", ...paths);
-		if (bits.length !== paths.length || /[^01]/.test(bits)) throw new Error("共享块标志无效");
+		const bits = await privateFiles(helper, objects, paths);
 		let pos = 0;
 		for (const s of batch) {
 			if (!bits.slice(pos, pos + s.stamps.length).includes("0")) result.push(s);

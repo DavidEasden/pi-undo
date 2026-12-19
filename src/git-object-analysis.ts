@@ -22,13 +22,16 @@ export interface Source {
 }
 
 export interface ObjectInfo {
+	readonly id: string;
 	readonly type: "tree" | "blob";
 	readonly size: number;
 	readonly delta: boolean;
+	readonly base?: string;
 	path?: string;
+	precompressed?: boolean;
 }
 
-export type CheckTree = (tree: string, entries: { mode: number; objectId: string; size: number; relativePath: string }[]) => void;
+export type CheckTree = (tree: string, entries: { mode: number; objectId: string; size: number; relativePath: string }[], subtrees: string[]) => void;
 export type RunGit = (objects: string, args: string[], stdin?: string) => Promise<string>;
 
 export class SkipRepack extends Error {}
@@ -185,7 +188,7 @@ export async function inventory(objects: string, trees: Set<string>, git: RunGit
 			const delta = base !== "0".repeat(40);
 			if (delta && !ids.has(base!)) throw new Error("差量基础对象缺失");
 			if (type === "tree" && Number(raw) > memory * MiB / 32) throw new SkipRepack("树超过预算");
-			info.set(id, { type: type as ObjectInfo["type"], size: Number(raw), delta });
+			info.set(id, { id, type: type as ObjectInfo["type"], size: Number(raw), delta, ...(delta && { base }) });
 		}
 	}
 	for (const tree of trees) {
@@ -193,19 +196,23 @@ export async function inventory(objects: string, trees: Set<string>, git: RunGit
 		if (info.get(tree)?.type !== "tree") throw new Error("清单引用的根树缺失");
 		const out = await git(objects, ["ls-tree", "-r", "-t", "-z", "--full-tree", tree]);
 		if (out && !out.endsWith("\0")) throw new Error("Git 树输出被截断");
-		const entries: Parameters<CheckTree>[1] = [];
+		const entries: Parameters<CheckTree>[1] = [], subtrees: string[] = [];
 		for (const line of out.split("\0")) {
 			if (!line) continue;
 			const entry = /^[0-7]+ (blob|tree) ([a-f0-9]{40})\t/.exec(line);
 			const object = entry && info.get(entry[2]!);
 			if (!entry || !object || object.type !== entry[1]) throw new Error("清单引用的子树或文件缺失");
-			if (entry[1] !== "blob") continue;
+			// 只将物理清单里的独立 ID 交给可达集。正则捕获组是切片，会连带保留整棵树的输出。
+			if (entry[1] !== "blob") { if (checkTree) subtrees.push(object.id); continue; }
 			const relativePath = line.slice(entry[0].length);
 			// 路径摘要只用于分组。不能长期保留指向整份 ls-tree 输出的字符串切片。
 			object.path ??= hash("sha256", relativePath);
-			if (checkTree) entries.push({ mode: Number.parseInt(entry[0], 8), objectId: entry[2]!, size: object.size, relativePath });
+			if (/\.(?:zip|apk|aab|jar|ipa|pkg|dmg|7z|rar|gz|bz2|xz|zst|br|woff2|png|jpe?g|gif|webp|avif|mp[34]|m4[av]|webm|mov|ogg|flac)$/i.test(relativePath)) {
+				object.precompressed = true;
+			}
+			if (checkTree) entries.push({ mode: Number.parseInt(entry[0], 8), objectId: object.id, size: object.size, relativePath });
 		}
-		checkTree?.(tree, entries);
+		checkTree?.(tree, entries, subtrees);
 	}
 	return { sources, info };
 }

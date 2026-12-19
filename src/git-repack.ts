@@ -12,7 +12,7 @@ import { checkDirectory, directoryNames, regularFile } from "./storage-maintenan
 
 export function repackStats() {
 	return { databases: 0, loose: 0, packs: 0, looseBytes: 0, packedBytes: 0, rawBytes: 0, deltas: 0,
-		large: 0, candidates: 0, batches: 0, pairs: 0,
+		large: 0, candidates: 0, batches: 0, pairs: 0, precompressed: 0,
 		saved: 0, skipped: 0, shared: 0, sharedBytes: 0, tooSmall: 0, lowGain: 0, limited: 0,
 		noHelper: 0, noPath: 0, unmatched: 0, retained: 0, packClones: 0, cloneBytes: 0, mixed: 0, overBudget: 0, noSpace: 0 };
 }
@@ -30,7 +30,7 @@ export function validateMemory(memory: number) {
 }
 
 // 独立的空裸库只借用对象目录。既不信任源库 config（含 include、替换引用），也不读调用窗口的仓库。
-async function isolatedGit(scratch: string, memory: number): Promise<RunGit> {
+export async function isolatedGit(scratch: string, memory: number): Promise<RunGit> {
 	await mkdir(join(scratch, "refs"));
 	await mkdir(join(scratch, "objects"));
 	await writeFile(join(scratch, "HEAD"), "ref: refs/heads/empty\n", { flag: "wx" });
@@ -290,13 +290,16 @@ export async function repackGit(objects: string, trees: Set<string>, action: "us
 		if (retainedPacks) for (const s of sources) {
 			if (s.kind === "pack" && s.bytes >= 16384) retainedPacks.set(s.hash, s.ids.length);
 		}
-		const eligible = await unshared(helper, objects, sources);
+		// 以物理来源为最小替换单位。不拆开含已压缩资源的包，也不为压缩格式反复构建差量。
+		const compressible = sources.filter(s => !s.ids.some(id => info.get(id)?.precompressed));
+		stats.precompressed += sources.length - compressible.length;
+		const eligible = await unshared(helper, objects, compressible);
 		if (!helper && !eligible.length) {
-			stats.noHelper += sources.length;
-			stats.limited += sources.length;
+			stats.noHelper += compressible.length;
+			stats.limited += compressible.length;
 		} else {
-			stats.shared += sources.length - eligible.length;
-			stats.sharedBytes += sources.reduce((n, s) => n + s.bytes, 0) - eligible.reduce((n, s) => n + s.bytes, 0);
+			stats.shared += compressible.length - eligible.length;
+			stats.sharedBytes += compressible.reduce((n, s) => n + s.bytes, 0) - eligible.reduce((n, s) => n + s.bytes, 0);
 		}
 		const many = !!helper && stats.large >= 2 && await supportsMany(helper, work);
 		const plans = await batches(objects, eligible, info, memory, !!helper, many, stats);

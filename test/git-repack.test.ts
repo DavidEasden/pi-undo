@@ -31,13 +31,13 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 afterEach(() => { faults.full = false; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-async function versions(size: number) {
+async function versions(size: number, filename = "data.bin") {
 	const temp = await createTempRoot();
 	const storeRoot = join(temp.sessionDir, "--history--", ".pi-undo");
 	const discovery = new RootDiscovery();
 	const fresh = () => new SnapshotStore({ storeRoot, discovery, sessionsRoot: temp.sessionDir });
 	const store = fresh();
-	const file = join(temp.workspace, "data.bin");
+	const file = join(temp.workspace, filename);
 	const previous = randomBytes(size);
 	await writeFile(file, previous);
 	const a = await store.capture(await discovery.discover(temp.workspace));
@@ -70,6 +70,18 @@ async function canPack() {
 	const temp = await createTempRoot();
 	return process.platform !== "darwin" || (await statfs(temp.root)).type !== 0x1a || !!await gitHelper(temp.root);
 }
+
+it("已压缩格式不参与试压，整包和松散版本都仍可读取", async (ctx) => {
+	const f = await versions(MiB, "构建.ApK");
+	ctx.onTestFinished(() => f.discovery.dispose());
+	await f.makePack(f.ids[0]!);
+	const before = f.list();
+	for (const execute of [false, true]) {
+		expect(await f.run(execute)).toMatchObject({ precompressed: 2, candidates: 0, batches: 0 });
+		expect(f.list()).toEqual(before);
+	}
+	for (const m of [f.a, f.b]) await f.fresh().assertComplete(m.manifestId);
+});
 
 it("收益门槛要求至少 8 MiB，且至少 5% 或 64 MiB", () => {
 	expect(useful(15 * MiB, 8 * MiB)).toBe(false);
@@ -169,12 +181,17 @@ it("全局命令只接受明确组合；预演不发布，普通深度打包保�
 	const h = await createHarness({ ...f, workspace: caller, sessionManager: SessionManager.create(caller, session) });
 	try {
 		const run = async (args: string) => { await h.session.prompt(args); return h.notices.at(-1)?.text; };
-		for (const flags of ["--repack", "--deep --all", "--optimize --deep", "--all --repack --deep", "--optimize --all --memory 512",
+		for (const flags of ["--slim", "--slim --all --deep", "--slim --all --optimize", "--repack", "--deep --all", "--optimize --deep", "--all --repack --deep", "--optimize --all --memory 512",
 			"--repack --all --memory", "--repack --all --memory 16", "--all --repack --memory 4097", "--all --repack --memory 512 --memory 128"]) {
 			expect(await run("/undo-gc " + flags)).toContain("用法");
 		}
 		for (const args of ["/undo-storage --details", "/undo-gc --details", "/undo-gc --optimize --all --details",
 			"/undo-gc --repack --all --details --details"]) expect(await run(args)).toContain("用法");
+		const slim = await run("/undo-gc --memory 128 --all --slim --dry-run --details");
+		expect(slim).toContain("全局 Git 精简预演");
+		expect(slim).toContain("--history-- / ");
+		expect(slim).toContain("预计逻辑净减少");
+		expect(f.list()).toEqual(before);
 		const usage = await run("/undo-storage --all --details");
 		expect(usage).toContain("--history-- / ");
 		expect(usage).not.toContain(f.root);
