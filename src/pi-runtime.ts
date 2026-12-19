@@ -172,7 +172,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing = false) => {
 		await ownership.checkIdentity();
 		const actual = await discovery.discover(context.cwd);
-		const topology = rememberTopology(useFileScope() && (observing || scopePaths)
+		const topology = rememberTopology(useFileScope() && (observing || scopePaths?.length)
 			? await discovery.mainWorktreeTopology(actual, scopePaths) : actual);
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
@@ -183,7 +183,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			// post-capture topology 校验在锁内是冗余的，跳过以节省一次全量目录扫描。
 			skipPostTopologyCheck: true,
 		};
-		const manifest = observing && !scopePaths && temporary(topology) ? await store.observe(topology, captureOptions)
+		const manifest = observing && temporary(topology) ? await store.observe(topology, scopePaths, captureOptions)
 			: await store.capture(topology, scopePaths, captureOptions);
 		toolTopologies.set(manifest, topology);
 		return manifest;
@@ -219,8 +219,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
 		const scope = onWorkspaceObserved ? undefined : baseline.scopePaths;
-		const observing = !!onWorkspaceObserved || (!scope && useFileScope() && await store.isObservation(baseline.manifestId));
-		if (useFileScope() && (observing || scope)) topology = await discovery.mainWorktreeTopology(topology, scope);
+		// 结算即使复用了旧的恢复基线，也不能绕开本轮临时库直接写入正式历史。
+		if (useFileScope()) topology = await discovery.mainWorktreeTopology(topology, scope);
 		rememberTopology(topology);
 		const captureOptions = {
 			onWorkspaceObserved, topologyAlreadyValidated: true, recordScope: true,
@@ -232,8 +232,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			onDiagnostics,
 			onTiming,
 		};
-		return !scope && observing && temporary(topology)
-			? store.observe(topology, captureOptions, baseline) : store.captureBaseline(topology, baseline, scope, captureOptions);
+		return temporary(topology)
+			? store.observe(topology, scope, captureOptions, baseline) : store.captureBaseline(topology, baseline, scope, captureOptions);
 	};
 	const recoveryBackups: string[] = [];
 	let preservedCurrent = false;
@@ -610,7 +610,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			// 冻结后又被替换的文件不拖累其他候选。只重试一次，且不重新签发任何文件戳。
 			for (let attempt = 0; outputs.length && attempt < 2; attempt++) {
 				try {
-					const live = await capture(outputs.map((f) => f.path));
+					const live = await capture(outputs.map((f) => f.path), undefined, true);
 					proven.push(...await admitManualFiles(store, ownership, restore, before, after, live, outputs, bases));
 					proven.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 					break;
@@ -648,6 +648,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		discardObservations: () => store.discardObservations(),
 		persistToolSnapshots: async (before, after, changed, review, run) => {
 			const scope = [...new Set([...changed, ...review.map(f => f.path)])].sort();
+			if (!scope.length && before.manifestId === after.manifestId && await store.isObservation(before.manifestId)) {
+				const empty = await captureSessionOnly();
+				return { before: empty, after: empty };
+			}
 			const left = await store.persistObservation(before, scope);
 			const right = before.manifestId === after.manifestId ? left : await store.persistObservation(after, scope);
 			const files = run.failure ? run.handoffs : run.files;

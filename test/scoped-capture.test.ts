@@ -76,6 +76,78 @@ it.for(["git", "files"])("%s 连续扩展写入范围，保留首个版本；重
 	}
 });
 
+it("Git 只发布整轮净变更，不保留改回原样的文件和扩展范围时的中间版本", async () => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
+	const asset = join(temp.workspace, "资源.txt");
+	const original = "首行原文\n" + randomBytes(1024 * 1024).toString("base64");
+	const replace = (oldText: string, newText: string) => invoke("edit", { path: "资源.txt", edits: [{ oldText, newText }] });
+	try {
+		await writeFile(asset, original);
+		h.faux.setResponses([
+			replace("首行原文", "暂时替换"),
+			invoke("write", { path: "value.txt", content: "最终" }),
+			replace("暂时替换", "首行原文"),
+			fauxAssistantMessage("完成"),
+		]);
+		await h.session.prompt("临时改动资源，只保留文本修改");
+		const { cp, before, after } = await snapshot(h);
+		expect(cp.changedPaths).toEqual(["value.txt"]);
+		expect(before.scopePaths).toEqual(cp.changedPaths);
+		expect(after.scopePaths).toEqual(cp.changedPaths);
+		await h.session.prompt("/undo");
+		expect(await readValue(temp.workspace)).toBe("before\n");
+		await h.session.prompt("/redo");
+		expect(await readValue(temp.workspace)).toBe("最终");
+		expect(await readFile(asset, "utf8")).toBe(original);
+		// 连未被最终清单引用的中间对象也不应进入正式库。
+		expect(await storedBytes(temp.sessionDir, "git")).toBeLessThan(256 * 1024);
+	} finally { await closeHarness(h, temp.sessionDir); }
+});
+
+it("Git 同内容写入和失败的编辑只保存空范围，不备份候选文件", async () => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
+	try {
+		await writeFile(join(temp.workspace, "资源.txt"), randomBytes(1024 * 1024).toString("base64"));
+		for (const tool of [
+			invoke("write", { path: "value.txt", content: "before\n" }),
+			invoke("edit", { path: "资源.txt", edits: [{ oldText: "肯定不存在", newText: "替换" }] }),
+		]) {
+			h.faux.setResponses([tool, fauxAssistantMessage("完成")]);
+			await h.session.prompt("无净变化");
+			const { cp, before, after } = await snapshot(h);
+			expect(cp.changedPaths).toEqual([]);
+			expect(before.coverage).toBe("paths:" + checksum("[]"));
+			expect(after.manifestId).toBe(before.manifestId);
+		}
+		expect(h.runtime().controller.listCheckpoints()).toHaveLength(2);
+		expect(await storedBytes(temp.sessionDir, "git")).toBeLessThan(256 * 1024);
+	} finally { await closeHarness(h, temp.sessionDir); }
+});
+
+it.for(["对话", "旧完整快照"])("Git 树导航到%s只捕获跨越的文件，不打包无关资源", async kind => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
+	try {
+		if (kind === "旧完整快照") {
+			vi.stubEnv("PI_UNDO_FULL_CAPTURE", "1");
+			setUpRun(h.faux, "value.txt", "修改", "完成");
+		} else h.faux.setResponses([fauxAssistantMessage("完成")]);
+		await h.session.prompt("创建目标");
+		const { cp, before } = await snapshot(h);
+		if (kind === "旧完整快照") expect(before.coverage).toBe("complete");
+		vi.stubEnv("PI_UNDO_FULL_CAPTURE", undefined);
+		const asset = join(temp.workspace, "无关.zip"), bytes = randomBytes(1024 * 1024);
+		await writeFile(asset, bytes);
+		expect((await h.session.navigateTree(cp.userEntryId, { summarize: false })).cancelled).toBe(false);
+		expect(h.runtime().controller.history().locked).toBe(false);
+		expect(await readValue(temp.workspace)).toBe("before\n");
+		expect((await readFile(asset)).equals(bytes)).toBe(true);
+		expect(await storedBytes(temp.sessionDir, "git")).toBeLessThan(256 * 1024);
+	} finally { await closeHarness(h, temp.sessionDir); }
+});
+
 it.for(["git", "files"])("%s 只采集可核验 Bash 目标，删除可恢复；动态脚本执行前升级为完整范围", async (backend) => {
 	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
 	const { temp, harness: h } = await createFreshHarness(undefined, { tools });

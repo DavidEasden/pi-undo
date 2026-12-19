@@ -533,16 +533,16 @@ export class SnapshotStore {
 		}
 	}
 
-	/** 仅延迟到文件工具前、没有持久 start 引用的完整观察可临时存放。 */
-	async observe(topology: RootTopology, options: CaptureOptions, baseline?: SnapshotManifest) {
+	/** 同轮的局部、扩展和完整观察共用临时库，不让候选文件或中间版本进入正式历史。 */
+	async observe(topology: RootTopology, scope: readonly string[] | undefined, options: CaptureOptions, baseline?: SnapshotManifest) {
 		const scratch = await (this.observation ??= (async () => {
 			const base = await realpath(tmpdir());
 			const dir = await mkdtemp(join(isWithin(topology.workspaceIdentity, base) ? this.storeRoot : base, "pi-undo-observe-"));
 			return new SnapshotStore({ storeRoot: dir, discovery: this.discovery, git: this.git, compactMinLooseObjects: 0 });
 		})());
-		const capture = { ...options, persistLeafCache: false, deferMaintenance: true };
+		const capture = { ...options, recordScope: true, persistLeafCache: false, deferMaintenance: true };
 		return baseline && scratch.manifestLocations.has(baseline.manifestId)
-			? scratch.captureBaseline(topology, baseline, undefined, capture) : scratch.capture(topology, undefined, capture);
+			? scratch.captureBaseline(topology, baseline, scope, capture) : scratch.capture(topology, scope, capture);
 	}
 
 	async isObservation(id: ManifestId) {
@@ -561,10 +561,14 @@ export class SnapshotStore {
 		const scratch = await this.observation;
 		if (!scratch?.manifestLocations.has(snapshot.manifestId)) return snapshot;
 		const source = await scratch.loadManifest(snapshot.manifestId, { immutable: true });
-		if (source.coverage !== COMPLETE_COVERAGE) throw new Error("临时快照不是完整观察");
 		const paths = captureExclusions(source.workspaceIdentity, scope);
+		// 未观察的路径不能当成已证明不存在，否则撤销可能误删原文件。
+		if (!coversPaths(source, paths)) throw new Error("发布路径超出临时快照范围");
 		return this.withCaptureStoreLock(source.workspaceIdentity, async () => {
-			const directory = this.storeDirectory(source);
+			// 私有根可能经由系统别名（如 macOS 的 /var）访问，根内目录仍须逐层拒绝重定向。
+			const stores = join(await realpath(this.storeRoot), "stores");
+			await checkDirectory(stores);
+			const directory = join(stores, basename(this.storeDirectory(source)));
 			let selected = 0;
 			const roots: SnapshotRoot[] = [];
 			for (const root of source.roots) {
@@ -598,6 +602,10 @@ export class SnapshotStore {
 				const objectClosure = treeObjectClosure(tree.treeId, tree.leaves);
 				if (treeObjectClosure(tree.treeId, actual) !== objectClosure) throw new Error("路径投影根树不一致");
 				await this.checkStoredObjects(git, tree.treeId, actual);
+				// 临时库的空闲去重队列不会继承，只为正式库保留的对象登记候选。
+				for (const entry of actual) {
+					if (entry.size >= IDLE_MIN_BYTES) this.dedup.remember(relative(stores, objects), entry.objectId);
+				}
 				roots.push({ ...root, coverage, ...proof, treeId: tree.treeId, objectClosure });
 			}
 			if (selected !== paths.length) throw new Error("临时快照范围包含根目录");
@@ -619,24 +627,8 @@ export class SnapshotStore {
 		if (images.size === 0) return baseline;
 		SnapshotStore.validateManifest(this, baseline);
 		const scratch = await this.observation;
-		if (scratch?.manifestLocations.has(baseline.manifestId)) {
-			// 局部输入升级为全量观察时，轮前版本可能只存在于原持久库。
-			const blobs = [...images].flatMap(([path, image]) => image && "blobId" in image ? [path] : []);
-			if (blobs.length) await this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
-				for (const root of baseline.roots) {
-					const paths = ownedArtifactExclusions(baseline.roots, root.relativeRoot, blobs);
-					if (!paths.size) continue;
-					const ids = [...paths].map(path => {
-						const image = images.get(root.relativeRoot === "." ? path : root.relativeRoot + "/" + path);
-						if (!image || !("blobId" in image)) throw new Error("缺少原始文件对象");
-						return image.blobId;
-					});
-					await transferBlobs(join(this.rootGitDirectory(this.storeDirectory(topology), root), "objects"),
-						join(scratch.rootGitDirectory(scratch.storeDirectory(topology), root), "objects"), ids);
-				}
-			});
-			return scratch.patchFileImages(topology, baseline, images);
-		}
+		// 扩展范围时，首个版本的 blob 已在同一临时库中；合成树仍须核验所有引用。
+		if (scratch?.manifestLocations.has(baseline.manifestId)) return scratch.patchFileImages(topology, baseline, images);
 		if (!coversPaths(baseline, images.keys()) || baseline.workspaceIdentity !== topology.workspaceIdentity ||
 			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据超出快照范围");
 		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {

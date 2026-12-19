@@ -840,9 +840,11 @@ export class UndoControllerImpl implements UndoController {
 		if (this.settling !== undefined) return this.settling;
 		const run = this.runCompletion;
 		const settled = this.runBackground(async () => {
-			const writes = await this.dependencies.takeToolWrites?.();
-			try { await this.settleRun(run, writes); }
-			finally {
+			let writes: RunWrites | undefined;
+			try {
+				writes = await this.dependencies.takeToolWrites?.();
+				await this.settleRun(run, writes);
+			} finally {
 				try { await writes?.versionsReady; }
 				finally { await this.dependencies.discardObservations?.().catch(rethrowOperationFailure); }
 			}
@@ -1228,22 +1230,23 @@ export class UndoControllerImpl implements UndoController {
 				if (edge) loadedTarget = await this.dependencies.loadManifest(edge);
 			}
 			let treePaths: string[] | undefined;
-			if (scoped && loadedTarget.scopePaths) {
+			if (scoped) {
 				let common = 0;
 				const dest = targetState.undoStack;
 				while (common < this.undoStack.length && this.undoStack[common]!.checkpointId === dest[common]?.checkpointId) common++;
 				treePaths = [...new Set([...this.undoStack.slice(common), ...dest.slice(common)].flatMap((cp) => cp.changedPaths))].sort();
 			}
-			const rollback = await this.dependencies.capture(treePaths?.length ? treePaths : undefined);
-			if (empty && loadedTarget.coverage === EMPTY_SCOPE_COVERAGE) loadedTarget = rollback;
+			// 范围由跨越的检查点决定，与目标是否为旧完整快照无关。[] 只记录拓扑，不能退回全量。
+			const rollback = await this.dependencies.capture(treePaths);
+			const emptyBoundary = empty && loadedTarget.coverage === EMPTY_SCOPE_COVERAGE;
 			checkOperation();
 			// 作用域 after 只包含该 run 的 changedPaths；仅当它是最新 undo 栈顶时，
 			// 当前 rollback 仍代表该叶子的文件状态，可直接做 session 导航。
-			const legacyScope = loadedTarget.coverage !== "complete" && !(scoped && loadedTarget.scopePaths);
+			const legacyScope = !emptyBoundary && loadedTarget.coverage !== "complete" && !(scoped && loadedTarget.scopePaths);
 			if (legacyScope && this.undoStack.at(-1)?.afterManifestId !== loadedTarget.manifestId) {
 				throw new Error("tree_target_scoped_history_unsupported");
 			}
-			const boundary = legacyScope ? rollback : loadedTarget;
+			const boundary = legacyScope || emptyBoundary ? rollback : loadedTarget;
 			const scope = scoped ? await this.dependencies.treeWriteScope!(rollback, boundary, this.undoStack, targetState.undoStack) : undefined;
 			const target = scope?.target ?? boundary;
 			const plan = await this.dependencies.planRestore(rollback, target, scope?.paths);

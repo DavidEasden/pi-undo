@@ -382,6 +382,31 @@ describe("SnapshotStore", () => {
 		expect(changesNeedFullCapture(["src/file.ts"])).toBe(false);
 	});
 
+	it("局部观察只能发布已观察的文件，范围外不能推断为缺失", async () => {
+		const repository = await createGitRepo();
+		temporaryRoots.push(repository.root);
+		const topology = await new RootDiscovery().discover(repository.root);
+		const base = await temporaryRoot("pi-undo-store-");
+		const sessions = join(base, "sessions");
+		await mkdir(sessions);
+		const alias = join(base, "alias");
+		await symlink(sessions, alias, process.platform === "win32" ? "junction" : "dir");
+		const storeRoot = join(alias, ".pi-undo");
+		const store = new SnapshotStore({ storeRoot });
+		const candidate = await store.observe(topology, ["README.md", "new.txt"], {});
+		try {
+			await expect(store.persistObservation(candidate, ["other.txt"])).rejects.toThrow("超出临时快照范围");
+			expect(existsSync(join(storeRoot, "stores"))).toBe(false);
+			await writeFixtureFile(repository.root, "new.txt", "稍后新增");
+			const saved = await store.persistObservation(candidate, ["new.txt"]);
+			expect(saved.scopePaths).toEqual(["new.txt"]);
+			const reopened = new SnapshotStore({ storeRoot: join(sessions, ".pi-undo") });
+			await reopened.assertComplete(saved.manifestId);
+			expect(await reopened.listTree(saved.manifestId, ".")).toEqual([]);
+		} finally { await store.discardObservations(); }
+		await expect(store.loadManifest(candidate.manifestId)).rejects.toMatchObject({ code: "manifest_not_found" });
+	});
+
 	it("完整 after 索引绑定原 checkpoint checksum 并验证 manifest", async () => {
 		const repository = await createGitRepo();
 		temporaryRoots.push(repository.root);
