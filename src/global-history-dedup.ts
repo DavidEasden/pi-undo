@@ -1,5 +1,5 @@
 import { lstat, realpath } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 
 import { checksum } from "./encoding.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
@@ -11,6 +11,7 @@ import { JournalStore } from "./journal.ts";
 import { dedupReport } from "./native-object-dedup.ts";
 import { checkOperation, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { activeStores, orphanedHistory } from "./orphaned-history.ts";
+import { PhysicalHistory } from "./physical-history.ts";
 import { SlimHistory, slimReport, slimStats } from "./slim-history.ts";
 import { SlimPool } from "./slim-pool.ts";
 import { SlimReferences } from "./slim-references.ts";
@@ -79,13 +80,14 @@ export const deduplicateSessions = maintainSessions.bind(undefined, "dedup-all")
 export const optimizeSessions = maintainSessions.bind(undefined, "optimize-all");
 
 export async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: string, execute: boolean, ready: (root: string) => boolean,
-	onStore?: (index: number, total: number) => void, memory = 512, details = false, confirmation?: string, registry?: string) {
+	onStore?: (index: number, total: number) => void, memory = 512, details = false, confirmation?: string, registry?: string, exclude?: string) {
 	checkOperation();
 	validateMemory(memory);
+	if (exclude !== undefined && (mode !== "physical-all" || !exclude.trim())) throw new Error("排除项仅适用于全局物理优化");
 	if (mode === "orphaned-all") return withRepackLock(() =>
 		orphanedHistory(sessionsRoot, execute, confirmation, ready, transactionsSettled, registry));
-	const run = () => scanSessions(mode, sessionsRoot, execute, ready, onStore, memory, details, registry);
-	return mode === "deep-all" || mode === "repack-all" || mode === "slim-all" || mode === "baseline-all" || mode === "cache-all" ? withRepackLock(run) : run();
+	const run = () => scanSessions(mode, sessionsRoot, execute, ready, onStore, memory, details, registry, exclude);
+	return mode === "physical-all" || mode === "deep-all" || mode === "repack-all" || mode === "slim-all" || mode === "baseline-all" || mode === "cache-all" ? withRepackLock(run) : run();
 }
 
 function rootDetail(s: RepackStats, usage: boolean, execute: boolean, reason?: string) {
@@ -114,7 +116,7 @@ function rootDetail(s: RepackStats, usage: boolean, execute: boolean, reason?: s
 
 /** 仅枚举当前 Pi 配置下的标准会话目录。按库而非 JSONL 处理，避免多个会话重复扫描同一份历史。 */
 async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execute: boolean, ready: (root: string) => boolean,
-	onStore: ((index: number, total: number) => void) | undefined, memory: number, details: boolean, registry?: string) {
+	onStore: ((index: number, total: number) => void) | undefined, memory: number, details: boolean, registry?: string, exclude?: string) {
 	const lines: string[] = [];
 	const baseline = mode === "baseline-all", cache = mode === "cache-all";
 	const slim = mode === "slim-all" || baseline, usage = mode === "usage-all", repack = mode === "repack-all" || mode === "deep-all";
@@ -127,11 +129,12 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 	let directories = 0, invalid = 0;
 	const entries = await existingDirectory(sessions) ? await directoryNames(sessions) : [];
 	const registryDir = registry ?? join(dirname(sessions), "pi-undo-workspaces-v1");
-	const active = cache || baseline ? await activeStores(registryDir) : undefined;
-	const discovery = (slim || cache) && entries.length ? new SlimReferences(undefined, baseline) : undefined;
+	const physical = mode === "physical-all" ? new PhysicalHistory(sessions, memory, exclude) : undefined;
+	const active = cache || baseline || physical ? await activeStores(registryDir) : undefined;
+	const discovery = (slim || cache || physical) && entries.length ? new SlimReferences(undefined, baseline) : undefined;
 	const references = slim ? discovery : undefined;
 	if (discovery) {
-		const sources = await discovery.discover(sessions);
+		const sources = await discovery.discover(sessions, physical);
 		if (references) await references.readReferences(sources, registryDir);
 	}
 	const roots = discovery?.roots ?? entries.filter(n => n.startsWith("--") && n.endsWith("--")).map(n => join(sessions, n, ".pi-undo"));
@@ -144,7 +147,7 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 			if (usage) usageBytes += (await measureStorage(root)).total;
 			directories++;
 		} catch (error) { rethrowOperationFailure(error); invalid++; continue; }
-		for (const files of mode === "repack-all" || slim ? [false] : [false, true]) {
+		for (const files of mode === "repack-all" || slim || physical ? [false] : [false, true]) {
 			try {
 				const base = files ? join(root, "files-v1") : root;
 				if (files && !await existingDirectory(base)) continue;
@@ -160,20 +163,24 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 		}
 	}
 
-	const available = async (root: string) => ready(root) && (!active || !(await activeStores(registryDir)).has(checksum(root)));
+	const failed = new Set<string>();
+	const available = async (root: string) => !failed.has(root) && ready(root) && (!active || !(await activeStores(registryDir)).has(checksum(root)));
 	const slimTotal = slimStats();
 	const pool = references && new SlimPool(sessions, memory);
 	const total = { count: 0, size: 0 };
 	let before = 0, manifests = 0, saved = 0, temporary = 0, removed = 0, noSharing = 0;
-	const skipped = { pending: 0, busy: 0, empty: 0, unsupported: 0, failed: 0 };
+	const skipped = { pending: 0, busy: 0, empty: 0, unsupported: 0, failed: 0, excluded: 0 };
 	let checked = 0, cached = 0, cacheBytes = 0;
 	for (const [index, { root, store, name }] of targets.entries()) {
 		checkOperation();
 		onStore?.(index + 1, targets.length);
 		reportOperationProgress("检查快照库");
-		const label = sanitizeDisplayText(basename(dirname(root)), 160) + " / " + name.slice(0, 10);
+		const sessionLabel = physical ? relative(sessions, dirname(root)) : basename(dirname(root));
+		const label = sanitizeDisplayText(sessionLabel, 160) + " / " + name.slice(0, 10);
 		const report: RootReport | undefined = details ? (id, stats, reason) => {
-			lines.push(label + "/" + id.slice(0, 10) + "：" + rootDetail(stats, usage, execute, reason));
+			const result = physical && !reason ? "Git 逻辑大小 " + bytes(stats.looseBytes + stats.packedBytes)
+				: rootDetail(stats, usage, execute, reason);
+			lines.push(label + "/" + id.slice(0, 10) + "：" + result);
 		} : undefined;
 		try {
 			if (active?.has(checksum(root))) {
@@ -183,12 +190,12 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 			}
 			const history = references && pool && new SlimHistory(references, pool);
 			const result = await store.maintainHistoryStore(name, mode, execute, async workspace =>
-				(!baseline || (!isWithin(sessions, workspace) && !isWithin(workspace, sessions))) &&
+				(!(baseline || physical) || (!isWithin(sessions, workspace) && !isWithin(workspace, sessions))) &&
 				await available(root) && await transactionsSettled(root, references),
-				memory, report, packPool, history);
+				memory, report, packPool, history, physical);
 			if (typeof result === "string") {
 				skipped[result]++;
-				if (details) lines.push(label + "：" + ({ pending: "待恢复", empty: "空库", unsupported: "不支持" })[result]);
+				if (details) lines.push(label + "：" + ({ pending: "待恢复", empty: "空库", unsupported: "不支持", excluded: "已排除" })[result]);
 				continue;
 			}
 			checked++;
@@ -207,7 +214,7 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 			if (result.shared) {
 				total.count += result.shared.count;
 				total.size += result.shared.size;
-			} else if (!usage && mode !== "repack-all") noSharing++;
+			} else if (!physical && !usage && mode !== "repack-all") noSharing++;
 			if (result.optimization) {
 				const stats = result.optimization;
 				before += stats.before;
@@ -218,6 +225,7 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 			}
 		} catch (error) {
 			rethrowOperationFailure(error);
+			if (physical) failed.add(root);
 			const busy = error instanceof WorkspaceLockError && error.code === "lock_timeout";
 			if (details) lines.push(label + "：" + (busy ? "繁忙" : "快照库核验或处理失败"));
 			if (busy) skipped.busy++;
@@ -225,14 +233,16 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 		}
 	}
 	checkOperation();
-	const sharing = await pool?.share(execute, async root => await available(root) && await transactionsSettled(root));
+	const settled = async (root: string) => await available(root) && await transactionsSettled(root);
+	const sharing = await pool?.share(execute, settled);
+	const physicalReport = await physical?.finish(execute, settled, details ? lines : undefined);
 	const reasons = [
 		skipped.busy && "繁忙 " + skipped.busy, skipped.pending && "待恢复 " + skipped.pending,
 		skipped.empty && "空库 " + skipped.empty, skipped.unsupported && "不支持 " + skipped.unsupported,
-		skipped.failed && "核验或处理失败 " + skipped.failed,
+		skipped.failed && "核验或处理失败 " + skipped.failed, skipped.excluded && "排除 " + skipped.excluded,
 	].filter(Boolean);
 	const optimize = mode === "optimize-all" || mode === "deep-all";
-	const heading = cache ? "全局恢复缓存清理" + (execute ? "" : "预演") :
+	const heading = physical ? "全局 Git 物理优化" + (execute ? "" : "预演") : cache ? "全局恢复缓存清理" + (execute ? "" : "预演") :
 		slim ? (baseline ? "全局 Git 未变副本精简" : "全局 Git 精简") + (execute ? "" : "预演") : usage ? "全局存储" : repack ? (optimize ? "全局深度优化" : "全局 Git 重打包") + (execute ? "" : "预演")
 		: optimize ? (execute ? "全局优化" : "全局优化预演") : (execute ? "全局去重" : "全局预演");
 	// 写时复制不改变逻辑大小，不计入清单和临时文件的净减少量。
@@ -242,7 +252,11 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 		targets.length ? "已检查 " + checked + "/" + targets.length + " 个快照库" : "未发现快照库",
 		slim && slimReport(slimTotal, execute),
 		cache && (execute ? "已回收" : "可回收") + "预制恢复包 " + cached + " 个，" + bytes(cacheBytes),
-		sharing,
+		physical && checked && "已核验 Git 根库 " + git.databases + " 个，原逻辑大小 " + bytes(git.looseBytes + git.packedBytes),
+		sharing, physicalReport,
+		physical && exclude && "排除关键词 " + sanitizeDisplayText(exclude, 128),
+		physical && skipped.unsupported && "需要支持 dedup-pool-v2 的原生助手和本地 APFS",
+		physical && git.skipped && "另跳过不支持或超预算的根库 " + git.skipped + " 个",
 		usage && "会话私有目录合计 " + bytes(usageBytes),
 		(usage || repack) && "Git " + (repack ? "重打包前 " : "") + git.databases + " 个根库，松散对象 " + git.loose + " 个（" + bytes(git.looseBytes) +
 			"），包 " + git.packs + " 个（" + bytes(git.packedBytes) + "），共 " + bytes(git.looseBytes + git.packedBytes) +
@@ -264,9 +278,9 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 		optimize && checked && (execute ? "已清理 " : "预计可清理 ") + "Git 临时文件 " + temporary + " 项，" + bytes(removed),
 		(optimize || mode === "dedup-all") && checked > noSharing && (optimize ? "APFS " : "") + dedupReport(total, execute),
 		noSharing > 0 && dedupReport(undefined, execute) + "（" + noSharing + " 个库）",
-		!checked && skipped.unsupported && dedupReport(undefined, execute),
+		!physical && !checked && skipped.unsupported && dedupReport(undefined, execute),
 		reasons.length && (optimize && skipped.failed ? "未完成 " : "跳过 ") + (targets.length - checked) + " 个库（" + reasons.join("，") + "）",
-		(optimize || repack || slim || cache) && execute && skipped.failed && "失败库可能已部分完成，未计入统计，可重跑",
+		(optimize || repack || slim || cache || physical) && execute && skipped.failed && "失败库可能已部分完成，未计入统计，可重跑",
 		invalid && "另有 " + invalid + " 个目录无法核验",
 	].filter(Boolean).join(" · ");
 	return [summary, ...lines].join("\n");

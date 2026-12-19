@@ -79,10 +79,10 @@ fn clone_id(file: &File) -> io::Result<u64> {
     Ok(id)
 }
 
-fn regular(dir: &Directory, name: &str, device: u64) -> io::Result<(File, Metadata)> {
+fn regular(dir: &Directory, name: &str, device: u64, minimum: u64) -> io::Result<(File, Metadata)> {
     let entry = dir.stat(OsStr::new(name))?;
     if entry.st_mode & libc::S_IFMT != libc::S_IFREG
-        || entry.st_size < MIN_BYTES as i64
+        || entry.st_size < minimum as i64
         || entry.st_flags != 0
     {
         return Err(invalid("对象条目不适合去重"));
@@ -93,7 +93,7 @@ fn regular(dir: &Directory, name: &str, device: u64) -> io::Result<(File, Metada
         || m.ino() != entry.st_ino
         || m.nlink() != 1
         || m.dev() != device
-        || m.len() < MIN_BYTES
+        || m.len() < minimum
         || m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o7022 != 0
         || unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0, 0) } != 0
@@ -151,7 +151,7 @@ fn replace(
         return Err(io::Error::last_os_error());
     }
     let install = || -> io::Result<()> {
-        let (copy, staged) = regular(dir, &stage.name, before.dev())?;
+        let (copy, staged) = regular(dir, &stage.name, before.dev(), before.len())?;
         if staged.mode() != before.mode()
             || staged.gid() != before.gid()
             || staged.len() != before.len()
@@ -230,8 +230,27 @@ fn private_root(path: &Path) -> Result<&Path, String> {
     Ok(private)
 }
 
-// 精简池只接受本轮显式指定的单个 Git 对端。不遍历子代理的上级目录寻找其他库。
-fn pool_member(path: &Path, sessions: &Path) -> Result<(), String> {
+// 与会话枚举保持一致：只承认时间戳和 UUID 组成的直接分叉目录。
+fn fork_child(child: &Path) -> bool {
+    let mut parts = child.iter();
+    let Some(name) = parts.next().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let pattern = b"dddd-dd-ddTdd-dd-dd-dddZ_hhhhhhhh-hhhh-hhhh-hhhh-hhhhhhhhhhhh";
+    parts.as_path() == Path::new("forks")
+        && name.len() == pattern.len()
+        && name
+            .bytes()
+            .zip(pattern)
+            .all(|(b, &expected)| match expected {
+                b'd' => b.is_ascii_digit(),
+                b'h' => b.is_ascii_hexdigit(),
+                _ => b == expected,
+            })
+}
+
+// 只接受本轮显式指定的单个 Git 对端。不遍历子代理的上级目录寻找其他库。
+fn pool_member(path: &Path, sessions: &Path, physical: bool) -> Result<(), String> {
     let private = private_root(path)?;
     let relative = private
         .parent()
@@ -246,6 +265,7 @@ fn pool_member(path: &Path, sessions: &Path) -> Result<(), String> {
         || !session_name(top)
         || child.iter().any(|n| n == ".pi-undo")
         || (!child.as_os_str().is_empty()
+            && !(physical && fork_child(child))
             && !child
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -309,10 +329,13 @@ fn share(
     device: u64,
     stage: Option<&Stage>,
     directed: bool,
-) -> io::Result<u64> {
-    let (original, before) = regular(&target.directory, name, device)?;
+    small_pack: bool,
+) -> io::Result<(u64, u64)> {
+    // 仅物理优化允许共享小包。普通去重仍在打开小文件之前就跳过。
+    let minimum = if small_pack { 1 } else { MIN_BYTES };
+    let (original, before) = regular(&target.directory, name, device, minimum)?;
     if directed && !private_data(&original)? {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let mut lowest = clone_id(&original)?;
     let mut selected = None;
@@ -329,7 +352,7 @@ fn share(
         let Ok(parent) = ParentDirectory::root(&dir) else {
             continue;
         };
-        let Ok((source, meta)) = regular(&parent.directory, name, device) else {
+        let Ok((source, meta)) = regular(&parent.directory, name, device, minimum) else {
             continue;
         };
         if meta.len() != before.len() || meta.mode() != before.mode() || meta.gid() != before.gid()
@@ -344,17 +367,17 @@ fn share(
         }
     }
     let Some((source, meta)) = selected else {
-        return Ok(0);
+        return Ok((0, 0));
     };
     if let Some(stage) = stage {
         replace(target, name, &original, &before, &source, lowest, stage)?;
     } else {
         if !identical(&source, &original, before.len())? || !unchanged(&meta, &source.metadata()?) {
-            return Ok(0);
+            return Ok((0, 0));
         }
         bound(target, name, &before)?;
     }
-    Ok(before.len())
+    Ok((before.len(), before.blocks() * 512))
 }
 
 pub(crate) fn run(mut args: impl Iterator<Item = String>, command: &str) -> Result<(), String> {
@@ -373,7 +396,8 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, command: &str) -> Resu
         _ => return Err("无效的去重参数".into()),
     };
     let mode = args.next().ok_or("缺少去重范围")?;
-    let pool = command == "--dedup-pool-v1";
+    let physical = command == "--dedup-pool-v2";
+    let pool = physical || command == "--dedup-pool-v1";
     let packs = if pool {
         match mode.as_str() {
             "pack" => true,
@@ -405,8 +429,8 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, command: &str) -> Resu
     let mut sources = if pool {
         let sessions = PathBuf::from(args.next().ok_or("缺少会话根目录")?);
         let peer = PathBuf::from(args.next().ok_or("缺少精简池来源库")?);
-        pool_member(&path, &sessions)?;
-        pool_member(&peer, &sessions)?;
+        pool_member(&path, &sessions, physical)?;
+        pool_member(&peer, &sessions, physical)?;
         if path == peer {
             return Err("精简池不能引用自身".into());
         }
@@ -447,6 +471,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, command: &str) -> Resu
     }
     let mut count = 0u64;
     let mut bytes = 0u64;
+    let mut allocated = 0u64;
     if !sources.is_empty() {
         if wanted.is_empty() {
             if files {
@@ -489,7 +514,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, command: &str) -> Resu
             }
             for name in names {
                 // 竞争、缺失、权限或字节不匹配时不借用；目录绑定变化则中止整次维护。
-                if let Ok(size) = share(
+                if let Ok((size, blocks)) = share(
                     &dir,
                     &sources,
                     &shard,
@@ -497,10 +522,12 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, command: &str) -> Resu
                     dev,
                     stage.as_ref(),
                     packs || pool,
+                    physical && packs,
                 ) && size > 0
                 {
                     count += 1;
                     bytes += size;
+                    allocated += blocks;
                 }
             }
             if apply && count > previous {
@@ -513,6 +540,10 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, command: &str) -> Resu
         data_sync(&root.file).map_err(|e| e.to_string())?;
     }
     target.assert_bound()?;
-    println!(r#"{{"ok":true,"count":{count},"bytes":{bytes}}}"#);
+    if physical {
+        println!(r#"{{"ok":true,"count":{count},"bytes":{bytes},"allocated":{allocated}}}"#);
+    } else {
+        println!(r#"{{"ok":true,"count":{count},"bytes":{bytes}}}"#);
+    }
     Ok(())
 }

@@ -188,13 +188,13 @@ it("全局取消会归还锁且不启动下一库，助手未确认退出不作�
 });
 
 describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => {
-	it.for(["deep-all", "slim-all"] as const)("%s 对核验保留的完整 Git 包做独立克隆；不改索引，不计入逻辑减量", async (mode, ctx) => {
+	it.for(["deep-all", "slim-all", "physical-all"] as const)("%s 对核验保留的完整 Git 包做独立克隆；不改索引，不计入逻辑减量", async (mode, ctx) => {
 		const { sessionDir } = await createTempRoot();
-		const capability = mode === "slim-all" ? "dedup-pool-v1" : "dedup-packs-v1";
+		const capability = mode === "physical-all" ? "dedup-pool-v2" : mode === "slim-all" ? "dedup-pool-v1" : "dedup-packs-v1";
 		if (!await supported(sessionDir) || !await probeNativeCapability(nativeExecutable()!, capability, sessionDir)) return ctx.skip();
 		const data = randomBytes(256 * 1024);
 		const prepare = async (label: string) => {
-			const f = await fixture(sessionDir, "git", label, data, mode === "slim-all" && label === "two");
+			const f = await fixture(sessionDir, "git", label, data, mode !== "deep-all" && label === "two");
 			ctx.onTestFinished(() => f.discovery.dispose());
 			const git = dirname(f.objects);
 			const hash = execFileSync("git", ["--git-dir", git, "pack-objects", "-q", join(f.objects, "pack", "pack")],

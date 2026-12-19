@@ -8,6 +8,8 @@ import { checkOperation, rethrowOperationFailure } from "./operation-context.ts"
 import { bytes, checkDirectory, regularFile } from "./storage-maintenance.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock } from "./workspace-lock.ts";
 
+type PoolSource = Pick<Source, "kind" | "hash" | "stamps" | "bytes" | "ids">;
+
 interface Candidate {
 	kind: Source["kind"];
 	hash: string;
@@ -31,17 +33,19 @@ export class SlimPool {
 	private remaining: number;
 	private limited = false;
 
-	constructor(sessions: string, memory: number) {
-		this.native = new NativeObjectDedup(sessions);
+	constructor(sessions: string, memory: number, private readonly physical = false) {
+		this.native = new NativeObjectDedup(sessions, undefined, physical);
 		this.remaining = Math.min(131072, memory * 128);
 	}
 
-	track(workspace: string, stores: string, objects: string, sources: Source[], remove: Source[]) {
+	helper(stores: string) { return this.native.poolHelper(stores); }
+
+	track(workspace: string, stores: string, objects: string, sources: PoolSource[], remove: PoolSource[]) {
 		if (process.platform !== "darwin" || process.env.PI_UNDO_DISABLE_NATIVE === "1") return;
 		const excluded = new Set(remove);
 		const member: Member = { workspace, stores, objects, matches: new Map() };
 		for (const s of sources) {
-			if (s.bytes < 16384 || excluded.has(s)) continue;
+			if ((s.bytes < 16384 && !(this.physical && s.kind === "pack")) || excluded.has(s)) continue;
 			if (!this.remaining) { this.limited = true; break; }
 			this.remaining--;
 			// 不在全局表中保留包的对象数组，只保留数据文件身份。索引不参与替换。
@@ -57,11 +61,11 @@ export class SlimPool {
 	}
 
 	async share(execute: boolean, ready: (root: string) => Promise<boolean>) {
-		if (!this.members.size && !this.limited) return;
+		if (!this.members.size && !this.limited && !this.physical) return;
 		this.first.clear();
 		const lock = new WorkspaceLock(), sources = new Map<string, Member>();
 		const targets = new Map<Member, Candidate[]>();
-		let loose = 0, packs = 0, size = 0, skipped = 0;
+		let loose = 0, packs = 0, size = 0, allocated = 0, skipped = 0;
 		// 先选已共享的来源，才不会因扫描顺序错误地漏掉唯一独占副本。
 		// 标志只用于安排候选，助手在替换前仍须核对目标独占、目录绑定和实际字节。
 		for (const member of this.members) {
@@ -107,6 +111,7 @@ export class SlimPool {
 					await checkDirectory(objects);
 					if (!await ready(dirname(stores)) || await repackPending(objects)) { skipped++; return; }
 					for (const [peer, batch] of batches) {
+						if (this.physical && !await ready(dirname(peer.stores))) { skipped++; continue; }
 						await checkDirectory(peer.objects);
 						for (const kind of ["loose", "pack"] as const) {
 							const items = batch.filter(c => c.kind === kind);
@@ -121,7 +126,8 @@ export class SlimPool {
 								if (!ids.size) continue;
 								const result = await this.native.share(stores, new Map([[objects, ids]]), execute,
 									{ directory: peer.objects, kind });
-								if (!result) continue;
+								if (!result) { if (this.physical) skipped++; continue; }
+								allocated += result.allocated ?? 0;
 								if (kind === "pack") packs += result.count;
 								else loose += result.count;
 								size += result.size;
@@ -135,7 +141,8 @@ export class SlimPool {
 			}
 		}
 		return "APFS 对象池" + (execute ? "已共享 " : "预计可共享 ") + loose + " 个松散对象、" + packs +
-			" 个完整包，" + bytes(size) + "（不计入逻辑减量）" + (skipped ? "，另跳过 " + skipped + " 个根库" : "") +
+			" 个完整包，" + bytes(size) + "（不计入逻辑减量）" +
+			(this.physical ? "，共享目标原独占分配量 " + bytes(allocated) : "") + (skipped ? "，另跳过 " + skipped + " 个根库" : "") +
 			(this.limited ? "，部分对象超出共享索引预算" : "");
 	}
 }

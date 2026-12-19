@@ -60,6 +60,7 @@ PI_UNDO_SNAPSHOT_BACKEND=files pi
 | `/undo-storage --all [--details]` | 汇总标准会话的存储占用和 Git 重打包候选，可逐根库查看。 |
 | `/undo-gc --orphaned --all` | 只读预演失效工作区的私有 Git 库回收。另行执行报告中带 `--confirm` 确认码的命令才删除。 |
 | `/undo-gc --repack --all [--dry-run] [--details]` | 只重打包私有 Git 对象。 |
+| `/undo-gc --physical --all [--exclude 关键词] [--dry-run] [--details]` | 在本地 APFS 上打包小型 Git 对象，并在符合条件的库间共享相同文件。 |
 | `/undo-gc --cache --all [--dry-run] [--details]` | 核验来源快照后回收预制恢复包。 |
 | `/undo-gc --baseline --all [--dry-run] [--details]` | 只读比对原工作区，精简已有 Git 快照中的未变文件副本。 |
 | `/undo-gc --slim --all [--dry-run] [--details]` | 将可核验的 Git 完整快照精简为路径快照，并回收不再引用的对象。 |
@@ -91,6 +92,10 @@ Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的�
 本地 APFS 的空闲维护可在不同快照库间共享相同 Git 松散对象或文件后端内容对象的底层数据，各自仍可独立修改、删除。空闲维护和普通去重不改写正式 Git pack；不支持时跳过。报告显示参与共享的逻辑大小，不等于实际释放量，`/undo-storage` 的数字可能不变。
 
 **一次优化全部标准会话的历史**：在一个 Pi 窗口运行 `/undo-gc --optimize --all --dry-run` 预演，不改动历史。备份重要会话并升级所有窗口后，运行 `/undo-gc --optimize --all`。报告汇总成功检查的快照库优化前后的逻辑大小，APFS 共享量单列，不计入减小的字节数。没有 APFS 或原生助手时，仍压缩清单并清理过期 Git 临时文件。只想去重则用 `/undo-gc --dedup --all`。
+
+**减少 Git 实际磁盘占用**：先用 `/undo-gc --physical --all --exclude foxit --dry-run --details` 预演。需要本地 APFS 和支持 `dedup-pool-v2` 的随包原生助手。覆盖标准会话、嵌套的 `run-N` 子代理、标准分叉和各个已核验的 Git 根库，包括 worktree 历史。可用一个关键词排除匹配的会话路径、工作区路径或仓库相对根名，不区分大小写。关闭使用目标库的窗口，从其他工作区运行。备份重要历史后，去掉 `--dry-run` 执行；中断后重跑即可。可加 `--memory 512` 指定工作预算（128～4096 MiB，不是进程内存硬上限）。
+
+预演会实际生成并校验临时包。对小于 16 KiB 且确认独占的合格松散对象，先按共同持有它们的库分组，剩余对象在各自库内成组。新包连同索引至少节省 16 KiB 分配空间才会发布，保留所有对象 ID 和清单。相同的完整包和较大松散对象逐字节核对后通过写时复制共享，读取不依赖其他库。报告分开列出逻辑大小、打包前后分配量和共享目标原独占分配量。预演中的同摘要新包只是共享候选；目录大小和磁盘可用空间不一定按报告数值变化。
 
 **可选深度优化**：先用 `/undo-storage --all --details` 逐根库查看用量和候选，再运行 `/undo-gc --optimize --all --deep --dry-run --details` 查看每个根库预计的前后大小、节省量和跳过原因。预演会实际生成并校验临时包，需要空闲磁盘，不替换历史。确认后去掉 `--dry-run`。只重组私有 Git 对象可用 `/undo-gc --repack --all`。两种模式都可加 `--memory 512`（128～4096 MiB，默认 512，是工作预算，不是进程内存硬上限）。按批保留全部对象 ID，包括未被清单引用的对象。中断后重跑同一命令完成收尾。
 

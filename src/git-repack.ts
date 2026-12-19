@@ -192,7 +192,7 @@ async function batches(directory: string, sources: Source[], info: Map<string, O
 	return plans;
 }
 
-function verifier(git: RunGit, empty: string, helper: string | undefined, memory: number): VerifyPack {
+export function verifier(git: RunGit, empty: string, helper: string | undefined, memory: number): VerifyPack {
 	return async (base, hash, large) => {
 		await checkDirectory(dirname(base));
 		await regularFile(base + ".pack");
@@ -257,7 +257,8 @@ async function runBatch(batch: Batch, objects: string, work: string, git: RunGit
 
 /** 调用方持有工作区和快照库的排他锁。usage 只做清点，不创建发布事务。 */
 export async function repackGit(objects: string, trees: Set<string>, action: "usage" | "preview" | "collect" | "resume",
-	memory: number, stats: RepackStats, checkTree?: CheckTree, retainedPacks?: Map<string, number>) {
+	memory: number, stats: RepackStats, checkTree?: CheckTree, retainedPacks?: Map<string, number>,
+	inspect?: (sources: Source[], info: Map<string, ObjectInfo>, helper?: string) => Promise<void>) {
 	validateMemory(memory);
 	await checkDirectory(objects);
 	const root = dirname(objects);
@@ -285,6 +286,11 @@ export async function repackGit(objects: string, trees: Set<string>, action: "us
 			stats.rawBytes += o.size;
 			if (o.delta) stats.deltas++;
 			if (o.size >= LARGE_BLOB) stats.large++;
+		}
+		// 物理优化只在此处登记独立的候选，跨库分组后再单独取锁发布。
+		if (inspect) {
+			await inspect(sources, info, helper);
+			return;
 		}
 		// 只把本次不会被重打包替换的旧包纳入跨库共享。预演也排除将被替换的旧包。
 		if (retainedPacks) for (const s of sources) {

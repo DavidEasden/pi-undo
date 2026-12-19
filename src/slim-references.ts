@@ -146,7 +146,7 @@ export class SlimReferences {
 	}
 
 	/** 先枚举目录。没有失效路径时不必解析全部 JSONL；实际删除前仍要核对目录和日志戳。 */
-	async discover(sessions: string) {
+	async discover(sessions: string, physical?: { excluded: (path: string) => boolean }) {
 		const logs: string[] = [], indexes: string[] = [];
 		const visit = async (dir: string, depth: number) => {
 			if (depth > 32) throw new Error("会话目录嵌套过深");
@@ -155,12 +155,15 @@ export class SlimReferences {
 			for (const item of await readdir(dir, { withFileTypes: true })) {
 				checkOperation();
 				const path = join(dir, item.name);
+				// 物理优化不分析引用，也不进入非标准会话、排除项或链接。
+				if (physical && (item.isSymbolicLink() || !item.isDirectory() ||
+					(!depth && !/^--.*--$/.test(item.name)) || (item.name !== ".pi-undo" && physical.excluded(item.name)))) continue;
 				if (item.isSymbolicLink()) throw new Error("会话目录存在链接，无法确认引用");
 				if (item.name === ".pi-undo") {
 					await checkDirectory(path);
 					const parts = relative(sessions, dir).split(sep);
-					// 单独回收还可处理 Pi 标准分叉目录；不扩展旧历史精简的目标集合。
-					const fork = this.onRecord && parts.length === 3 && parts[2] === "forks" &&
+					// 失效库回收和物理优化还可处理标准分叉；不扩展旧历史精简的目标集合。
+					const fork = (this.onRecord || physical) && parts.length === 3 && parts[2] === "forks" &&
 						/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(parts[1]!);
 					if (/^--.*--$/.test(parts[0]!) && (parts.length === 1 || /^run-\d+$/.test(parts.at(-1)!) || fork)) this.roots.push(path);
 					indexes.push(path);

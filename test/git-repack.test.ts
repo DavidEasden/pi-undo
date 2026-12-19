@@ -181,13 +181,19 @@ it("全局命令只接受明确组合；预演不发布，普通深度打包保�
 	const h = await createHarness({ ...f, workspace: caller, sessionManager: SessionManager.create(caller, session) });
 	try {
 		const run = async (args: string) => { await h.session.prompt(args); return h.notices.at(-1)?.text; };
-		for (const flags of ["--cache", "--cache --all --memory 128", "--baseline", "--baseline --all --cache",
+		for (const flags of ["--physical", "--physical --all --deep", "--physical --all --exclude",
+			"--physical --all --exclude --dry-run", "--physical --all --exclude foo --exclude bar", "--all --repack --exclude foo",
+			"--physical --all --exclude a/b", "--physical --all --memory 127", "--cache", "--cache --all --memory 128", "--baseline", "--baseline --all --cache",
 			"--baseline --all --slim", "--slim", "--slim --all --deep", "--slim --all --optimize", "--repack", "--deep --all", "--optimize --deep", "--all --repack --deep", "--optimize --all --memory 512",
 			"--repack --all --memory", "--repack --all --memory 16", "--all --repack --memory 4097", "--all --repack --memory 512 --memory 128"]) {
 			expect(await run("/undo-gc " + flags)).toContain("用法");
 		}
 		for (const args of ["/undo-storage --details", "/undo-gc --details", "/undo-gc --optimize --all --details",
 			"/undo-gc --repack --all --details --details"]) expect(await run(args)).toContain("用法");
+		const physical = await run("/undo-gc --exclude History --all --physical --dry-run --details --memory 128");
+		expect(physical).toContain("全局 Git 物理优化预演");
+		expect(physical).toContain("排除关键词 History");
+		expect(physical).not.toContain("--history--");
 		expect(await run("/undo-gc --cache --all --dry-run --details")).toContain("全局恢复缓存清理预演");
 		expect(await run("/undo-gc --all --baseline --dry-run --memory 128")).toContain("全局 Git 未变副本精简预演");
 		const slim = await run("/undo-gc --memory 128 --all --slim --dry-run --details");

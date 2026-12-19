@@ -16,7 +16,7 @@ const SKIPPED = "已跳过去重：需要启用支持写时复制的原生助手
 const MAX_IDLE_OBJECTS = 128;
 export const IDLE_MIN_BYTES = 128 * 1024;
 
-export interface DedupResult { readonly count: number; readonly size: number }
+export interface DedupResult { readonly count: number; readonly size: number; readonly allocated?: number }
 
 function privateRoot(stores: string) {
 	const base = dirname(stores);
@@ -35,7 +35,10 @@ export class NativeObjectDedup {
 	private readonly recent = new Set<string>();
 	private queued = 0;
 
-	constructor(private readonly sessionsRoot?: string, private readonly executable = nativeExecutable()) {}
+	constructor(private readonly sessionsRoot?: string, private readonly executable = nativeExecutable(),
+		private readonly physical = false) {}
+
+	private get poolCapability() { return this.physical ? "dedup-pool-v2" : POOL_CAPABILITY; }
 
 	get hasPending() { return this.queued > 0; }
 
@@ -102,7 +105,7 @@ export class NativeObjectDedup {
 
 	async poolHelper(stores: string) {
 		if (!this.executable || !this.sessionsRoot || !await this.available(stores)) return;
-		this.poolSupported ??= await probeNativeCapability(this.executable, POOL_CAPABILITY, stores);
+		this.poolSupported ??= await probeNativeCapability(this.executable, this.poolCapability, stores);
 		if (this.poolSupported) return this.executable;
 	}
 
@@ -113,9 +116,9 @@ export class NativeObjectDedup {
 		const pool = typeof peer === "object" ? peer : undefined;
 		const siblings = this.sessionsRoot && dirname(dirname(root)) === await realpath(this.sessionsRoot).catch(() => undefined);
 		if (pool && (!await this.poolHelper(stores) || await repackPending(pool.directory))) return;
-		const capability = pool ? POOL_CAPABILITY : peer ? PACK_CAPABILITY : CAPABILITY;
+		const capability = pool ? this.poolCapability : peer ? PACK_CAPABILITY : CAPABILITY;
 		const source = pool ? [this.sessionsRoot!, pool.directory] : typeof peer === "string" ? [peer] : [];
-		let count = 0, size = 0, index = 0;
+		let count = 0, size = 0, allocated = 0, index = 0;
 		for (const [directory, ids] of targets) {
 			checkOperation();
 			if (ids?.size === 0) continue;
@@ -149,9 +152,13 @@ export class NativeObjectDedup {
 			if (reply?.ok === true && reply.unsupported === true) return;
 			if (reply?.ok !== true || !Number.isSafeInteger(reply.count) || reply.count < 0 ||
 				!Number.isSafeInteger(reply.bytes) || reply.bytes < 0) throw new Error("去重助手回执无效");
+			if (pool && this.physical) {
+				if (!Number.isSafeInteger(reply.allocated) || reply.allocated < reply.bytes) throw new Error("共享分配量无效");
+				allocated += reply.allocated;
+			}
 			count += reply.count;
 			size += reply.bytes;
 		}
-		return { count, size };
+		return pool && this.physical ? { count, size, allocated } : { count, size };
 	}
 }

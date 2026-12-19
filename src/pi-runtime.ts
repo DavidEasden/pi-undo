@@ -990,7 +990,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const activeController = controller;
 	return {
 		controller: activeController,
-		async storage(action: StorageAction, mode: StorageCommandMode = "objects", signal?: AbortSignal, memory?: number, details?: boolean, confirmation?: string): Promise<string> {
+		async storage(action: StorageAction, mode: StorageCommandMode = "objects", signal?: AbortSignal, memory?: number, details?: boolean, confirmation?: string, exclude?: string): Promise<string> {
 			// 按清单核验几十 GiB 的历史可能远超普通撤销的五分钟预算；不延长争锁等待。
 			const scanHistory = mode === "usage-all" || (action !== "usage" && mode !== "temp");
 			let progressPrefix = "";
@@ -1001,7 +1001,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
 				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 				// 全局命令在每个目标库内单独取锁，不跨项目持有发起窗口的工作区锁。
-				const global = mode === "dedup-all" || mode === "optimize-all" || mode === "repack-all" ||
+				const global = mode === "physical-all" || mode === "dedup-all" || mode === "optimize-all" || mode === "repack-all" ||
 					mode === "deep-all" || mode === "usage-all" || mode === "slim-all" || mode === "baseline-all" || mode === "cache-all" || mode === "orphaned-all";
 				const lease = global ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
 				try {
@@ -1014,7 +1014,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 						}
 						return await maintainSessions(mode, sessionsRoot, action === "collect",
 							(root) => root !== originRoot || (!activeController.history().locked && !activeController.isCheckpointPending() && context.isIdle()),
-							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; }, memory, details, confirmation, workspaceRegistryDir);
+							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; }, memory, details, confirmation, workspaceRegistryDir, exclude);
 					}
 					if (activeController.history().locked || (await journal.loadPending()).length) throw new Error("请先完成恢复事务");
 					const expected = backend === "files" ? join(originRoot, "files-v1") : originRoot;

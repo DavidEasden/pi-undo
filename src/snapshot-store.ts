@@ -23,6 +23,7 @@ import { addRepackStats, repackGit, repackStats, type RootReport } from "./git-r
 import { transferBlobs } from "./observation-blobs.ts";
 import { projectTree, publishTrees, treeObjectClosure } from "./path-snapshot.ts";
 import type { SlimHistory } from "./slim-history.ts";
+import type { PhysicalHistory } from "./physical-history.ts";
 import { stagedBlob } from "./native-git-delta.ts";
 import { ignoredScanRoots, scanIgnoredDirectories } from "./ignored-directory-scan.ts";
 import { compactManifest, compactVerifiedManifests, decodeManifest, encodeManifest, InspectionProofCache, MIN_PROOF_BYTES, PROOF_DIRECTORY, slimTarget, verifyProofStamps, type ProofStamp } from "./manifest-storage.ts";
@@ -1702,11 +1703,12 @@ export class SnapshotStore {
 
 	// 不保留展开后的清单：几千份重复路径可能占用数十 GiB，回收只需 ID 和树。
 	private async inspectObjectStore(directory: string, workspace: string, entries: string[], hasPins: boolean,
-		originals?: Map<string, string>, closures?: Map<string, string>, slim?: SlimHistory) {
+		originals?: Map<string, string>, closures?: Map<string, string>, slim?: SlimHistory, physical?: PhysicalHistory) {
 		const pins = hasPins ? await directoryNames(join(directory, "pins")) : [];
 		const pinned = new Set(pins);
 		const manifests = new Set<ManifestId>(), proofs = new Set<string>();
-		const cache = slim ? new InspectionProofCache() : undefined;
+		const cache = slim || physical ? new InspectionProofCache() : undefined;
+		let excluded = false;
 		const trees = new Map<string, Set<string>>();
 		for (const [index, file] of entries.entries()) {
 			checkOperation();
@@ -1719,6 +1721,7 @@ export class SnapshotStore {
 			if (manifest.manifestId !== fileId) continue;
 			slim?.observe(manifest, manifest.roots.map(rootStoreId), pinned.has(file));
 			for (const root of manifest.roots) {
+				if (physical?.excluded(root.relativeRoot)) excluded = true;
 				if (root.state !== "active" || !root.treeId) continue;
 				if (closures) {
 					const known = closures.get(root.treeId);
@@ -1741,7 +1744,7 @@ export class SnapshotStore {
 				if (!file.endsWith(".json") || !manifests.has(id) || !await readPin(path, id)) throw new Error("快照引用无法核验");
 			}
 		}
-		return { trees, proofs };
+		return { trees, proofs, excluded };
 	}
 
 	/** 失效库初筛不依赖目录名推断原路径；真正回收时调用方持有事务锁和存储锁，逐份重验。 */
@@ -1767,7 +1770,7 @@ export class SnapshotStore {
 
 	/** 首份清单只用来选锁。锁内重读清单；仅显式基线比对会只读打开原项目文件。 */
 	async maintainHistoryStore(name: string, mode: GlobalStorageMode | "resume", execute: boolean, ready: (workspace: string) => Promise<boolean>, memory = 512,
-		report?: RootReport, packPool?: Map<string, string>, slim?: SlimHistory) {
+		report?: RootReport, packPool?: Map<string, string>, slim?: SlimHistory, physical?: PhysicalHistory) {
 		if (!/^[a-f0-9]{64}$/.test(name)) throw new Error("快照库名无效");
 		const directory = join(this.storesRoot, name);
 		const manifests = join(directory, "manifests");
@@ -1775,7 +1778,10 @@ export class SnapshotStore {
 		const [first] = await directoryNames(manifests);
 		if (!first) return "empty";
 		if (mode === "dedup-all" && !await this.dedup.available(this.storesRoot)) return "unsupported";
+		if ((mode === "physical-all") !== !!physical) throw new Error("缺少全局物理优化计划");
 		const { workspaceIdentity: workspace } = await this.readObjectManifest(directory, first);
+		if (physical && physical.excluded(workspace)) return "excluded";
+		if (physical && !await physical.pool.helper(this.storesRoot)) return "unsupported";
 		if (!isAbsolute(workspace) || resolve(workspace) !== workspace || workspace.includes("\0") ||
 			isWithin(workspace, this.storesRoot) || isWithin(this.storesRoot, workspace)) throw new Error("工作区身份无效");
 		const deadlineMs = Date.now() + COMMAND_LOCK_WAIT_MS;
@@ -1821,11 +1827,12 @@ export class SnapshotStore {
 				await slim.references.protectIndexes(this.storeRoot);
 				await slim.track(directory, files.includes("pins"), entries, files.includes(PROOF_DIRECTORY));
 			}
-			const gitMode = (!!slim || mode === "deep-all" || mode === "repack-all" || mode === "usage-all" || mode === "resume") &&
+			const gitMode = (!!physical || !!slim || mode === "deep-all" || mode === "repack-all" || mode === "usage-all" || mode === "resume") &&
 				this.objectDirectories === SnapshotStore.prototype.objectDirectories;
 			const closures = new Map<string, string>();
 			const index = await this.inspectObjectStore(directory, workspace, entries, files.includes("pins"),
-				plan?.originals, gitMode ? closures : undefined, slim);
+				plan?.originals, gitMode ? closures : undefined, slim, physical);
+			if (index?.excluded) return "excluded";
 			if (!index) throw new Error("快照库归属已变化");
 			const targets = new Map<string, undefined>();
 			for (const db of await this.objectDirectories(directory, index.trees.keys(), plan?.sweep)) {
@@ -1856,7 +1863,9 @@ export class SnapshotStore {
 					const part = repackStats();
 					const retained = mode === "deep-all" && packPool ? new Map<string, number>() : undefined;
 					try {
-						const reason = await repackGit(objects, trees, action, memory, part, verify, retained);
+						const reason = await repackGit(objects, trees, action, memory, part, verify, retained,
+							physical && ((sources, info, helper) =>
+								physical.track(workspace, this.storesRoot, objects, sources, info, helper)));
 						if (!reason && retained && packPool) {
 							const shared = await this.dedup.sharePacks(this.storesRoot, objects, retained, packPool, execute);
 							part.packClones = shared.count;
