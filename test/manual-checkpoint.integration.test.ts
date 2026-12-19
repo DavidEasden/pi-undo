@@ -1,8 +1,10 @@
+import { randomBytes } from "node:crypto";
 import { link, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createWriteToolDefinition, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { measureStorage } from "../src/storage-maintenance.ts";
 import { FileVersions } from "../src/file-versions.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
 import { MAX_MANUAL_PATHS } from "../src/model.ts";
@@ -989,6 +991,75 @@ it("新增工作树内同一轮的内置写入不进入主会话检查点，但�
 		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
 		await h.session.prompt("/undo");
 		expect(await t.disk(`${child}/README.md`)).toBe("工作树版本\n");
+	} finally { await t.dispose(); }
+});
+
+it.each(["保留到撤销后", "合并时清理", "合并后外部删除"])("项目内工作树跨轮提交与快进，重启后只恢复主目录，不长期保存无关大文件：%s", async kind => {
+	const t = await setup("git"), asset = randomBytes(4 * 1024 * 1024);
+	const child = kind === "合并后外部删除" ? ".worktrees/group/feature" : ".worktrees/feature";
+	try {
+		await createGitRepo(t.workspace);
+		await writeFile(join(t.workspace, "素材.zip"), asset);
+		await runGit(t.workspace, ["add", "素材.zip"]);
+		await runGit(t.workspace, ["commit", "-m", "资源"]);
+		let h = await t.open();
+		await shell(h, `git worktree add -b feature ${child}`);
+		await write(h, child + "/README.md", "工作树修改");
+		await write(h, child + "/only.txt", "新增");
+		expect(h.runtime().controller.listCheckpoints().map(cp => cp.changedPaths)).toEqual([[], [], []]);
+		await shell(h, `git -C ${child} add -A && git -C ${child} commit -m feature`);
+		h = await t.reopen(h);
+		const remove = ["worktree", "remove", child];
+		await shell(h, "git merge --ff-only feature" + (kind === "合并时清理" ? " && git " + remove.join(" ") : ""));
+		const cp = h.runtime().controller.listCheckpoints().at(-1)!;
+		expect(cp.changedPaths, JSON.stringify(h.notices)).toEqual(["README.md", "only.txt"]);
+		for (const id of [cp.beforeManifestId, cp.afterManifestId]) {
+			const m = await h.runtime().diffSource!.loadManifest(id);
+			expect(m.roots.map(r => r.relativeRoot)).toEqual(["."]);
+			expect(m.scopePaths).toEqual(cp.changedPaths);
+		}
+		const head = await runGit(t.workspace, ["rev-parse", "HEAD"]);
+		if (kind === "合并后外部删除") await runGit(t.workspace, remove);
+		h = await t.reopen(h);
+		await h.session.prompt("/undo");
+		expect(await t.disk("README.md"), JSON.stringify(h.notices)).toBe("fixture\n");
+		await expect(t.disk("only.txt")).rejects.toMatchObject({ code: "ENOENT" });
+		if (kind === "保留到撤销后") {
+			expect(await t.disk(child + "/README.md")).toBe("工作树修改");
+			await runGit(t.workspace, remove);
+		}
+		h = await t.reopen(h);
+		await h.session.prompt("/redo");
+		expect(await t.disk("README.md")).toBe("工作树修改");
+		expect(await t.disk("only.txt")).toBe("新增");
+		await expect(t.disk(child + "/README.md")).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await runGit(t.workspace, ["rev-parse", "HEAD"])).toBe(head);
+		expect((await readFile(join(t.workspace, "素材.zip"))).equals(asset)).toBe(true);
+		const usage = await measureStorage(join(t.sessionDir, ".pi-undo", "stores"));
+		expect(usage.skipped).toBe(0);
+		expect(usage.total).toBeLessThan(1024 * 1024);
+	} finally { await t.dispose(); }
+});
+
+it.each(["替换来源", "附加文件", "非快进"])("项目内工作树跨轮来源不可信时不自动认领：%s", async kind => {
+	const t = await setup("git"), child = ".worktrees/feature";
+	try {
+		await createGitRepo(t.workspace);
+		let h = await t.open();
+		await shell(h, `git worktree add -b feature ${child}`);
+		await write(h, child + "/README.md", "改动");
+		if (kind === "替换来源") {
+			await writeFile(join(t.workspace, "new"), "改动");
+			await rename(join(t.workspace, "new"), join(t.workspace, child, "README.md"));
+		}
+		if (kind === "附加文件") await writeFile(join(t.workspace, child, "other"), "外部写入");
+		h = await t.reopen(h);
+		const merge = kind === "非快进" ? "git merge --no-ff -m merge feature" : "git merge --ff-only feature";
+		await shell(h, `git -C ${child} add -A && git -C ${child} commit -m feature && ${merge}`);
+		expect(await t.disk("README.md")).toBe("改动");
+		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths ?? []).not.toContain("README.md");
+		await h.session.prompt("/undo");
+		expect(await t.disk("README.md")).toBe("改动");
 	} finally { await t.dispose(); }
 });
 

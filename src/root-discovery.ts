@@ -13,13 +13,19 @@ import {
 	type NativeDirectoryScanPort,
 	type NativeRepositoryCandidate,
 } from "./native-directory-scan.ts";
-import { allCompleted, checkOperation, OperationError, reportOperationProgress } from "./operation-context.ts";
+import { allCompleted, checkOperation, OperationError, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
+import { pathSetsOverlap } from "./path-safety.ts";
 
 const DIRECTORY_SCAN_CONCURRENCY = 16;
 const REPOSITORY_READ_CONCURRENCY = 4;
 const MIN_GIT_BATCH_ROOTS = 8;
 const NATIVE_SCAN_MIN_DIRECTORIES = 64;
 const GIT_POINTER_MAX_BYTES = 4096;
+
+export function localWorktree(cwd: string, root: string): boolean {
+	return resolve(root) === root && workspaceRelativePath(cwd, root).startsWith(".worktrees/") &&
+		!relative(cwd, root).split(sep).some(part => part.toLowerCase() === ".git");
+}
 
 interface RepositoryInfo {
 	readonly absoluteRoot: string;
@@ -46,7 +52,7 @@ interface DiscoveredRoot {
 	readonly gitlinkOid?: string;
 }
 
-/** 旁置工作树只作写入证据来源，不加入主工作区的快照或恢复作用域。 */
+/** 旁置或项目内临时工作树只作写入证据来源，不加入主工作区的快照或恢复作用域。 */
 export interface SiblingCheckout {
 	readonly root: string; readonly key: string; readonly branch: string; readonly common: string;
 	readonly mainDir: string; readonly sourceDir: string; readonly mainHead: string; readonly sourceHead: string;
@@ -58,6 +64,8 @@ export interface RootTopology {
 	readonly fingerprint: string;
 	/** 本次扫描检查的目录数，仅供性能诊断，不参与 identity/fingerprint。 */
 	readonly directoriesVisited?: number;
+	/** 仅限主根按文件捕获；这些经过核验的检出目录仍须从 Git 普查及忽略分区中排除。 */
+	readonly excludedWorktrees?: readonly string[];
 }
 
 /**
@@ -477,30 +485,77 @@ export class RootDiscovery {
 		return result;
 	}
 
+	/** 只收窄主工作区的文件级观察。独立仓库、子模块、嵌套子根、未登记或交叠的范围均沿用完整拓扑。 */
+	async mainWorktreeTopology(topology: RootTopology, paths?: readonly string[]): Promise<RootTopology> {
+		const { workspaceIdentity: cwd, roots } = topology, outer = roots[0];
+		if (roots.length < 2 || outer?.relativeRoot !== "." || !outer.commonGitDir || !outer.treeId ||
+			paths?.includes(".") || roots.length > MAX_MANUAL_PATHS + 1) return topology;
+		const others = roots.slice(1);
+		if (others.some(r => r.parentRoot !== "." || r.state !== "active" || r.gitlinkOid !== undefined ||
+			r.commonGitDir !== outer.commonGitDir || !localWorktree(cwd, join(cwd, r.relativeRoot)))) return topology;
+		const excludedWorktrees = others.map(r => r.relativeRoot);
+		const fold = (p: string) => p.normalize("NFC").toUpperCase().normalize("NFC");
+		try {
+			if (paths && pathSetsOverlap(paths.map(fold), excludedWorktrees.map(fold))) return topology;
+			// 多工作树只读一次主索引和登记表，分批限流核验各自的 HEAD、目录身份和反向指针。
+			const lookup = await this.checkoutReader(cwd, excludedWorktrees);
+			if (!lookup) return topology;
+			for (let i = 0; i < others.length; i += REPOSITORY_READ_CONCURRENCY) {
+				const checked = await allCompleted(others.slice(i, i + REPOSITORY_READ_CONCURRENCY).map(async child => {
+					const info = await lookup(join(cwd, child.relativeRoot));
+					return info && info.common === outer.commonGitDir && info.mainHead === outer.treeId && info.sourceHead === child.treeId;
+				}));
+				if (!checked.every(Boolean)) return topology;
+			}
+		} catch (error) { rethrowOperationFailure(error); return topology; }
+		return { ...topology, roots: [outer], fingerprint: topologyFingerprint(cwd, [outer]), excludedWorktrees };
+	}
+
+	/** 保留锁定、可剪枝及分离 HEAD 的登记；只有数据完整时，缺席才能作为回收依据。 */
+	async registeredWorktrees(cwd: string) {
+		const list = await this.gitOutput(["-C", cwd, "worktree", "list", "--porcelain", "-z"], 256 * 1024);
+		if (!list?.endsWith("\0\0") || list.includes("\ufffd")) return;
+		const records = new Map<string, string[]>();
+		for (const record of list.slice(0, -2).split("\0\0")) {
+			const [field, ...attributes] = record.split("\0");
+			if (!field?.startsWith("worktree ") || !attributes.length) return;
+			const path = field.slice(9).replaceAll("/", sep);
+			if (!isAbsolute(path) || resolve(path) !== path || records.has(path)) return;
+			records.set(path, attributes);
+		}
+		if (records.has(cwd)) return records;
+	}
+
 	/** 在每轮开始时记录同级目录名称和已登记工作树，拒绝把已有路径当作本轮新建的工作树。 */
 	async siblingPathsAtStart(cwd: string): Promise<ReadonlySet<string> | undefined> {
-		const list = await this.gitOutput(["-C", cwd, "worktree", "list", "--porcelain", "-z"], 256 * 1024);
-		if (!list || list.includes("\ufffd")) return;
-		const parent = dirname(cwd), nativePath = (path: string) => sep === "/" ? path : path.replaceAll("/", sep);
+		const records = await this.registeredWorktrees(cwd);
+		if (!records) return;
+		const parent = dirname(cwd);
 		const entries = await readdir(parent, { withFileTypes: true });
 		if (entries.length > MAX_MANUAL_PATHS * 16) return;
 		const roots = new Set(entries.map((entry) => join(parent, entry.name)));
-		for (const field of list.split("\0")) {
-			if (field.startsWith("worktree ")) {
-				const path = nativePath(field.slice(9));
-				if (!isAbsolute(path)) return;
-				roots.add(path);
-			}
-		}
+		const local = join(cwd, ".worktrees");
+		const dir = await lstat(local).catch(error => { if (!hasErrorCode(error, "ENOENT")) throw error; });
+		if (dir?.isDirectory() && await realpath(local) === local) {
+			const names = await readdir(local);
+			if (names.length > MAX_MANUAL_PATHS * 16) return;
+			for (const name of names) roots.add(join(local, name));
+		} else if (dir) roots.add(local);
+		for (const path of records.keys()) roots.add(path);
 		return roots;
 	}
 
 	/** 仅在成功创建工作树的工具窗口中使用；不能把启动前存在的普通目录当作新来源。 */
 	async newSibling(cwd: string, previous: ReadonlySet<string>) {
-		const list = await this.gitOutput(["-C", cwd, "worktree", "list", "--porcelain", "-z"], 256 * 1024);
-		if (!list || list.includes("\ufffd")) return;
-		const roots = list.split("\0").filter((v) => v.startsWith("worktree ")).map((v) => v.slice(9).replaceAll("/", sep))
-			.filter((root) => dirname(root) === dirname(cwd) && !previous.has(root));
+		const records = await this.registeredWorktrees(cwd);
+		if (!records) return;
+		const local = join(cwd, ".worktrees");
+		const roots = [...records.keys()].filter(root => {
+			if (previous.has(root)) return false;
+			if (dirname(root) === dirname(cwd)) return true;
+			// 仅接受本轮新建的目录树，不能把原有分组里的普通目录当作本轮新来源。
+			return localWorktree(cwd, root) && !previous.has(local) && !previous.has(join(local, relative(local, root).split(sep)[0]!));
+		});
 		if (roots.length !== 1) return;
 		const info = await this.siblingCheckout(cwd, roots[0]!);
 		if (!info || info.mainHead === info.sourceHead) return info;
@@ -528,47 +583,61 @@ export class RootDiscovery {
 		if (paths.size <= MAX_MANUAL_PATHS) return [...paths].sort();
 	}
 
-	/** 先从本仓库的登记表选出同级目录，再核验双方 Git 目录及反向指针；不去其他项目探测仓库。 */
+	/** 先从本仓库的登记表选出可用检出目录，再核验双方 Git 目录及反向指针；不去其他项目探测仓库。 */
 	async siblingCheckout(cwd: string, root: string): Promise<SiblingCheckout | undefined> {
-		if (root === cwd || dirname(root) !== dirname(cwd)) return;
-		const list = await this.gitOutput(["-C", cwd, "worktree", "list", "--porcelain", "-z"], 256 * 1024);
-		if (!list || list.includes("\ufffd")) return;
+		const local = localWorktree(cwd, root);
+		if (root === cwd || (!local && dirname(root) !== dirname(cwd))) return;
+		const lookup = await this.checkoutReader(cwd, local ? [relative(cwd, root)] : []);
+		return lookup?.(root);
+	}
+
+	private async checkoutReader(cwd: string, local: readonly string[]) {
+		// 不能把主仓索引管理的内容（包括 gitlink）解释为可忽略的工作树。
+		if (local.length && await this.gitOutput(["--literal-pathspecs", "-C", cwd, "ls-files", "-z", "--", ...local], 16 * 1024) !== "") return;
+		const records = await this.registeredWorktrees(cwd);
+		if (!records) return;
 		const nativePath = (path: string) => sep === "/" ? path : path.replaceAll("/", sep);
-		const records = list.split("\0\0").map((r) => r.split("\0"));
 		const entry = (dir: string) => {
-			const found = records.filter(([field]) => field?.startsWith("worktree ") && nativePath(field.slice(9)) === dir);
-			if (found.length !== 1 || found[0]!.length !== 3) return;
-			const head = /^HEAD ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(found[0]![1]!)?.[1];
-			const branch = /^branch refs\/heads\/([^\x00-\x20\x7f]+)$/.exec(found[0]![2]!)?.[1];
+			const fields = records.get(dir);
+			if (fields?.length !== 2) return;
+			const head = /^HEAD ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(fields[0]!)?.[1];
+			const branch = /^branch refs\/heads\/([^\x00-\x20\x7f]+)$/.exec(fields[1]!)?.[1];
 			return head && branch ? { head, branch } : undefined;
 		};
-		const main = entry(cwd), source = entry(root);
-		if (!main || !source || main.branch === source.branch || await realpath(root) !== root) return;
-		const marker = join(root, ".git"), pointer = await lstat(marker);
-		if (!pointer.isFile() || !pointer.size || pointer.size > GIT_POINTER_MAX_BYTES) return;
+		const main = entry(cwd);
+		if (!main) return;
 		const describe = async (dir: string) => (await this.gitOutput(["-C", dir, "rev-parse", "--path-format=absolute",
 			"--show-toplevel", "--absolute-git-dir", "--git-common-dir", "HEAD"], 16 * 1024))?.trimEnd().split(/\r?\n/).map(nativePath);
-		const [a, b] = await allCompleted([describe(cwd), describe(root)] as const);
-		if (a?.length !== 4 || b?.length !== 4 || a[0] !== cwd || b[0] !== root || a[3] !== main.head || b[3] !== source.head) return;
-		const mainDir = a[1]!, sourceDir = b[1]!, common = a[2]!;
-		if (common !== b[2] || mainDir === sourceDir || dirname(sourceDir) !== join(common, "worktrees") ||
-			(mainDir !== common && dirname(mainDir) !== join(common, "worktrees"))) return;
-		const ids: string[] = [];
-		for (const path of [cwd, root, common, mainDir, sourceDir]) {
-			const st = await lstat(path, { bigint: true });
-			if (!st.isDirectory() || !st.ino || await realpath(path) !== path) return;
-			ids.push(`${st.dev}:${st.ino}:${st.birthtimeNs}`);
-		}
-		const backlink = await open(join(sourceDir, "gitdir"), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-		try {
-			const st = await backlink.stat();
-			if (!st.isFile() || !st.size || st.size > GIT_POINTER_MAX_BYTES) return;
-			const bytes = Buffer.alloc(st.size + 1);
-			if ((await backlink.read(bytes, 0, bytes.length, 0)).bytesRead !== st.size ||
-				nativePath(bytes.toString("utf8", 0, st.size).replace(/\r?\n$/, "")) !== marker) return;
-		} finally { await backlink.close(); }
-		return { root, branch: source.branch, common, mainDir, sourceDir, mainHead: main.head, sourceHead: source.head,
-			key: checksum(JSON.stringify([root, main.branch, source.branch, mainDir, sourceDir, ids])) };
+		const a = await describe(cwd);
+		if (a?.length !== 4 || a[0] !== cwd || a[3] !== main.head) return;
+		const mainDir = a[1]!, common = a[2]!;
+		return async (root: string): Promise<SiblingCheckout | undefined> => {
+			const source = entry(root);
+			if (!source || main.branch === source.branch || await realpath(root) !== root) return;
+			const marker = join(root, ".git"), pointer = await lstat(marker);
+			if (!pointer.isFile() || !pointer.size || pointer.size > GIT_POINTER_MAX_BYTES) return;
+			const b = await describe(root);
+			if (b?.length !== 4 || b[0] !== root || b[3] !== source.head) return;
+			const sourceDir = b[1]!;
+			if (common !== b[2] || mainDir === sourceDir || dirname(sourceDir) !== join(common, "worktrees") ||
+				(mainDir !== common && dirname(mainDir) !== join(common, "worktrees"))) return;
+			const ids: string[] = [];
+			for (const path of [cwd, root, common, mainDir, sourceDir]) {
+				const st = await lstat(path, { bigint: true });
+				if (!st.isDirectory() || !st.ino || await realpath(path) !== path) return;
+				ids.push(`${st.dev}:${st.ino}:${st.birthtimeNs}`);
+			}
+			const backlink = await open(join(sourceDir, "gitdir"), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+			try {
+				const st = await backlink.stat();
+				if (!st.isFile() || !st.size || st.size > GIT_POINTER_MAX_BYTES) return;
+				const bytes = Buffer.alloc(st.size + 1);
+				if ((await backlink.read(bytes, 0, bytes.length, 0)).bytesRead !== st.size ||
+					nativePath(bytes.toString("utf8", 0, st.size).replace(/\r?\n$/, "")) !== marker) return;
+			} finally { await backlink.close(); }
+			return { root, branch: source.branch, common, mainDir, sourceDir, mainHead: main.head, sourceHead: source.head,
+				key: checksum(JSON.stringify([root, main.branch, source.branch, mainDir, sourceDir, ids])) };
+		};
 	}
 
 	/** 只查不可变提交的祖先关系和原始 blob 差量；不执行外部 diff、替换对象或修改真实索引。 */

@@ -34,6 +34,9 @@ export class SlimReferences {
 	private readonly starts = new Set<string>();
 	private readonly files = new Map<string, string>();
 
+	/** 失效库整库回收只核对引用来源，不按可投影路径认领或精简检查点。 */
+	constructor(private readonly onRecord?: (root: string, workspace: string | undefined, ids: string[]) => void) {}
+
 	private async stamp(path: string) {
 		const s = await regularFile(path);
 		return [s.dev, s.ino, s.size, s.ctimeNs].join(":");
@@ -46,7 +49,7 @@ export class SlimReferences {
 		const starts = new Map<string, string>();
 		const entries = new Map<string, SessionEntry>(), positions = new Map<string, number>();
 		const seen = new Set<string>();
-		let header: string | undefined;
+		let header: string | undefined, workspace: string | undefined;
 		try {
 			for await (const line of lines) {
 				checkOperation();
@@ -56,6 +59,15 @@ export class SlimReferences {
 					// 旁置日志也可能是 JSONL。没有合法会话头时只保护引用，不授予精简权限。
 					header = entry?.type === "session" && [entry.id, entry.timestamp, entry.cwd].every(v => typeof v === "string")
 						? checksum(canonicalJson({ id: entry.id, timestamp: entry.timestamp, cwd: entry.cwd })) : "";
+					workspace = header ? entry.cwd : undefined;
+				} else if (this.onRecord && entry?.type === "session") {
+					throw new Error("会话头重复，无法确认归属");
+				}
+				if (this.onRecord) {
+					if (entry?.type === "custom" && entry.customType?.startsWith("pi-undo:")) {
+						this.onRecord(join(dirname(file), ".pi-undo"), workspace, canonicalJson(entry).match(/[a-f0-9]{64}/g) ?? []);
+					}
+					continue;
 				}
 				if (header && typeof entry?.id === "string" && entry.type !== "session") {
 					if (entries.has(entry.id)) throw new Error("会话记录 ID 重复");
@@ -124,6 +136,12 @@ export class SlimReferences {
 	}
 
 	async scan(sessions: string) {
+		await this.readReferences(await this.discover(sessions), join(sessions, "..", "pi-undo-workspaces-v1"));
+	}
+
+	/** 先枚举目录。没有失效路径时不必解析全部 JSONL；实际删除前仍要核对目录和日志戳。 */
+	async discover(sessions: string) {
+		const logs: string[] = [], indexes: string[] = [];
 		const visit = async (dir: string, depth: number) => {
 			if (depth > 32) throw new Error("会话目录嵌套过深");
 			await checkDirectory(dir);
@@ -135,19 +153,28 @@ export class SlimReferences {
 				if (item.name === ".pi-undo") {
 					await checkDirectory(path);
 					const parts = relative(sessions, dir).split(sep);
-					if (/^--.*--$/.test(parts[0]!) && (parts.length === 1 || /^run-\d+$/.test(parts.at(-1)!))) this.roots.push(path);
-					await this.protectIndexes(path);
+					// 单独回收还可处理 Pi 标准分叉目录；不扩展旧历史精简的目标集合。
+					const fork = this.onRecord && parts.length === 3 && parts[2] === "forks" &&
+						/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(parts[1]!);
+					if (/^--.*--$/.test(parts[0]!) && (parts.length === 1 || /^run-\d+$/.test(parts.at(-1)!) || fork)) this.roots.push(path);
+					indexes.push(path);
 				} else if (item.isDirectory()) await visit(path, depth + 1);
-				else if (item.name.endsWith(".jsonl")) {
-					reportOperationProgress("核对会话引用 " + (this.files.size + 1));
-					await this.scanLog(path);
-				}
+				else if (item.name.endsWith(".jsonl")) logs.push(path);
 			}
 		};
 		await visit(sessions, 0);
+		return { logs, indexes };
+	}
+
+	async readReferences(sources: { logs: string[]; indexes: string[] }, registry: string) {
+		for (const path of sources.indexes) await this.protectIndexes(path);
+		for (const path of sources.logs) {
+			reportOperationProgress("核对会话引用 " + (this.files.size + 1));
+			await this.scanLog(path);
+		}
 		for (const key of this.starts) this.protected.add(key);
 		// 片段合并需要检查点之外的原始版本。无法核验的登记不当作无引用。
-		const lineage = join(sessions, "..", "pi-undo-workspaces-v1", "file-versions-v1", "lineage-v1");
+		const lineage = join(registry, "file-versions-v1", "lineage-v1");
 		if (await exists(lineage)) {
 			await checkDirectory(lineage);
 			this.directories.set(lineage, String((await lstat(lineage, { bigint: true })).ctimeNs));

@@ -985,7 +985,13 @@ export class RestoreEngine {
 				throw new Error("restore workspace root 必须使用 canonical identity");
 			}
 			topologyBefore = await this.discovery.discover(this.workspaceRoot, "restore-pre");
-			this.assertCurrentTopology(current, target, topologyBefore);
+			// 只对主根的路径快照忽略作用域外经 Git 双向核验的临时检出；前后变更检测仍用完整拓扑。
+			let expected = topologyBefore;
+			if (current.roots.length === 1 && target.roots.length === 1 && current.scopePaths && target.scopePaths &&
+				plan.scopePaths && topologyBefore.roots.length > 1) {
+				expected = await this.discovery.mainWorktreeTopology(topologyBefore, [...current.scopePaths, ...target.scopePaths, ...plan.scopePaths]);
+			}
+			this.assertCurrentTopology(current, target, expected);
 		} catch (error) {
 			rethrowOperationFailure(error);
 			return { code: "restore_failed_safe", verifiedPaths: 0, totalPaths: 0 };

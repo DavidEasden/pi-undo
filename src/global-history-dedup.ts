@@ -9,6 +9,7 @@ import { transactionPath } from "./git-repack-transaction.ts";
 import { JournalStore } from "./journal.ts";
 import { dedupReport } from "./native-object-dedup.ts";
 import { checkOperation, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
+import { orphanedHistory } from "./orphaned-history.ts";
 import { SlimHistory, slimReport, slimStats } from "./slim-history.ts";
 import { SlimPool } from "./slim-pool.ts";
 import { SlimReferences } from "./slim-references.ts";
@@ -26,10 +27,11 @@ async function existingDirectory(path: string) {
 }
 
 /** 历史库可能从未在本进程打开。只核验，不执行恢复，也不沿事务链接访问库外文件。 */
-async function transactionsSettled(root: string, references?: SlimReferences) {
+async function transactionsSettled(root: string, references?: Pick<SlimReferences, "protected">) {
 	const transactionsRoot = join(root, "transactions");
 	if (!await existingDirectory(transactionsRoot)) return true;
 	const journal = new JournalStore({ transactionsRoot });
+	let settled = true;
 	for (const id of await directoryNames(transactionsRoot)) {
 		checkOperation();
 		const directory = join(transactionsRoot, id);
@@ -38,9 +40,12 @@ async function transactionsSettled(root: string, references?: SlimReferences) {
 		const { state, descriptor } = await journal.load(id);
 		references?.protected.add(descriptor.targetManifestId);
 		references?.protected.add(descriptor.rollbackManifestId);
-		if (state.phase !== "COMMITTED" && state.phase !== "ABORTED") return false;
+		if (state.phase !== "COMMITTED" && state.phase !== "ABORTED") {
+			if (!references) return false;
+			settled = false;
+		}
 	}
-	return true;
+	return settled;
 }
 
 function withRepackLock<T>(run: () => Promise<T>) {
@@ -73,9 +78,11 @@ export const deduplicateSessions = maintainSessions.bind(undefined, "dedup-all")
 export const optimizeSessions = maintainSessions.bind(undefined, "optimize-all");
 
 export async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: string, execute: boolean, ready: (root: string) => boolean,
-	onStore?: (index: number, total: number) => void, memory = 512, details = false) {
+	onStore?: (index: number, total: number) => void, memory = 512, details = false, confirmation?: string, registry?: string) {
 	checkOperation();
 	validateMemory(memory);
+	if (mode === "orphaned-all") return withRepackLock(() =>
+		orphanedHistory(sessionsRoot, execute, confirmation, ready, transactionsSettled, registry));
 	const run = () => scanSessions(mode, sessionsRoot, execute, ready, onStore, memory, details);
 	return mode === "deep-all" || mode === "repack-all" || mode === "slim-all" ? withRepackLock(run) : run();
 }

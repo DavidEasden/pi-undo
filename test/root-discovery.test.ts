@@ -191,6 +191,45 @@ describe("RootDiscovery", () => {
 		expect([...states.values()]).not.toContain("broken");
 	});
 
+	it("主根轻量捕获必须登记同源且范围独立，不能按目录名跳过普通仓库、重叠路径或 Git 管理的内容", async () => {
+		const outer = await createGitRepo();
+		temporaryRoots.push(outer.root);
+		const child = ".worktrees/live";
+		await runGit(outer.root, ["worktree", "add", "-b", "live", child]);
+		const discovery = new RootDiscovery();
+		try {
+			const topology = await discovery.discover(outer.root);
+			expect(topology.roots).toHaveLength(2);
+			const main = await discovery.mainWorktreeTopology(topology, ["README.md"]);
+			expect(main.roots.map(r => r.relativeRoot)).toEqual(["."]);
+			expect(main.excludedWorktrees).toEqual([child]);
+			for (const scope of [".", ".worktrees", child, child + "/README.md", ".WORKTREES/LIVE/file"]) {
+				expect(await discovery.mainWorktreeTopology(topology, [scope])).toBe(topology);
+			}
+			await runGit(outer.root, ["add", "--force", "--", child]);
+			expect(await discovery.mainWorktreeTopology(topology)).toBe(topology);
+			await runGit(outer.root, ["reset", "--", child]);
+			await createGitRepo(join(outer.root, ".worktrees", "other"));
+			const mixed = await discovery.discover(outer.root);
+			expect(await discovery.mainWorktreeTopology(mixed)).toBe(mixed);
+		} finally { await discovery.dispose(); }
+	});
+
+	it("多级工作树一起核验，任一工作树被锁定则整组保持原拓扑", async () => {
+		const outer = await createGitRepo();
+		temporaryRoots.push(outer.root);
+		const children = [".worktrees/a", ".worktrees/group/feature"];
+		for (const [i, root] of children.entries()) await runGit(outer.root, ["worktree", "add", "-b", "branch-" + i, root]);
+		const discovery = new RootDiscovery();
+		try {
+			const topology = await discovery.discover(outer.root);
+			expect((await discovery.mainWorktreeTopology(topology)).excludedWorktrees).toEqual(children);
+			expect(await discovery.mainWorktreeTopology(topology, [".WORKTREES/group"])).toBe(topology);
+			await runGit(outer.root, ["worktree", "lock", children[1]!]);
+			expect(await discovery.mainWorktreeTopology(topology)).toBe(topology);
+		} finally { await discovery.dispose(); }
+	});
+
 	it("有效 git worktree 仍识别为 active root，指针目标存在但非 gitdir 仍为 broken", async () => {
 		const outer = await createGitRepo();
 		temporaryRoots.push(outer.root);

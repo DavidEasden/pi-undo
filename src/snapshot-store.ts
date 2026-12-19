@@ -960,9 +960,7 @@ export class SnapshotStore {
 				await this.validateIgnoreQuery(absoluteRoot, environment, root.gitBacked);
 
 				const requestedInclusions = rootScopePathspecs(root.relativeRoot, scope);
-				const exclusions = topology.roots
-					.filter((candidate) => isStrictRootAncestor(root.relativeRoot, candidate.relativeRoot))
-					.map((candidate) => rootRelativePath(root.relativeRoot, candidate.relativeRoot));
+				const exclusions = rootExclusions(topology, root.relativeRoot);
 				const exactExclusions = ownedArtifactExclusions(topology.roots, root.relativeRoot, artifactExclusions);
 				const inclusions = ownedRootInclusions(requestedInclusions, exclusions);
 				const entries = await this.readTreeEntries(gitDirectory, treeId);
@@ -1092,9 +1090,7 @@ export class SnapshotStore {
 			const activeDirectory = transactionDirectory;
 			const result = await mapConcurrentOrdered(topology.roots, ROOT_CAPTURE_CONCURRENCY, async (root) => {
 				if (root.state !== "active") return [];
-				const exclusions = topology.roots
-					.filter((candidate) => isStrictRootAncestor(root.relativeRoot, candidate.relativeRoot))
-					.map((candidate) => rootRelativePath(root.relativeRoot, candidate.relativeRoot));
+				const exclusions = rootExclusions(topology, root.relativeRoot);
 				const inclusions = ownedRootInclusions(rootScopePathspecs(root.relativeRoot, includePaths), exclusions);
 				if (inclusions === null) return [];
 				const gitDirectory = this.rootGitDirectory(storeDirectory, root);
@@ -1714,6 +1710,27 @@ export class SnapshotStore {
 		return { trees, proofs };
 	}
 
+	/** 失效库初筛不依赖目录名推断原路径；真正回收时调用方持有事务锁和存储锁，逐份重验。 */
+	async historyOwner(name: string) {
+		if (!/^[a-f0-9]{64}$/.test(name)) throw new Error("快照库名无效");
+		const directory = join(this.storesRoot, name);
+		if (!(await directoryNames(directory)).includes("manifests")) return;
+		const [first] = await directoryNames(join(directory, "manifests"));
+		if (first) return (await this.readObjectManifest(directory, first)).workspaceIdentity;
+	}
+
+	async verifyHistoryOwner(name: string, workspace: string) {
+		if (await this.historyOwner(name) !== workspace) throw new Error("快照库归属已变化");
+		const directory = join(this.storesRoot, name);
+		const entries = await directoryNames(join(directory, "manifests"));
+		const index = await this.inspectObjectStore(directory, workspace, entries, false);
+		if (!index) throw new Error("无法确认全部清单归属");
+		const roots = await directoryNames(join(directory, "roots"));
+		if (roots.some(id => id !== ".DS_Store" && !index.trees.has(id))) throw new Error("存在未归属的根");
+		for (const db of await this.objectDirectories(directory, index.trees.keys())) await checkDirectory(db);
+		return entries.map(file => file.slice(0, -5));
+	}
+
 	/** 首份清单只用来选锁。与空闲维护一样先独占工作区再锁后端，锁内重读，不打开或重建原项目。 */
 	async maintainHistoryStore(name: string, mode: GlobalStorageMode | "resume", execute: boolean, ready: (workspace: string) => Promise<boolean>, memory = 512,
 		report?: RootReport, packPool?: Map<string, string>, slim?: SlimHistory) {
@@ -1912,9 +1929,7 @@ export class SnapshotStore {
 		const indexPath = join(transactionDirectory, `${rootStoreId(root)}.index`);
 		const environment = privateGitEnvironment(gitDirectory, absoluteRoot, indexPath);
 		const requestedInclusions = rootScopePathspecs(root.relativeRoot, scope);
-		const exclusions = topology.roots
-			.filter((candidate) => isStrictRootAncestor(root.relativeRoot, candidate.relativeRoot))
-			.map((candidate) => rootRelativePath(root.relativeRoot, candidate.relativeRoot));
+		const exclusions = rootExclusions(topology, root.relativeRoot);
 		const exactExclusions = ownedArtifactExclusions(topology.roots, root.relativeRoot, artifactExclusions);
 		const inclusions = ownedRootInclusions(requestedInclusions, exclusions);
 		const captureTree = async (retry = false) => {
@@ -1978,8 +1993,7 @@ export class SnapshotStore {
 		}
 		const gitDirectory = this.rootGitDirectory(this.storeDirectory(topology), root);
 		await this.assertNoAlternates(gitDirectory);
-		const exclusions = topology.roots.filter((candidate) => isStrictRootAncestor(root.relativeRoot, candidate.relativeRoot))
-			.map((candidate) => rootRelativePath(root.relativeRoot, candidate.relativeRoot));
+		const exclusions = rootExclusions(topology, root.relativeRoot);
 		const inclusions = ownedRootInclusions(rootScopePathspecs(root.relativeRoot, scope), exclusions);
 		const affected = (path: string) => inclusions !== null &&
 			(inclusions.length === 0 || inclusions.some((item) => isPathAtOrBelow(item, path)));
@@ -3502,6 +3516,13 @@ function rootScopePathspecs(rootPath: string, scope: readonly string[] | undefin
 		}
 	}
 	return result.size === 0 ? null : [...result].sort(comparePaths);
+}
+
+function rootExclusions(topology: RootTopology, root: string): string[] {
+	const exclusions = topology.roots.filter(r => isStrictRootAncestor(root, r.relativeRoot))
+		.map(r => rootRelativePath(root, r.relativeRoot));
+	if (root === "." && topology.excludedWorktrees) exclusions.push(...topology.excludedWorktrees);
+	return exclusions;
 }
 
 function ownedRootInclusions(

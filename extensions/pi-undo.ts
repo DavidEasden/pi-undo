@@ -37,7 +37,7 @@ export interface PiUndoRuntime {
 	readonly recovery?: { readonly reason?: string; readonly files?: number; readonly opId?: string };
 	readonly recoveryBackups?: readonly string[];
 	reclaim?(path: string): Promise<void>;
-	storage?(action: StorageAction, mode?: StorageCommandMode, signal?: AbortSignal, memory?: number, details?: boolean): Promise<string>;
+	storage?(action: StorageAction, mode?: StorageCommandMode, signal?: AbortSignal, memory?: number, details?: boolean, confirmation?: string): Promise<string>;
 	readonly preservedCurrent?: boolean;
 	setCommandContext?(context: ExtensionCommandContext | undefined): void;
 	isInternalNavigation?(): boolean;
@@ -430,7 +430,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				}
 			},
 		});
-		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageCommandMode = "objects", memory?: number, details?: boolean) => {
+		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageCommandMode = "objects", memory?: number, details?: boolean, confirmation?: string) => {
 			const active = runtime;
 			if (!active?.storage || initializing || activeCommands.size || !context.isIdle() || active.controller.isCheckpointPending?.()) {
 				context.ui.notify("请在当前轮次和操作结束后检查存储。", "warning");
@@ -444,7 +444,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			active.reporter.startOperation(action === "usage" ? "undo-storage" : "undo-gc");
 			active.reporter.setOperationPhase(action === "usage" ? "统计存储" : "检查存储");
 			try {
-				storageTask = { abort, result: active.storage(action, mode, abort.signal, memory, details) };
+				storageTask = { abort, result: active.storage(action, mode, abort.signal, memory, details, confirmation) };
 				const report = await storageTask.result;
 				if (runtime === active) context.ui.notify(report, "info");
 			} catch (error) {
@@ -473,12 +473,14 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		const storageModes = new Map<string, StorageCommandMode>([
 			["", "objects"], ["--compact", "compact"], ["--temp", "temp"], ["--dedup", "dedup"],
 			["--all --dedup", "dedup-all"], ["--all --optimize", "optimize-all"],
-			["--all --slim", "slim-all"], ["--all --repack", "repack-all"], ["--all --deep --optimize", "deep-all"],
+			["--all --orphaned", "orphaned-all"], ["--all --slim", "slim-all"], ["--all --repack", "repack-all"], ["--all --deep --optimize", "deep-all"],
 		]);
 		pi.registerCommand("undo-gc", {
-			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all [--deep] 优化全部会话，--slim --all 精简 Git 历史，--repack --all 仅重打包，--dry-run 预演，--details 显示重打包明细",
+			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--optimize --all [--deep] 优化全部会话，--slim --all 精简 Git 历史，--orphaned --all 预演失效工作区回收，--repack --all 仅重打包，--dry-run 预演，--details 显示重打包明细",
 			handler: async (args, context) => {
 				const argsList = args.trim().split(/\s+/).filter(Boolean);
+				const confirm = argsList.indexOf("--confirm");
+				const confirmation = confirm < 0 ? undefined : argsList.splice(confirm, 2)[1] ?? "";
 				const index = argsList.indexOf("--memory");
 				const value = index < 0 ? undefined : argsList.splice(index, 2)[1] ?? "";
 				const memory = value === undefined ? undefined : Number(value);
@@ -488,10 +490,11 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				const mode = storageModes.get([...flags].sort().join(" "));
 				const repack = mode === "deep-all" || mode === "repack-all" || mode === "slim-all";
 				if (!mode || flags.size + Number(preview) + Number(details) !== argsList.length || (details && !repack) ||
+					(confirmation !== undefined && (mode !== "orphaned-all" || preview || !/^[a-f0-9]{16}$/.test(confirmation))) ||
 					(memory !== undefined && (!repack || !/^[1-9]\d*$/.test(value!) || memory < 128 || memory > 4096))) {
-					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all [--deep] | --repack --all | --slim --all] [--dry-run]；仅深度优化、精简或重打包可加 --details 和 --memory 128～4096", "warning"); return;
+					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --optimize --all [--deep] | --repack --all | --slim --all | --orphaned --all [--confirm 确认码]] [--dry-run]；仅深度优化、精简或重打包可加 --details 和 --memory 128～4096", "warning"); return;
 				}
-				await runStorage(preview ? "preview" : "collect", context, mode, memory, details);
+				await runStorage(preview || (mode === "orphaned-all" && !confirmation) ? "preview" : "collect", context, mode, memory, details, confirmation);
 			},
 		});
 		pi.registerCommand("undo-reclaim", {

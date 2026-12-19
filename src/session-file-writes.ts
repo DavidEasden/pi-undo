@@ -9,7 +9,7 @@ import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
 import { MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import { fileStamp } from "./manual-checkpoint.ts";
-import type { RootDiscovery, SiblingCheckout } from "./root-discovery.ts";
+import { localWorktree, type RootDiscovery, type SiblingCheckout } from "./root-discovery.ts";
 import { SiblingWrites, type SiblingHistory, type SiblingMerge, type SiblingWindow } from "./sibling-worktree.ts";
 import { FRAGMENT_BYTES } from "./text-fragments.ts";
 import { changesNeedFullCapture } from "./settlement-scope.ts";
@@ -107,10 +107,22 @@ export class SessionFileWrites {
 		private readonly verifyMerge?: (run: RunWrites, before: SnapshotManifest, after: SnapshotManifest,
 			unknown: ReadonlySet<string>, sibling?: SiblingMerge) => Promise<ReadonlyMap<string, MergeReceipt> | undefined>,
 		private readonly siblingDiscovery?: RootDiscovery,
-		private readonly siblingHistory?: SiblingHistory) {}
+		private readonly siblingHistory?: SiblingHistory,
+		private readonly excludedWorktrees?: (snapshot: SnapshotManifest) => readonly string[]) {}
 
 	async saveSibling(checkpoint: string) {
 		if (this.siblingHistory && this.sibling) await this.sibling.save(this.siblingHistory, checkpoint);
+	}
+
+	private acceptSource(info: SiblingCheckout) {
+		return process.env.PI_UNDO_FULL_CAPTURE !== "1" || dirname(info.root) === dirname(this.ownership.workspace);
+	}
+
+	private localWorktreePath(absolute: string) {
+		const root = this.sibling?.binding.root;
+		if (!root || !localWorktree(this.ownership.workspace, root)) return;
+		const path = relative(root, absolute).split(sep).join("/");
+		if (path && path !== ".." && !path.startsWith("../") && !isAbsolute(path)) return safeFilePath(root, path);
 	}
 
 	private async siblingTarget(absolute: string, run: RunWrites) {
@@ -139,7 +151,8 @@ export class SessionFileWrites {
 		if (!requested?.length || requested.length > 512 || requested.some((p) => p.includes("//"))) return;
 		const paths = requested.map((p) => p.replace(/^(?:\.\/)+/, ""));
 		const local = await this.ownership.localTargets(paths, this.ownership.workspace, true);
-		if (!local || changesNeedFullCapture(local)) return;
+		if (!local || changesNeedFullCapture(local) ||
+			local.some(p => this.localWorktreePath(join(this.ownership.workspace, p)))) return;
 		return [...new Set(local)].sort();
 	}
 
@@ -165,7 +178,9 @@ export class SessionFileWrites {
 		const run = this.run;
 		this.resumeSibling = this.siblingDiscovery && this.siblingHistory
 			? SiblingWrites.resume(this.siblingHistory, this.ownership.workspace, this.siblingDiscovery, this.ownership.versions)
-				.then((source) => { if (this.run === run) this.sibling = source; }).catch(() => {})
+				.then((source) => {
+					if (source && this.run === run && this.acceptSource(source.binding)) this.sibling = source;
+				}).catch(() => {})
 			: undefined;
 		this.runSiblingRoots = this.siblingDiscovery?.siblingPathsAtStart(this.ownership.workspace).catch(() => undefined);
 		this.retained = 0;
@@ -198,7 +213,16 @@ export class SessionFileWrites {
 		const cwd = this.ownership.workspace;
 		const read = async (absolute: string) => {
 			const path = relative(cwd, absolute).split(sep).join("/");
-			if (!path || isAbsolute(path) || path === ".." || path.startsWith("../")) {
+			const local = this.localWorktreePath(absolute);
+			if (local) {
+				const source = this.sibling!, root = source.binding.root;
+				// 同一轮也可能先移除工作树，再在原位置创建普通目录。不能按旧路径继续记入来源。
+				if (this.siblingProbe?.root !== root) this.siblingProbe = { root, lookup: this.siblingDiscovery!.siblingCheckout(cwd, root) };
+				if ((await this.siblingProbe.lookup)?.key !== source.binding.key) {
+					source.invalid = true;
+					call.path = safeFilePath(cwd, path);
+				} else { call.sibling = source; call.path = local; }
+			} else if (!path || isAbsolute(path) || path === ".." || path.startsWith("../")) {
 				const target = await this.siblingTarget(absolute, call.run);
 				if (!target) throw new Error("目标在工作区外");
 				call.sibling = target.sibling; call.path = target.path;
@@ -228,7 +252,7 @@ export class SessionFileWrites {
 	/** 只预演已核验的单目标。读取、edit 匹配和差异计算期间不阻塞其他窗口落盘。 */
 	private async preview(event: ToolCallEvent, run: RunWrites, path: string) {
 		const [local] = await this.ownership.localTargets([path]) ?? [];
-		if (!local) return;
+		if (!local || this.localWorktreePath(join(this.ownership.workspace, local))) return;
 		const head = await this.ownership.versions.head(local);
 		const candidate: Call = { run, optimistic: true };
 		await this.predict(event, candidate);
@@ -244,9 +268,9 @@ export class SessionFileWrites {
 		// Pi 逐项预检。一次争用失败后，同一条助手消息的其余写入不能各自再排一轮队。
 		if (batchId && this.failedBatch?.id === batchId) return { block: true, reason: this.failedBatch.reason };
 		// 不能先取工具栅栏再等输入快照的工作区锁：恢复事务使用相反的取锁顺序。
+		await this.resumeSibling;
 		const paths = await this.capturePaths(event, builtin, scope);
 		await this.beforeFileTool?.(signal, paths);
-		await this.resumeSibling;
 		if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };
 		const run = this.run ?? { files: new Map(), versions: new Map(), opaque: false } as RunWrites;
 		if (this.calls.has(event.toolCallId) || this.nested.has(event.toolCallId)) {
@@ -431,9 +455,9 @@ export class SessionFileWrites {
 						/\bworktree\s+add\b/.test(String(event.input.command))) {
 						const roots = await this.runSiblingRoots;
 						const info = roots && await this.siblingDiscovery.newSibling(this.ownership.workspace, roots).catch(() => undefined);
-						if (info) {
+						if (info && this.acceptSource(info)) {
 							this.sibling = new SiblingWrites(info, this.ownership.workspace, this.siblingDiscovery,
-								this.ownership.versions.forWorkspace(info.root), true);
+								this.ownership.versions.forWorkspace(info.root), dirname(info.root) === dirname(this.ownership.workspace));
 							await this.sibling.observeOutputs().catch(() => { this.sibling!.invalid = true; });
 						}
 					}
@@ -558,22 +582,27 @@ export class SessionFileWrites {
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
 					const rootChanges = standaloneRootChanges(before, after);
+					const left = this.excludedWorktrees?.(before) ?? [], right = this.excludedWorktrees?.(after) ?? [];
+					const boundaryChanged = left.length !== right.length || left.some((path, i) => path !== right[i]);
 					for (const [run, observation] of opaque) {
 						run.trustedObservedDelegation = observation.observedDelegation;
 						// 同一轮可能先创建工作树，再用另一个工具修改；只沿用本轮栅栏内确认的独立根。
-						excludeUnstableRoots(run, rootChanges);
+						excludeUnstableRoots(run, rootChanges && [...rootChanges, ...left, ...right]);
 						const unexplained = run.witnesses === null ? [...unknown]
 							: [...unknown].filter((path) => !sortedPathOverlaps(run.manualExcludedRoots ?? [], path));
 						if (unexplained.length) {
 							// 只按确有未解释差异的批次决定结算范围。无变化的外部调用不能让后续 Bash 重新等待全局锁。
 							run.workspaceReview = observation.workspaceWide && run.workspaceReview !== false;
-							run.failure ??= new WriteProofError("unattributed_paths", unexplained);
+							// 主根投影不再体现临时检出的增删。不能让同一命令夹带的未归属主目录写入借此获得确认。
+							if (boundaryChanged && !mergeShell?.source) fail(run, new WriteProofError("topology_changed"));
+							else run.failure ??= new WriteProofError("unattributed_paths", unexplained);
 						} else if (delta.length) run.opaque = true;
 					}
 					if (mergeShell?.succeeded && run && opaque.has(run) && (run.manualExcludedRoots?.length || mergeShell.source) &&
 						run.witnesses !== null && unknown.size && run.failure?.code === "unattributed_paths") {
 						stage = "merge";
 						mergeReceipts = await this.verifyMerge?.(run, before, after, unknown, mergeShell.source);
+						if (boundaryChanged && !mergeReceipts?.size) fail(run, new WriteProofError("topology_changed"));
 					}
 				} catch (cause) {
 					for (const run of opaque.keys()) fail(run, new WriteProofError("opaque_capture_failed", [], { stage, cause }));

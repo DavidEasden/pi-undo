@@ -140,7 +140,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			: undefined, backend === "git" ? discovery : undefined, backend === "git" ? {
 			path: join(privateRoot, "worktree-receipts", checksum(canonicalJson(sessionIdentity)) + ".json"),
 			active: (id) => typeof id === "string" && controller?.listCheckpoints().at(-1)?.checkpointId === id,
-		} : undefined);
+		} : undefined, manifest => toolTopologies.get(manifest)?.excludedWorktrees ?? []);
 	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
@@ -166,11 +166,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		}
 		return topology;
 	};
-	const temporary = (topology: RootTopology) => backend === "git" && proofEnabled && process.env.PI_UNDO_FULL_CAPTURE !== "1" &&
+	const useFileScope = () => backend === "git" && proofEnabled && process.env.PI_UNDO_FULL_CAPTURE !== "1";
+	const temporary = (topology: RootTopology) => useFileScope() &&
 		topology.roots.length === 1 && topology.roots[0]?.state === "active";
 	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing = false) => {
 		await ownership.checkIdentity();
-		const topology = rememberTopology(await discovery.discover(context.cwd));
+		const actual = await discovery.discover(context.cwd);
+		const topology = rememberTopology(useFileScope() && (observing || scopePaths)
+			? await discovery.mainWorktreeTopology(actual, scopePaths) : actual);
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
@@ -215,8 +218,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
-		rememberTopology(topology);
 		const scope = onWorkspaceObserved ? undefined : baseline.scopePaths;
+		const observing = !!onWorkspaceObserved || (!scope && useFileScope() && await store.isObservation(baseline.manifestId));
+		if (useFileScope() && (observing || scope)) topology = await discovery.mainWorktreeTopology(topology, scope);
+		rememberTopology(topology);
 		const captureOptions = {
 			onWorkspaceObserved, topologyAlreadyValidated: true, recordScope: true,
 			deferMaintenance: true,
@@ -227,7 +232,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			onDiagnostics,
 			onTiming,
 		};
-		return !scope && temporary(topology) && (onWorkspaceObserved || await store.isObservation(baseline.manifestId))
+		return !scope && observing && temporary(topology)
 			? store.observe(topology, captureOptions, baseline) : store.captureBaseline(topology, baseline, scope, captureOptions);
 	};
 	const recoveryBackups: string[] = [];
@@ -985,7 +990,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const activeController = controller;
 	return {
 		controller: activeController,
-		async storage(action: StorageAction, mode: StorageCommandMode = "objects", signal?: AbortSignal, memory?: number, details?: boolean): Promise<string> {
+		async storage(action: StorageAction, mode: StorageCommandMode = "objects", signal?: AbortSignal, memory?: number, details?: boolean, confirmation?: string): Promise<string> {
 			// 按清单核验几十 GiB 的历史可能远超普通撤销的五分钟预算；不延长争锁等待。
 			const scanHistory = mode === "usage-all" || (action !== "usage" && mode !== "temp");
 			let progressPrefix = "";
@@ -997,7 +1002,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 				// 全局命令在每个目标库内单独取锁，不跨项目持有发起窗口的工作区锁。
 				const global = mode === "dedup-all" || mode === "optimize-all" || mode === "repack-all" ||
-					mode === "deep-all" || mode === "usage-all" || mode === "slim-all";
+					mode === "deep-all" || mode === "usage-all" || mode === "slim-all" || mode === "orphaned-all";
 				const lease = global ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
 				try {
 					await ownership.checkIdentity();
@@ -1009,7 +1014,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 						}
 						return await maintainSessions(mode, sessionsRoot, action === "collect",
 							(root) => root !== originRoot || (!activeController.history().locked && !activeController.isCheckpointPending() && context.isIdle()),
-							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; }, memory, details);
+							(index, total) => { progressPrefix = "全局 " + index + "/" + total + " · "; }, memory, details, confirmation, workspaceRegistryDir);
 					}
 					if (activeController.history().locked || (await journal.loadPending()).length) throw new Error("请先完成恢复事务");
 					const expected = backend === "files" ? join(originRoot, "files-v1") : originRoot;
