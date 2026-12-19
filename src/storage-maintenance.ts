@@ -6,7 +6,7 @@ import { checkOperation } from "./operation-context.ts";
 
 export type StorageAction = "usage" | "preview" | "collect";
 export type StorageMode = "objects" | "compact" | "temp" | "dedup";
-export type GlobalStorageMode = "dedup-all" | "optimize-all" | "repack-all" | "deep-all" | "usage-all" | "slim-all" | "baseline-all" | "cache-all" | "orphaned-all" | "physical-all";
+export type GlobalStorageMode = "dedup-all" | "optimize-all" | "repack-all" | "deep-all" | "usage-all" | "slim-all" | "delta-all" | "baseline-all" | "cache-all" | "orphaned-all" | "physical-all";
 export type StorageCommandMode = StorageMode | GlobalStorageMode;
 
 const GIT_TEMP_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;

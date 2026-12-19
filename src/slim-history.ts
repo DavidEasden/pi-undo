@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { fsyncDirectory, stageJsonReplacement } from "./atomic-fs.ts";
+import type { DeltaMigration } from "./delta-migration.ts";
+import { deltaScopes } from "./history-delta.ts";
 import { canonicalJson } from "./encoding.ts";
 import { MiB, stamp, type RunGit } from "./git-object-analysis.ts";
 import { isolatedGit } from "./git-repack.ts";
@@ -13,7 +15,7 @@ import { sortedPathIsCovered, sortedPathOverlaps } from "./path-safety.ts";
 import { MAX_PROJECTION_PATHS, pathManifest, publishTrees } from "./path-snapshot.ts";
 import { SlimRoot, verifyPlan, type Candidate, type RootPlan, type VerifyTree } from "./slim-root.ts";
 import type { SlimPool } from "./slim-pool.ts";
-import { hasPrivateGain, preparePrune, prune, verifyRemovals } from "./slim-prune.ts";
+import { deltaAllocation, hasPrivateGain, interruptedPrune, preparePrune, prune, verifyRemovals } from "./slim-prune.ts";
 import type { SlimReferences } from "./slim-references.ts";
 import { bytes, checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
 
@@ -68,7 +70,7 @@ export class SlimHistory {
 	private ignoredCount = 0;
 	private directory = "";
 	readonly stats = slimStats();
-	constructor(readonly references: SlimReferences, private readonly pool: SlimPool) {}
+	constructor(readonly references: SlimReferences, private readonly pool?: SlimPool, readonly delta?: DeltaMigration) {}
 
 	async track(directory: string, pinned: boolean, entries: string[], compact: boolean) {
 		this.directory = directory;
@@ -103,6 +105,7 @@ export class SlimHistory {
 	}
 
 	observe(m: SnapshotManifest, keys: string[], pinned: boolean) {
+		if (this.delta && (pinned || this.references.protected.has(m.manifestId))) this.delta.stats.guarded++;
 		const paths = !pinned && this.references.scope(m, dirname(dirname(this.directory)));
 		const scope = paths && paths.size <= 8192 ? splitScope(m, [...paths].sort()) : undefined;
 		const baseline = this.references.baseline;
@@ -112,8 +115,12 @@ export class SlimHistory {
 		let candidate: Candidate | undefined;
 		if (scope) {
 			// 忽略路径已检查过；避免让每份历史清单长期持有展开后的证明。
-			const source = { ...m, roots: m.roots.map(r => ({ ...r, ignoredPresentPaths: [] })) };
-			candidate = { source, parts: new Map(), selected: !baseline };
+			if (this.delta) {
+				this.ignoredCount += m.roots[0]!.ignoredPresentPaths.length;
+				if (this.ignoredCount > 65536) this.overflow = true;
+			}
+			const source = this.delta && !this.overflow ? m : { ...m, roots: m.roots.map(r => ({ ...r, ignoredPresentPaths: [] })) };
+			candidate = { source, parts: new Map(), selected: !baseline && !this.delta };
 			this.candidates.push(candidate);
 		} else {
 			this.stats.protected++;
@@ -181,6 +188,29 @@ export class SlimHistory {
 
 	async inspect(memory: number, verify: VerifyTree, execute: boolean, workspace: string) {
 		const dbs = [...this.databases.values()];
+		if (this.delta) {
+			await this.delta.load(this.directory);
+			if (this.overflow || dbs.length !== 1 || dbs[0]!.relativeRoot !== ".") {
+				if (this.delta.resuming) throw new Error("无法核验增量迁移的原根");
+				this.delta.stats.unmeasured++;
+				this.stats.protected += this.candidates.length;
+				return;
+			}
+			if (this.delta.resuming) {
+				const objects = dbs[0]!.objects, pending = await interruptedPrune(objects);
+				if (pending.length) {
+					this.delta.confirmIndexes(pending);
+					if (execute) {
+						await this.unchanged();
+						await this.references.checkLogs();
+						await this.delta.recheck(this.references.protected);
+						await preparePrune(objects, true, pending[0]);
+					}
+					this.stats.protected += this.candidates.length;
+					return;
+				}
+			}
+		}
 		const baseline = this.references.baseline;
 		// 只有单根主库可能有 --slim 候选。其他根仍按原来的方式逐个核验和回收。
 		if (baseline && (this.overflow || !dbs.some(db => db.migrated || (!db.blocked && db.complete.size)))) {
@@ -190,7 +220,9 @@ export class SlimHistory {
 		const work = await mkdtemp(join(await realpath(tmpdir()), "pi-undo-slim-"));
 		try {
 			const git = await isolatedGit(work, memory);
-			if (baseline) {
+			if (this.delta) {
+				await this.process(dbs, this.candidates, git, memory, verify, execute, workspace);
+			} else if (baseline) {
 				await this.process(dbs.filter(db => db.complete.size || db.migrated), this.candidates, git, memory, verify, execute, workspace);
 			} else {
 				for (const db of dbs) await this.process([db], db.complete.size ? this.candidates : [], git, memory, verify, execute, workspace);
@@ -202,6 +234,8 @@ export class SlimHistory {
 
 	private async process(dbs: SlimRoot[], candidates: Candidate[], git: RunGit, memory: number, verify: VerifyTree,
 		execute: boolean, workspace: string) {
+		const delta = this.delta;
+		let recheckFiles: (() => Promise<void>) | undefined;
 		const plans: RootPlan[] = [];
 		const manifests: SnapshotManifest[] = [];
 		let planned = 0, added = 0, newFiles = 0, replaced = 0, gain = 0;
@@ -211,7 +245,10 @@ export class SlimHistory {
 		};
 		if (this.references.baseline && candidates.length) await checkDirectory(workspace);
 		for (const db of dbs) {
-			await preparePrune(db.objects, execute);
+			await preparePrune(db.objects, execute && !delta);
+			if (delta && !delta.switched) {
+				recheckFiles = await deltaScopes(db, this.references, workspace, git, memory, verify, delta.previous, delta.stats);
+			}
 			if (!this.references.baseline || !db.complete.size) continue;
 			const result = await db.compare(join(workspace, db.relativeRoot), git, memory, verify);
 			if (!result) {
@@ -222,7 +259,8 @@ export class SlimHistory {
 		}
 		for (const db of dbs) {
 			if (this.references.baseline && !db.migrated && !db.selected()) continue;
-			const plan = await db.plan(git, memory, verify, reserve);
+			const plan = await db.plan(git, memory, verify, reserve, delta);
+			delta?.restrict(plan);
 			plans.push(plan);
 			gain += plan.reclaimed - plan.orphan;
 			added += plan.overhead;
@@ -232,7 +270,8 @@ export class SlimHistory {
 			if (!candidate.selected) continue;
 			const m = pathManifest(candidate.source, candidate.parts);
 			const size = Buffer.byteLength(canonicalJson(m));
-			reserve(size);
+			// 增量范围复用已计费的路径字符串；序列化缓冲仅逐份存在，不累计所有清单的磁盘大小。
+			reserve(delta ? 2048 + (m.scopePaths?.length ?? 0) * 16 : size);
 			manifests.push(m);
 			if (!this.files.has(paths(this.directory, m.manifestId))) {
 				added += size;
@@ -244,11 +283,13 @@ export class SlimHistory {
 		// 旧 ID 是整份清单的提交点；树、清单和映射的净收益也须按整组计算，不能逐根决定。
 		let overhead = added - replaced;
 		// 中断后如果树和投影均已落盘，只需继续切换旧 ID，不重复估算已支付的分配量。
-		const checkGain = gain - overhead >= 4096 && newFiles > 0 && manifests.some(m => m.roots.length > 1);
+		const checkGain = !delta && gain - overhead >= 4096 && newFiles > 0 && manifests.some(m => m.roots.length > 1);
 		const enough = () => hasPrivateGain(this.directory, plans, added, newFiles + manifests.length);
-		const lowGain = checkGain && !await enough();
+		const allocation = () => deltaAllocation(plans[0]!, added, newFiles + manifests.length);
+		const diskGain = delta && (manifests.length || gain) ? await allocation() : undefined;
+		const lowGain = (checkGain && !await enough()) || (!!delta && !delta.resuming && diskGain !== undefined && diskGain <= 0);
 		if (lowGain) this.stats.lowGain += manifests.length;
-		if (manifests.length && (gain - overhead < 4096 || lowGain)) {
+		if (!delta?.resuming && manifests.length && (gain - overhead < 4096 || lowGain)) {
 			manifests.length = 0;
 			overhead = 0;
 			for (const plan of plans) {
@@ -256,6 +297,16 @@ export class SlimHistory {
 				plan.retained += plan.reclaimed - plan.orphan;
 				plan.reclaimed = plan.orphan;
 				plan.roots = plan.originalRoots;
+			}
+		}
+		if (delta) {
+			if (manifests.length || delta.resuming) {
+				if (diskGain === undefined) delta.stats.uncertain++;
+				else delta.stats.allocated = Math.max(0, diskGain);
+				for (const m of manifests) {
+					if (this.references.manual.has(m.slimSourceId!)) delta.stats.manual++;
+					else if (!this.references.pairs.has(m.slimSourceId!)) delta.stats.unbound++;
+				}
 			}
 		}
 		this.stats.protected += candidates.length - manifests.length;
@@ -270,17 +321,20 @@ export class SlimHistory {
 			await verifyRemovals(plan.objects, plan.remove);
 		}
 		this.stats.net -= overhead;
-		if (execute && (manifests.length || plans.some(p => p.remove.length))) {
+		delta?.plan(candidates, manifests, plans[0]!);
+		if (execute && (manifests.length || plans.some(p => p.remove.length) || delta?.resuming)) {
 			const recheck = async () => {
 				await this.unchanged();
-				if (!manifests.length) return;
+				if (!manifests.length && !delta) return;
 				await this.references.checkLogs();
+				await recheckFiles?.();
+				await delta?.recheck(this.references.protected);
 				for (const db of dbs) await db.baseline?.recheck();
 			};
 			await recheck();
 			if (manifests.length) {
 				// 核验日志和原文件期间可能出现新的写时复制对端。
-				if (checkGain && !await enough()) throw new Error("独占分配量已变化，停止精简");
+				if ((checkGain && !await enough()) || (delta && !delta.resuming && diskGain !== undefined && (await allocation() ?? 0) <= 0)) throw new Error("独占分配量已变化，停止精简");
 				for (const plan of plans) await publishTrees(plan.objects, plan);
 				for (const m of manifests) await this.publish(m.manifestId, m, false);
 			}
@@ -289,13 +343,20 @@ export class SlimHistory {
 				await preparePrune(plan.objects, false);
 			}
 			await recheck();
+			await delta?.begin();
 			for (const m of manifests) await this.publish(m.slimSourceId!, slimLink(m), true);
 			await this.unchanged();
+			if (delta) {
+				await this.references.checkLogs();
+				await recheckFiles?.();
+				await delta.recheck(this.references.protected);
+			}
 			for (const plan of plans) {
 				await preparePrune(plan.objects, false);
 				await prune(plan.objects, plan.remove);
 			}
+			await delta?.finish();
 		}
-		for (const plan of plans) this.pool.track(workspace, dirname(this.directory), plan.objects, plan.sources, plan.remove);
+		for (const plan of plans) this.pool?.track(workspace, dirname(this.directory), plan.objects, plan.sources, plan.remove);
 	}
 }

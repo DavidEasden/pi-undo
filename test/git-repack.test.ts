@@ -184,7 +184,8 @@ it("全局命令只接受明确组合；预演不发布，普通深度打包保�
 		for (const flags of ["--physical", "--physical --all --deep", "--physical --all --exclude",
 			"--physical --all --exclude --dry-run", "--physical --all --exclude foo --exclude bar", "--all --repack --exclude foo",
 			"--physical --all --exclude a/b", "--physical --all --memory 127", "--cache", "--cache --all --memory 128", "--baseline", "--baseline --all --cache",
-			"--baseline --all --slim", "--slim", "--slim --all --deep", "--slim --all --optimize", "--repack", "--deep --all", "--optimize --deep", "--all --repack --deep", "--optimize --all --memory 512",
+			"--delta", "--delta --all --slim", "--delta --all --cache", "--delta --all --confirm", "--delta --all --memory 127",
+			"--delta --all --dry-run --confirm 0000000000000000", "--baseline --all --slim", "--slim", "--slim --all --deep", "--slim --all --optimize", "--repack", "--deep --all", "--optimize --deep", "--all --repack --deep", "--optimize --all --memory 512",
 			"--repack --all --memory", "--repack --all --memory 16", "--all --repack --memory 4097", "--all --repack --memory 512 --memory 128"]) {
 			expect(await run("/undo-gc " + flags)).toContain("用法");
 		}
@@ -196,6 +197,7 @@ it("全局命令只接受明确组合；预演不发布，普通深度打包保�
 		expect(physical).not.toContain("--history--");
 		expect(await run("/undo-gc --cache --all --dry-run --details")).toContain("全局恢复缓存清理预演");
 		expect(await run("/undo-gc --all --baseline --dry-run --memory 128")).toContain("全局 Git 未变副本精简预演");
+		expect(await run("/undo-gc --all --delta --details --memory 128")).toContain("全局 Git 历史增量迁移预演");
 		const slim = await run("/undo-gc --memory 128 --all --slim --dry-run --details");
 		expect(slim).toContain("全局 Git 精简预演");
 		expect(slim).toContain("--history-- / ");

@@ -1,7 +1,9 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 
-import { checksum } from "./encoding.ts";
+import { DeltaMigration, deltaReport } from "./delta-migration.ts";
+import { canonicalJson, checksum } from "./encoding.ts";
+import { deltaStats } from "./history-delta.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "./filesystem-workspace.ts";
 import { sanitizeDisplayText } from "./diff-view.ts";
@@ -50,6 +52,14 @@ async function transactionsSettled(root: string, references?: Pick<SlimReference
 	return settled;
 }
 
+async function noRecoveryRecords(root: string) {
+	for (const name of ["recovery-backup", "recovery-boundaries"]) {
+		const dir = join(root, name);
+		if (await existingDirectory(dir) && (await directoryNames(dir)).length) return false;
+	}
+	return true;
+}
+
 function withRepackLock<T>(run: () => Promise<T>) {
 	return new WorkspaceLock().withLock("pi-undo:global-repack-v1", run,
 		{ deadlineMs: Date.now() + COMMAND_LOCK_WAIT_MS, label: "全局 Git 维护锁" });
@@ -86,6 +96,17 @@ export async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: st
 	if (exclude !== undefined && (mode !== "physical-all" || !exclude.trim())) throw new Error("排除项仅适用于全局物理优化");
 	if (mode === "orphaned-all") return withRepackLock(() =>
 		orphanedHistory(sessionsRoot, execute, confirmation, ready, transactionsSettled, registry));
+	if (mode === "delta-all") return withRepackLock(async () => {
+		const approvals = new Map<string, string>();
+		const scan = (apply: boolean) => scanSessions(mode, sessionsRoot, apply, ready, onStore, memory, details, registry, exclude, approvals);
+		const report = await scan(false);
+		if (!approvals.size) return execute && confirmation ? "确认码不匹配或已无候选，未执行迁移。\n" + report : report;
+		const code = checksum(canonicalJson([...approvals].sort())).slice(0, 16);
+		if (execute && confirmation === code) return scan(true);
+		return (execute && confirmation ? "确认码不匹配，未执行迁移。\n" : "") + report +
+			"\n备份会话并关闭相关窗口后执行：/undo-gc --delta --all --confirm " + code +
+			(memory === 512 ? "" : " --memory " + memory);
+	});
 	const run = () => scanSessions(mode, sessionsRoot, execute, ready, onStore, memory, details, registry, exclude);
 	return mode === "physical-all" || mode === "deep-all" || mode === "repack-all" || mode === "slim-all" || mode === "baseline-all" || mode === "cache-all" ? withRepackLock(run) : run();
 }
@@ -116,10 +137,11 @@ function rootDetail(s: RepackStats, usage: boolean, execute: boolean, reason?: s
 
 /** 仅枚举当前 Pi 配置下的标准会话目录。按库而非 JSONL 处理，避免多个会话重复扫描同一份历史。 */
 async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execute: boolean, ready: (root: string) => boolean,
-	onStore: ((index: number, total: number) => void) | undefined, memory: number, details: boolean, registry?: string, exclude?: string) {
+	onStore: ((index: number, total: number) => void) | undefined, memory: number, details: boolean, registry?: string, exclude?: string, approvals?: Map<string, string>) {
 	const lines: string[] = [];
 	const baseline = mode === "baseline-all", cache = mode === "cache-all";
-	const slim = mode === "slim-all" || baseline, usage = mode === "usage-all", repack = mode === "repack-all" || mode === "deep-all";
+	const delta = mode === "delta-all";
+	const slim = mode === "slim-all" || baseline || delta, usage = mode === "usage-all", repack = mode === "repack-all" || mode === "deep-all";
 	const git = repackStats();
 	const packPool = mode === "deep-all" && process.platform === "darwin" ? new Map<string, string>() : undefined;
 	let usageBytes = 0;
@@ -130,12 +152,15 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 	const entries = await existingDirectory(sessions) ? await directoryNames(sessions) : [];
 	const registryDir = registry ?? join(dirname(sessions), "pi-undo-workspaces-v1");
 	const physical = mode === "physical-all" ? new PhysicalHistory(sessions, memory, exclude) : undefined;
-	const active = cache || baseline || physical ? await activeStores(registryDir) : undefined;
-	const discovery = (slim || cache || physical) && entries.length ? new SlimReferences(undefined, baseline) : undefined;
+	const active = cache || baseline || delta || physical ? await activeStores(registryDir) : undefined;
+	const discovery = (slim || cache || physical) && entries.length ? new SlimReferences(undefined, baseline, delta) : undefined;
 	const references = slim ? discovery : undefined;
 	if (discovery) {
 		const sources = await discovery.discover(sessions, physical);
-		if (references) await references.readReferences(sources, registryDir);
+		if (references) {
+			await references.readReferences(sources, registryDir);
+			if (delta) for (const root of sources.indexes) await transactionsSettled(root, references);
+		}
 	}
 	const roots = discovery?.roots ?? entries.filter(n => n.startsWith("--") && n.endsWith("--")).map(n => join(sessions, n, ".pi-undo"));
 	for (const root of roots.sort()) {
@@ -166,7 +191,8 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 	const failed = new Set<string>();
 	const available = async (root: string) => !failed.has(root) && ready(root) && (!active || !(await activeStores(registryDir)).has(checksum(root)));
 	const slimTotal = slimStats();
-	const pool = references && new SlimPool(sessions, memory);
+	const deltaTotal = deltaStats();
+	const pool = references && !delta ? new SlimPool(sessions, memory) : undefined;
 	const total = { count: 0, size: 0 };
 	let before = 0, manifests = 0, saved = 0, temporary = 0, removed = 0, noSharing = 0;
 	const skipped = { pending: 0, busy: 0, empty: 0, unsupported: 0, failed: 0, excluded: 0 };
@@ -188,10 +214,16 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 				if (details) lines.push(label + "：窗口在用");
 				continue;
 			}
-			const history = references && pool && new SlimHistory(references, pool);
+			const readyToMigrate = async () => await available(root) && await transactionsSettled(root, references) &&
+				(!delta || await noRecoveryRecords(root));
+			const migration = approvals && new DeltaMigration(approvals, execute, async () => {
+				await references!.protectIndexes(root);
+				return readyToMigrate();
+			});
+			const history = references && new SlimHistory(references, pool, migration);
 			const result = await store.maintainHistoryStore(name, mode, execute, async workspace =>
-				(!(baseline || physical) || (!isWithin(sessions, workspace) && !isWithin(workspace, sessions))) &&
-				await available(root) && await transactionsSettled(root, references),
+				(!(baseline || delta || physical) || (!isWithin(sessions, workspace) && !isWithin(workspace, sessions))) &&
+				await readyToMigrate(),
 				memory, report, packPool, history, physical);
 			if (typeof result === "string") {
 				skipped[result]++;
@@ -201,7 +233,12 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 			checked++;
 			if (history) {
 				for (const key of Object.keys(slimTotal) as (keyof typeof slimTotal)[]) slimTotal[key] += history.stats[key];
-				if (details) lines.push(label + "：" + slimReport(history.stats, execute));
+				if (migration) for (const key of Object.keys(deltaTotal) as (keyof typeof deltaTotal)[]) deltaTotal[key] += migration.stats[key];
+				if (details) {
+					const line = migration?.stats.unmeasured ? "多根或超限，保留 " + history.stats.protected + " 份清单，未统计对象大小"
+						: slimReport(history.stats, execute) + (migration ? "，" + deltaReport(migration.stats) : "");
+					lines.push(label + "：" + line);
+				}
 				continue;
 			}
 			if ("cache" in result) {
@@ -243,7 +280,7 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 	].filter(Boolean);
 	const optimize = mode === "optimize-all" || mode === "deep-all";
 	const heading = physical ? "全局 Git 物理优化" + (execute ? "" : "预演") : cache ? "全局恢复缓存清理" + (execute ? "" : "预演") :
-		slim ? (baseline ? "全局 Git 未变副本精简" : "全局 Git 精简") + (execute ? "" : "预演") : usage ? "全局存储" : repack ? (optimize ? "全局深度优化" : "全局 Git 重打包") + (execute ? "" : "预演")
+		slim ? (delta ? "全局 Git 历史增量迁移" : baseline ? "全局 Git 未变副本精简" : "全局 Git 精简") + (execute ? "" : "预演") : usage ? "全局存储" : repack ? (optimize ? "全局深度优化" : "全局 Git 重打包") + (execute ? "" : "预演")
 		: optimize ? (execute ? "全局优化" : "全局优化预演") : (execute ? "全局去重" : "全局预演");
 	// 写时复制不改变逻辑大小，不计入清单和临时文件的净减少量。
 	const reduction = saved + removed + git.saved;
@@ -251,6 +288,7 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 		heading + " · " + directories + " 个会话目录",
 		targets.length ? "已检查 " + checked + "/" + targets.length + " 个快照库" : "未发现快照库",
 		slim && slimReport(slimTotal, execute),
+		delta && deltaReport(deltaTotal),
 		cache && (execute ? "已回收" : "可回收") + "预制恢复包 " + cached + " 个，" + bytes(cacheBytes),
 		physical && checked && "已核验 Git 根库 " + git.databases + " 个，原逻辑大小 " + bytes(git.looseBytes + git.packedBytes),
 		sharing, physicalReport,

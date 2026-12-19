@@ -22,6 +22,7 @@ import { repackPending } from "./git-repack-transaction.ts";
 import { addRepackStats, repackGit, repackStats, type RootReport } from "./git-repack.ts";
 import { transferBlobs } from "./observation-blobs.ts";
 import { projectTree, publishTrees, treeObjectClosure } from "./path-snapshot.ts";
+import { DELTA_PENDING } from "./delta-migration.ts";
 import type { SlimHistory } from "./slim-history.ts";
 import type { PhysicalHistory } from "./physical-history.ts";
 import { stagedBlob } from "./native-git-delta.ts";
@@ -1640,6 +1641,7 @@ export class SnapshotStore {
 				if (!/^[a-f0-9]{64}$/.test(name)) continue;
 				const directory = join(stores, name);
 				const files = await directoryNames(directory);
+				if (files.includes(DELTA_PENDING)) continue;
 				const entries = files.includes("manifests") ? await directoryNames(join(directory, "manifests")) : [];
 				if (mode === "temp" || !entries.length) {
 					if (mode === "compact" || mode === "dedup" || !files.includes("roots")) continue;
@@ -1710,7 +1712,10 @@ export class SnapshotStore {
 			const fileId = file.slice(0, -5) as ManifestId;
 			manifests.add(fileId);
 			// 旧 ID 的引用和新清单都要可读，树及统计只登记一次。
-			if (manifest.manifestId !== fileId) continue;
+			if (manifest.manifestId !== fileId) {
+				slim?.delta?.links.set(fileId, manifest.manifestId);
+				continue;
+			}
 			slim?.observe(manifest, manifest.roots.map(rootStoreId), pinned.has(file));
 			for (const root of manifest.roots) {
 				if (physical?.excluded(root.relativeRoot)) excluded = true;
@@ -1760,7 +1765,7 @@ export class SnapshotStore {
 		return entries.map(file => file.slice(0, -5));
 	}
 
-	/** 首份清单只用来选锁。锁内重读清单；仅显式基线比对会只读打开原项目文件。 */
+	/** 首份清单只用来选锁。锁内重读清单；仅显式基线比对和增量迁移会只读打开原项目文件。 */
 	async maintainHistoryStore(name: string, mode: GlobalStorageMode | "resume", execute: boolean, ready: (workspace: string) => Promise<boolean>, memory = 512,
 		report?: RootReport, packPool?: Map<string, string>, slim?: SlimHistory, physical?: PhysicalHistory) {
 		if (!/^[a-f0-9]{64}$/.test(name)) throw new Error("快照库名无效");
@@ -1810,10 +1815,11 @@ export class SnapshotStore {
 		}
 		return this.lock.withLock(workspace, () => this.lock.withLock("snapshot-store:" + this.storesRoot, async () => {
 			const files = await directoryNames(directory);
-			if (!await ready(workspace)) return "pending";
+			if ((mode !== "delta-all" && files.includes(DELTA_PENDING)) || !await ready(workspace)) return "pending";
 			const plan = mode === "optimize-all" || mode === "deep-all"
 				? { originals: new Map<string, string>(), sweep: new StorageSweep() } : undefined;
-			if ((mode === "slim-all" || mode === "baseline-all") !== !!slim) throw new Error("精简需先核验全局历史");
+			if ((mode === "slim-all" || mode === "baseline-all" || mode === "delta-all") !== !!slim ||
+				(mode === "delta-all") !== !!slim?.delta) throw new Error("精简需先核验全局历史");
 			const entries = await directoryNames(manifests);
 			if (slim) {
 				await slim.references.protectIndexes(this.storeRoot);

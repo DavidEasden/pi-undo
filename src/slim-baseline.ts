@@ -11,8 +11,8 @@ import { checkDirectory, recheckFile, regularFile } from "./storage-maintenance.
 
 type Leaf = Parameters<CheckTree>[1][number];
 
-/** 不从原目录补写快照；只用当前文件证明可去掉一份所有完整树中都相同的普通文件。 */
-async function identical(workspace: string, leaf: Leaf) {
+/** 只核对当前普通文件与历史版本是否完全一致，不从原目录补写快照。 */
+export async function identical(workspace: string, leaf: Leaf) {
 	if (leaf.mode !== 0o100644 && leaf.mode !== 0o100755) return;
 	const path = join(workspace, relativeSafePath(workspace, leaf.relativePath));
 	if (leaf.relativePath.split("/").some(part => part.toLowerCase() === ".git")) return;

@@ -65,7 +65,7 @@ export class SlimRoot {
 	}
 
 	/** 不在根之间累积 inventory 的对象表和原始树输出。仅留下发布、核验和回收所需的数据。 */
-	async plan(git: RunGit, memory: number, verify: VerifyTree, reserve: (bytes: number) => void) {
+	async plan(git: RunGit, memory: number, verify: VerifyTree, reserve: (bytes: number) => void, delta?: { readonly resuming: boolean }) {
 		const keep = new Set<string>(), original = new Set<string>();
 		const roots = new Map<string, string>(), originalRoots = new Map<string, string>();
 		const trees = new Map<string, Buffer>();
@@ -80,7 +80,7 @@ export class SlimRoot {
 			for (const entry of entries) original.add(entry.objectId);
 			const candidates = tree.candidates.filter(c => c.candidate.selected);
 			// 普通 --slim 只处理单根，同一原树有保护引用或任一范围不相容时，整组保留。
-			if (!this.baseline && (tree.full || candidates.some(c => !projectTree(entries, c.scope)))) {
+			if (!delta && !this.baseline && (tree.full || candidates.some(c => !projectTree(entries, c.scope)))) {
 				for (const { candidate } of candidates) candidate.selected = false;
 			}
 			if (tree.full || tree.candidates.some(c => !c.candidate.selected)) {
@@ -94,7 +94,7 @@ export class SlimRoot {
 			for (const { candidate, root, scope } of candidates) {
 				if (!candidate.selected) continue;
 				const local = this.baseline?.scope ?? scope;
-				const projection = this.baseline ? shared : projectTree(entries, local);
+				const projection = this.baseline ? shared : projectTree(entries, local, !!delta);
 				if (!projection) throw new Error("精简范围与历史树不相容");
 				const part = projectRoot(root, local, projection);
 				candidate.parts.set(root.relativeRoot, part);
@@ -108,8 +108,11 @@ export class SlimRoot {
 				}
 			}
 		});
-		keepBases(keep, info);
 		keepBases(original, info);
+		// 增量迁移不兼做孤立对象清理。同一包内只要有一个原本不可达的对象，也必须保留整包。
+		// 续跑时旧树可能已不再可达，改由已确认的迁移记录限定可回收来源。
+		if (delta && !delta.resuming) for (const id of info.keys()) if (!original.has(id)) keep.add(id);
+		keepBases(keep, info);
 		let overhead = 0;
 		for (const [oid, raw] of trees) {
 			if (info.has(oid)) trees.delete(oid);

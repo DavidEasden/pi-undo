@@ -1006,7 +1006,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 				// 全局命令在每个目标库内单独取锁，不跨项目持有发起窗口的工作区锁。
 				const global = mode === "physical-all" || mode === "dedup-all" || mode === "optimize-all" || mode === "repack-all" ||
-					mode === "deep-all" || mode === "usage-all" || mode === "slim-all" || mode === "baseline-all" || mode === "cache-all" || mode === "orphaned-all";
+					mode === "deep-all" || mode === "usage-all" || mode === "slim-all" || mode === "baseline-all" || mode === "delta-all" || mode === "cache-all" || mode === "orphaned-all";
 				const lease = global ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
 				try {
 					await ownership.checkIdentity();

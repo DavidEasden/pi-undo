@@ -13,19 +13,24 @@ import { isolatedGit } from "../src/git-repack.ts";
 import { maintainSessions } from "../src/global-history-dedup.ts";
 import { gitHelper } from "../src/native-git-delta.ts";
 import { projectTree, treeObjectClosure } from "../src/path-snapshot.ts";
+import { RootDiscovery } from "../src/root-discovery.ts";
 import { SlimRoot } from "../src/slim-root.ts";
 import { measureStorage } from "../src/storage-maintenance.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
 import { createGitRepo } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, readValue } from "./pi-sdk.fixture.ts";
 
-const faults = vi.hoisted(() => ({ stopAtLink: 0, afterLast: false }));
+const faults = vi.hoisted(() => ({ stopAtLink: 0, afterLast: false, stopAtIndex: false }));
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const fs = await importOriginal<typeof import("node:fs/promises")>();
 	return { ...fs, rename: async (src: string, dest: string) => {
 		if (faults.stopAtLink && dest.includes("/manifests/") && (await fs.lstat(dest).catch(() => undefined)) &&
 			!--faults.stopAtLink && !faults.afterLast) throw new Error("模拟切换清单时中断");
 		await fs.rename(src, dest);
+		if (faults.stopAtIndex && dest.endsWith(".idx") && dest.includes("/pi-undo-slim-")) {
+			faults.stopAtIndex = false;
+			throw new Error("模拟移出包索引后中断");
+		}
 		if (faults.afterLast && dest.includes("/manifests/") && !faults.stopAtLink) {
 			faults.afterLast = false;
 			throw new Error("模拟切换完成后中断");
@@ -33,7 +38,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	} };
 });
 
-afterEach(() => { faults.stopAtLink = 0; faults.afterLast = false; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+afterEach(() => { faults.stopAtLink = 0; faults.afterLast = false; faults.stopAtIndex = false; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 it("分批核验的树闭包与历史清单逐字节兼容，不计入额外字段", () => {
 	const treeId = "a".repeat(40);
@@ -99,6 +104,165 @@ async function legacy(child = false, multi = false) {
 		return { cp, root, base, file, dir, open, store, workspace, extra, bytes, id, objects, slim, pack, files, git, sessions };
 	} catch (e) { await closeHarness(h, dir); throw e; }
 }
+
+function delta(t: Awaited<ReturnType<typeof legacy>>, code?: string) {
+	return maintainSessions("delta-all", t.sessions, code !== undefined, () => true, undefined, 128, true, code);
+}
+
+async function approval(t: Awaited<ReturnType<typeof legacy>>) {
+	const report = await delta(t);
+	expect(report, report).toMatch(/--confirm [a-f0-9]{16}/);
+	return report.match(/--confirm ([a-f0-9]{16})/)![1]!;
+}
+
+it("历史增量：未绑定快照也须有两端和现场证据；原 ID 支持差异、重启、撤销、重做及树导航", async () => {
+	const t = await legacy(true);
+	const log = await readFile(t.file);
+	const topology = await new RootDiscovery().discover(t.workspace);
+	await writeFile(join(t.workspace, "独有.txt"), "仅未绑定快照存在");
+	const other = await t.store.capture(topology);
+	await unlink(join(t.workspace, "独有.txt"));
+	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"],
+		{ input: "原有孤立对象", encoding: "utf8" }).trim();
+	const prior = await measureStorage(t.root);
+	const code = await approval(t);
+	expect(await delta(t, "0000000000000000")).toContain("确认码不匹配");
+	expect(await measureStorage(t.root)).toEqual(prior);
+	expect(await delta(t, code)).toContain("已精简 3 份");
+	const fresh = new SnapshotStore({ storeRoot: t.root });
+	expect((await fresh.loadManifest(other.manifestId)).scopePaths).toEqual(["value.txt", "独有.txt"]);
+	await fresh.assertComplete(other.manifestId);
+	expect(await readFile(t.file)).toEqual(log);
+	expect((await lstat(loosePath(t.objects, orphan))).size).toBeGreaterThan(0);
+	await expect(lstat(loosePath(t.objects, t.id))).rejects.toMatchObject({ code: "ENOENT" });
+	for (const id of [t.cp.beforeManifestId, t.cp.afterManifestId]) {
+		expect((await fresh.loadManifest(id)).scopePaths).toEqual(["value.txt"]);
+		await fresh.assertComplete(id);
+	}
+	expect(await delta(t)).not.toContain("--confirm");
+	const h = await t.open(t.file);
+	try {
+		const diff = await (await prepareCheckpointDiff(fresh, t.cp)).loadAll();
+		expect(diff[0]!.diff).toBe("-1 before\n+1 修改");
+		await h.session.prompt("/undo");
+		expect(await readValue(t.workspace)).toBe("before\n");
+		await h.session.prompt("/redo");
+		expect(await readValue(t.workspace)).toBe("修改");
+		expect((await h.session.navigateTree(t.cp.userEntryId, { summarize: false })).cancelled).toBe(false);
+		expect(await readValue(t.workspace)).toBe("before\n");
+		expect((await readFile(t.extra)).equals(t.bytes)).toBe(true);
+	} finally { await closeHarness(h, t.dir); }
+});
+
+it("历史增量：现场变化、跨会话副本、固定或额外恢复记录均不能沿用确认码", async () => {
+	const t = await legacy();
+	const code = await approval(t);
+	await writeFile(t.extra, randomBytes(MiB));
+	expect(await delta(t, code)).toContain("未执行迁移");
+	await unlink(t.extra);
+	expect(await delta(t)).not.toContain("--confirm");
+	await writeFile(t.extra, t.bytes);
+	await t.store.pin(t.cp.beforeManifestId, "保护");
+	expect(await delta(t, code)).toContain("未执行迁移");
+	await t.store.unpin(t.cp.beforeManifestId, "保护");
+	const fork = join(t.dir, "fork.jsonl");
+	await writeFile(fork, await readFile(t.file));
+	expect(await delta(t)).not.toContain("--confirm");
+	await unlink(fork);
+	await mkdir(join(t.root, "recovery-boundaries"));
+	await writeFile(join(t.root, "recovery-boundaries", "record"), "{}");
+	expect(await delta(t)).toContain("待恢复");
+	expect((await t.store.loadManifest(t.cp.beforeManifestId)).coverage).toBe("complete");
+	expect((await lstat(loosePath(t.objects, t.id))).size).toBeGreaterThan(MiB / 2);
+});
+
+it("历史增量：未绑定清单不能互相作证，多根库不进入单根比对", async () => {
+	const t = await legacy();
+	await unlink(t.file);
+	expect(await delta(t)).not.toContain("--confirm");
+	expect((await t.store.loadManifest(t.cp.beforeManifestId)).coverage).toBe("complete");
+	const multi = await legacy(false, true);
+	const report = await delta(multi);
+	expect(report).toContain("多根或超限");
+	expect(report).not.toContain("--confirm");
+});
+
+it("历史增量：与既有孤立对象共包的候选不能捎带回收", async () => {
+	const t = await legacy();
+	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"],
+		{ input: "既有孤立对象", encoding: "utf8" }).trim();
+	await t.pack([t.id, orphan]);
+	const report = await delta(t);
+	expect(report).toContain("混合包保留 1.0 MiB");
+	expect(report).not.toContain("--confirm");
+	expect(await delta(t, "0000000000000000")).toContain("未执行迁移");
+	expect(execFileSync("git", ["--git-dir", t.git, "cat-file", "blob", orphan], { encoding: "utf8" })).toBe("既有孤立对象");
+	await t.store.assertComplete(t.cp.beforeManifestId);
+});
+
+it("历史增量：移出包索引时中断，先确认还原索引，再核对可达集回收", async () => {
+	const t = await legacy();
+	const hash = await t.pack([t.id]);
+	const code = await approval(t);
+	faults.stopAtIndex = true;
+	expect(await delta(t, code)).toContain("已检查 0/1");
+	const saved = join(t.git, "pi-undo-slim-" + hash + ".idx");
+	const misplaced = join(t.git, "pi-undo-slim-" + "0".repeat(40) + ".idx");
+	await rename(saved, misplaced);
+	expect(await delta(t)).not.toContain("--confirm");
+	await rename(misplaced, saved);
+	const recover = await approval(t);
+	expect(await delta(t, code)).toContain("确认码不匹配");
+	expect((await lstat(saved)).isFile()).toBe(true);
+	expect(await delta(t, recover)).toContain("仅恢复包索引");
+	expect(await readdir(join(t.objects, "pack"))).toContain("pack-" + hash + ".idx");
+	expect(await delta(t, await approval(t))).toContain("已检查 1/1");
+	expect(await readdir(join(t.objects, "pack"))).toEqual([]);
+	expect(await readdir(t.base)).not.toContain("delta-pending-v1.json");
+	await t.store.assertComplete(t.cp.beforeManifestId);
+	await t.store.assertComplete(t.cp.afterManifestId);
+});
+
+it("历史增量：识别旧手动边界，保留两端增删、未声明的修改及各自的缺失证明", async () => {
+	const t = await legacy();
+	const topology = await new RootDiscovery().discover(t.workspace);
+	await writeFile(join(t.workspace, "删除"), "旧");
+	const before = await t.store.capture(topology);
+	await unlink(join(t.workspace, "删除"));
+	await writeFile(join(t.workspace, "新增"), "新");
+	await writeFile(join(t.workspace, "value.txt"), "手动修改");
+	const after = await t.store.capture(topology);
+	const manual = { startEntryId: "start", beforeManifestId: before.manifestId, afterManifestId: after.manifestId };
+	const records = [
+		{ type: "custom", customType: "pi-undo:start", id: "start", parentId: null, data: { schemaVersion: 1, inputCapturePending: true } },
+		{ type: "message", id: "user", parentId: "start", message: { role: "user" } },
+		{ type: "custom", customType: "pi-undo:barrier", id: "pause", parentId: "user", data: { reason: "settled_capture_failed", manual } },
+	];
+	await appendFile(t.file, records.map(e => JSON.stringify(e)).join("\n") + "\n");
+	expect(await delta(t, await approval(t))).toContain("手动边界 2 份");
+	for (const m of [before, after]) {
+		expect((await t.store.loadManifest(m.manifestId)).scopePaths).toEqual(["value.txt", "删除", "新增"]);
+		await t.store.assertComplete(m.manifestId);
+	}
+});
+
+it.for([false, true])("历史增量：切换中断后重新确认并回收完整包，已切完 %s", async after => {
+	const t = await legacy();
+	await t.pack([t.id]);
+	const code = await approval(t);
+	faults.stopAtLink = 2;
+	faults.afterLast = after;
+	expect(await delta(t, code)).toContain("已检查 0/1");
+	for (const id of [t.cp.beforeManifestId, t.cp.afterManifestId]) await t.store.assertComplete(id);
+	expect(await readdir(t.base)).toContain("delta-pending-v1.json");
+	expect(await t.slim(true)).toContain("待恢复");
+	expect(await delta(t, code)).toContain("确认码不匹配");
+	expect(await delta(t, await approval(t))).toContain("已检查 1/1");
+	expect(await readdir(t.base)).not.toContain("delta-pending-v1.json");
+	expect(await readdir(join(t.objects, "pack"))).toEqual([]);
+	for (const id of [t.cp.beforeManifestId, t.cp.afterManifestId]) await t.store.assertComplete(id);
+	expect(await delta(t)).not.toContain("--confirm");
+});
 
 async function multiRoot() {
 	const t = await legacy(false, true);

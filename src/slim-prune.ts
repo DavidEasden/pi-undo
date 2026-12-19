@@ -11,13 +11,18 @@ import { checkDirectory, directoryNames, regularFile } from "./storage-maintenan
 
 const pending = /^pi-undo-slim-([a-f0-9]{40})\.idx$/;
 
+export async function interruptedPrune(objects: string) {
+	return (await directoryNames(dirname(objects))).filter(n => pending.test(n)).sort();
+}
+
 async function present(path: string) {
 	return lstat(path).catch(e => { if (e.code !== "ENOENT") throw e; });
 }
 
 /** 移出索引之前已验证整包无引用。中断后若包尚在则还原索引、重新标记，不沿用旧删除决定。 */
-export async function preparePrune(objects: string, execute: boolean) {
+export async function preparePrune(objects: string, execute: boolean, expectedIndex?: string) {
 	const root = dirname(objects), names = await directoryNames(root);
+	if (expectedIndex && names.filter(n => pending.test(n)).join() !== expectedIndex) throw new Error("暂存索引已变化");
 	// 未知伪引用（如 ORIG_HEAD）同样可能保留对象，不能只排除 refs 和 packed-refs。
 	const known = new Set(["HEAD", "config", "description", "objects", "refs", "hooks", "info", "branches", ".DS_Store", "pi-undo-compact.json"]);
 	if (names.some(n => !known.has(n) && !pending.test(n)) || await repackPending(objects) ||
@@ -62,6 +67,20 @@ async function confirm(objects: string, source: Source) {
 		if (stamp(await regularFile(path)) !== source.stamps[i]) throw new Error("精简来源已变化");
 	}
 	return files;
+}
+
+/** 只计入能核验的独占分配量。新树、清单和映射按文件另扣一块取整余量。 */
+export async function deltaAllocation(plan: RootPlan, added: number, files: number) {
+	const disk = await statfs(plan.objects);
+	const apfs = process.platform === "darwin" && disk.type === 0x1a;
+	const helper = apfs ? await gitHelper(plan.objects) : undefined;
+	if (apfs && !helper) return;
+	let blocks = 0;
+	for (const source of await unshared(helper, plan.objects, plan.remove)) {
+		checkOperation();
+		for (const path of await confirm(plan.objects, source)) blocks += Number((await regularFile(path)).blocks * 512n);
+	}
+	return blocks - added - files * (disk.bsize - 1);
 }
 
 /** 只以迁移新增的独占回收量抵扣开销，不把孤立对象、共享块或旧清单算成必然收益。 */

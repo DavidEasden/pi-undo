@@ -23,12 +23,36 @@ async function json(path: string) {
 	return JSON.parse(await readFile(path, "utf8"));
 }
 
+function manualChain(barrier: SessionEntry, entries: Map<string, SessionEntry>, positions: Map<string, number>) {
+	const data = barrier.data as { manual: { startEntryId: string; beforeManifestId: string } };
+	const anchor = data.manual;
+	if (Object.keys(data).sort().join() !== "manual,reason" ||
+		Object.keys(anchor).sort().join() !== "afterManifestId,beforeManifestId,startEntryId") return false;
+	const start = entries.get(anchor.startEntryId);
+	const input = start?.data as { schemaVersion?: number; beforeManifestId?: string; inputCapturePending?: boolean } | undefined;
+	if (start?.type !== "custom" || start.customType !== "pi-undo:start" || input?.schemaVersion !== 1 ||
+		(input.beforeManifestId === undefined ? input.inputCapturePending !== true : input.beforeManifestId !== anchor.beforeManifestId)) return false;
+	let node = barrier;
+	// 只沿已经读到的父链回溯，不能跨过另一轮、游标或恢复屏障。
+	for (let i = 0; node.parentId && i < entries.size; i++) {
+		const parent = entries.get(node.parentId);
+		if (!parent || parent.customType?.startsWith("pi-undo:") ||
+			!(positions.get(parent.id)! < positions.get(node.id)!)) return false;
+		if (parent.parentId === start.id) return positions.get(start.id)! < positions.get(parent.id)! && parent.type === "message" &&
+			(parent as SessionEntry & { message: { role: string } }).message.role === "user";
+		node = parent;
+	}
+	return false;
+}
+
 /** 不按当前分支裁剪。子代理、分叉及归档会话可能引用同一个旧 ID。 */
 export class SlimReferences {
 	readonly roots: string[] = [];
 	readonly paths = new Map<string, Set<string>>();
 	readonly protected = new Set<string>();
 	readonly legacy = new Set<string>();
+	readonly pairs = new Map<string, Set<string>>();
+	readonly manual = new Set<string>();
 	private readonly owners = new Map<string, string>();
 	private readonly workspaces = new Map<string, string>();
 	private readonly directories = new Map<string, string>();
@@ -37,7 +61,15 @@ export class SlimReferences {
 
 	/** 失效库整库回收只核对引用来源，不按可投影路径认领或精简检查点。 */
 	constructor(private readonly onRecord?: (root: string, workspace: string | undefined, ids: string[]) => void,
-		readonly baseline = false) {}
+		readonly baseline = false, readonly delta = false) {}
+
+	private pair(left: string, right: string) {
+		for (const key of [left, right]) {
+			const others = this.pairs.get(key) ?? new Set<string>();
+			others.add(key === left ? right : left);
+			this.pairs.set(key, others);
+		}
+	}
 
 	private async stamp(path: string) {
 		const s = await regularFile(path);
@@ -62,7 +94,7 @@ export class SlimReferences {
 					header = entry?.type === "session" && [entry.id, entry.timestamp, entry.cwd].every(v => typeof v === "string")
 						? checksum(canonicalJson({ id: entry.id, timestamp: entry.timestamp, cwd: entry.cwd })) : "";
 					workspace = header ? entry.cwd : undefined;
-				} else if (this.onRecord && entry?.type === "session") {
+				} else if ((this.onRecord || this.delta) && entry?.type === "session") {
 					throw new Error("会话头重复，无法确认归属");
 				}
 				if (this.onRecord) {
@@ -77,11 +109,13 @@ export class SlimReferences {
 					// 链校验只用父子关系和角色，不保留消息、工具输出及附件。
 					const { id, type, parentId, customType } = entry;
 					const stub = { id, type, parentId, customType, message: { role: entry.message?.role },
-						data: customType === "pi-undo:barrier" ? entry.data : undefined };
+						data: customType === "pi-undo:barrier" || (this.delta && customType === "pi-undo:start") ? entry.data : undefined };
 					entries.set(id, stub);
 				}
 				if (entry?.type !== "custom" || !entry.customType?.startsWith("pi-undo:")) continue;
 				const data = entry.data;
+				const owner = join(dirname(file), ".pi-undo");
+				const compare = this.baseline || this.delta;
 				switch (entry.customType) {
 					case "pi-undo:checkpoint": {
 						const cp = checkpointFromEntry(entry, data.sessionIdentity);
@@ -95,15 +129,18 @@ export class SlimReferences {
 							if (!parent || !ancestor || !positions.has(parent) || positions.get(parent)! >= positions.get(ancestor)!) trusted = false;
 							ancestor = parent;
 						}
-						const owner = join(dirname(file), ".pi-undo");
 						const paths = [...cp.changedPaths, ...(cp.review ?? []).map(f => f.path)];
 						const start = starts.get(cp.startEntryId);
 						if (start === cp.beforeManifestId) starts.delete(cp.startEntryId);
+						if (this.delta) {
+							if (start && start !== cp.beforeManifestId) trusted = false;
+							this.pair(cp.beforeManifestId, cp.afterManifestId);
+						}
 						for (const key of [cp.beforeManifestId, cp.afterManifestId]) {
 							if (!cp.writeScope) this.legacy.add(key);
 							// 旧记录不授予文件写入权；只在另行核对原文件的模式中认领其范围，且起点必须吻合。
-							if (!trusted || (!cp.writeScope && (!this.baseline || start !== cp.beforeManifestId)) ||
-								(this.baseline && (!workspace || (this.workspaces.has(key) && this.workspaces.get(key) !== workspace))) ||
+							if (!trusted || (!cp.writeScope && (!compare || start !== cp.beforeManifestId)) ||
+								(compare && (!workspace || (this.workspaces.has(key) && this.workspaces.get(key) !== workspace))) ||
 								cp.sessionIdentity.headerChecksum !== header || resolve(cp.sessionIdentity.path) !== file ||
 								(this.owners.has(key) && this.owners.get(key) !== owner) ||
 								paths.length > 8192 || paths.includes(".") || (paths.length && cp.beforeManifestId === cp.afterManifestId)) {
@@ -111,7 +148,7 @@ export class SlimReferences {
 								continue;
 							}
 							this.owners.set(key, owner);
-							if (this.baseline) this.workspaces.set(key, workspace!);
+							if (compare) this.workspaces.set(key, workspace!);
 							const scope = this.paths.get(key) ?? new Set<string>();
 							for (const path of paths) scope.add(path);
 							this.paths.set(key, scope);
@@ -129,9 +166,27 @@ export class SlimReferences {
 						break;
 					}
 					case "pi-undo:barrier":
-					case "pi-undo:review":
-						for (const m of line.match(/[a-f0-9]{64}/g) ?? []) this.protected.add(m);
+					case "pi-undo:review": {
+						const ids = (this.delta ? canonicalJson(entry) : line).match(/[a-f0-9]{64}/g) ?? [];
+						const anchor = data?.manual;
+						// 只识别旧版明确冻结的手动恢复两端。未知格式、跨日志复用和分支错位均保留。
+						if (this.delta && workspace && entry.customType === "pi-undo:barrier" &&
+							data?.reason === "settled_capture_failed" && anchor && ids.length === 2 &&
+							manualChain(entry, entries, positions) && anchor.beforeManifestId !== anchor.afterManifestId &&
+							ids.includes(anchor.beforeManifestId) && ids.includes(anchor.afterManifestId) &&
+							ids.every(key => (!this.owners.has(key) || this.owners.get(key) === owner) &&
+								(!this.workspaces.has(key) || this.workspaces.get(key) === workspace))) {
+							for (const key of ids) {
+								this.manual.add(key);
+								this.owners.set(key, owner);
+								this.workspaces.set(key, workspace);
+								if (!this.paths.has(key)) this.paths.set(key, new Set());
+							}
+							this.pair(anchor.beforeManifestId, anchor.afterManifestId);
+							starts.delete(anchor.startEntryId);
+						} else for (const m of ids) this.protected.add(m);
 						break;
+					}
 					default: throw new Error("未知的撤销控制记录，无法确认精简范围");
 				}
 			}
@@ -237,8 +292,11 @@ export class SlimReferences {
 
 	scope(m: SnapshotManifest, root: string) {
 		if (m.coverage !== "complete" || (!this.baseline && m.roots.length !== 1) || m.roots.some(r => r.state !== "active") ||
-			this.protected.has(m.manifestId) || this.owners.get(m.manifestId) !== root ||
-			(this.baseline && this.workspaces.get(m.manifestId) !== m.workspaceIdentity)) return;
+			this.protected.has(m.manifestId)) return;
+		// 未绑定不是丢弃依据。先留作候选，稍后还需本库检查点两端和现场的逐文件证明。
+		if (this.delta && !this.owners.has(m.manifestId) && !this.pairs.has(m.manifestId)) return new Set<string>();
+		if (this.owners.get(m.manifestId) !== root ||
+			((this.baseline || this.delta) && this.workspaces.get(m.manifestId) !== m.workspaceIdentity)) return;
 		return this.paths.get(m.manifestId);
 	}
 }
