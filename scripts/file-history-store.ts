@@ -1,4 +1,6 @@
-import { mkdir, mkdtemp, readFile, rm, statfs } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants, createReadStream } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readFile, rm, statfs, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { fsyncDirectory, fsyncFile, writeBytesExclusive } from "../src/atomic-fs.ts";
@@ -7,9 +9,41 @@ import { inventory, MiB, OID, type RunGit } from "../src/git-object-analysis.ts"
 import { verifier } from "../src/git-repack.ts";
 import { publishTrees, treeObjectClosure } from "../src/path-snapshot.ts";
 import { rootStoreId, SnapshotStore } from "../src/snapshot-store.ts";
-import { directoryNames } from "../src/storage-maintenance.ts";
+import { directoryNames, recheckFile, regularFile } from "../src/storage-maintenance.ts";
 import type { FilePlan } from "./file-history-plan.ts";
 import { HistorySource } from "./file-history-source.ts";
+
+async function fileDigest(file: string) {
+	const hash = createHash("sha256");
+	for await (const chunk of createReadStream(file)) hash.update(chunk);
+	return hash.digest("hex");
+}
+
+/** 未到清理期的只读包和中断抓取的空索引原样保留，不把它们计为迁移收益。 */
+export async function preserveArtifacts(original: string, replacement: string, paths: string[], create: boolean) {
+	for (const path of paths) {
+		const from = join(original, path), to = join(replacement, path);
+		const stat = await regularFile(from);
+		if (path.endsWith(".index")) {
+			if (stat.size > 4096n) throw new Error("抓取索引仍可能引用文件");
+			const data = await readFile(from);
+			if (data.length < 32 || data.toString("ascii", 0, 4) !== "DIRC" || data.readUInt32BE(4) !== 2 || data.readUInt32BE(8) ||
+				!createHash("sha1").update(data.subarray(0, -20)).digest().equals(data.subarray(-20))) throw new Error("无法核验空抓取索引");
+		}
+		if (create) {
+			if (path.endsWith(".index")) await mkdir(dirname(to), { recursive: true, mode: 0o700 });
+			await copyFile(from, to, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+			await utimes(to, Number(stat.atimeMs) / 1000, Number(stat.mtimeMs) / 1000);
+			await fsyncFile(to);
+			await fsyncDirectory(dirname(to));
+			await fsyncDirectory(dirname(dirname(to)));
+		}
+		const copy = await regularFile(to);
+		if (copy.size !== stat.size || await fileDigest(from) !== await fileDigest(to)) throw new Error("保留文件不一致");
+		await recheckFile(from, stat);
+		await recheckFile(to, copy);
+	}
+}
 
 /** Git 即使指定包的输出路径也会在活动对象库中创建临时文件。借读目录必须是独立的空库。 */
 async function packBlobs(directory: string, objects: string, pack: string, ids: string[], git: RunGit) {

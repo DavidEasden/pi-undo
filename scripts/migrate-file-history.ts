@@ -13,7 +13,7 @@ import { isWithin, SnapshotStore } from "../src/snapshot-store.ts";
 import { checkDirectory, directoryNames, regularFile } from "../src/storage-maintenance.ts";
 import { WorkspaceLock } from "../src/workspace-lock.ts";
 import { FileReferences, optionalNames, planHistory } from "./file-history-plan.ts";
-import { buildHistory, verifyHistory } from "./file-history-store.ts";
+import { buildHistory, preserveArtifacts, verifyHistory } from "./file-history-store.ts";
 
 // Node 的 rename 无法原子交换两个非空目录。只用系统原语；不支持时绝不退回两次改名。
 async function exchange(a: string, b: string) {
@@ -37,7 +37,7 @@ if result:
 type Action = "preview" | "apply" | "rollback" | "finalize";
 export interface Request { project: string; action: Action; confirm?: string }
 const token = /^[a-f0-9]{24}$/;
-const digest = async (directory: string) => historyInventory(directory, true);
+const digest = async (directory: string, carry: string[] = []) => historyInventory(directory, true, carry);
 
 async function idle(root: string, registry: string, refs: FileReferences, workspace: string, ids: Set<string>) {
 	if ((await activeStores(registry)).has(checksum(root))) throw new Error("目标仍有窗口登记");
@@ -78,7 +78,8 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 		await checkDirectory(source);
 		const original = join(source, "stores", name);
 		await checkDirectory(dirname(original));
-		const before = await digest(original);
+		const carry: string[] = [];
+		const before = await digest(original, carry);
 		const ids = new Set((await directoryNames(join(original, "manifests"))).map(f => f.slice(0, -5)));
 		await idle(root, registry, refs, workspace, ids);
 		const scratch = await mkdtemp(join(await realpath(tmpdir()), "pi-undo-migrate-"));
@@ -98,7 +99,10 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 				await mkdir(dirname(archived));
 				await buildHistory(replacement, plan, git);
 			}
-			const after = await digest(replacement);
+			await preserveArtifacts(original, replacement, carry, !finishing);
+			const retained: string[] = [];
+			const after = await digest(replacement, retained);
+			if (canonicalJson(retained) !== canonicalJson(carry)) throw new Error("保留文件集合变化");
 			const proof = Buffer.from(canonicalJson({ code, original: before.digest, replacement: after.digest }));
 			if (finishing) {
 				await regularFile(receipt);

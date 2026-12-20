@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFile, lstat, mkdir, readFile, readdir, rename, statfs, unlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, statfs, unlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -171,6 +171,26 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：切�
 		expect(await readValue(t.workspace)).toBe("修改");
 		expect(await readFile(t.extra)).toEqual(t.bytes);
 	} finally { await closeHarness(next, t.dir); }
+});
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：拒绝新临时包，原样保留静止临时包和空抓取索引", async () => {
+	const t = await legacy();
+	const tmp = join(t.objects, "pack", "tmp_pack_ABC123");
+	await writeFile(tmp, "暂存", { mode: 0o444 });
+	await expect(migrate(t, "preview")).rejects.toThrow("活动写入");
+	const capture = join(t.base, "transactions", "capture-ABC123");
+	await mkdir(capture, { recursive: true });
+	const index = join(capture, "a".repeat(64) + ".index");
+	execFileSync("git", ["--git-dir", t.git, "read-tree", "--empty"], { env: { ...process.env, GIT_INDEX_FILE: index } });
+	const original = await readFile(index);
+	const old = Math.floor(Date.now() / 1000) - 172800;
+	for (const file of [index, tmp]) await utimes(file, old, old);
+	const { code } = await migrate(t, "preview");
+	await migrate(t, "apply", code);
+	await migrate(t, "finalize", code);
+	expect(await readFile(index)).toEqual(original);
+	expect(await readFile(tmp, "utf8")).toBe("暂存");
+	expect((await lstat(tmp)).mtimeMs).toBe(old * 1000);
 });
 
 it("文件历史：固定引用、日志副本、未知文件和未完成事务不允许换库", async () => {
