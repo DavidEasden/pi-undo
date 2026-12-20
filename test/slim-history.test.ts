@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, statfs, unlink, utimes, writeFile } from "node:fs/promises";
-import { basename, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { migrateHistories, type Request } from "../scripts/migrate-file-history.ts";
+import { AfterManifestIndex } from "../src/after-manifest-index.ts";
 import { prepareCheckpointDiff } from "../src/diff-view.ts";
 import { canonicalJson, checksum, topologyFingerprint } from "../src/encoding.ts";
 import { loosePath, MiB } from "../src/git-object-analysis.ts";
@@ -112,13 +113,95 @@ async function legacy(child: boolean | string = false, multi = false, inactive =
 	} catch (e) { await closeHarness(h, dir); throw e; }
 }
 
-async function migrate(t: Awaited<ReturnType<typeof legacy>>, action: Request["action"], confirm?: string, store?: string) {
+async function migrate(t: Awaited<ReturnType<typeof legacy>>, action: Request["action"], confirm?: string, store?: string, lossless = false) {
 	// 隔离离线换库的全局维护锁，不与并行测试或真实窗口竞争。
 	vi.stubEnv("TMPDIR", join(t.sessions, ".."));
-	const [result] = await migrateHistories(t.sessions, [{ action, project: relative(t.sessions, t.dir), confirm, store }]);
+	const [result] = await migrateHistories(t.sessions, [{ action, project: relative(t.sessions, t.dir), confirm, store, lossless }]);
 	if ("error" in result!) throw new Error(result.error);
 	return result;
 }
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("无损重打包：无配对检查点也保留全部对象、非空索引和基线请求，支持回滚", async ctx => {
+	const t = await legacy();
+	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "0");
+	if (process.platform === "darwin" && !await gitHelper(t.root)) return ctx.skip();
+	await rename(t.file, t.file + ".backup");
+	const name = basename(t.base);
+	const git = (...args: string[]) => execFileSync("git", ["--git-dir", t.git, ...args], { encoding: "utf8" }).trim();
+	const list = () => git("cat-file", "--batch-all-objects", "--batch-check").split("\n").sort();
+	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"], {
+		input: Buffer.concat([t.bytes, Buffer.from("独有版本")]), encoding: "utf8",
+	}).trim();
+	const before = list();
+	const manifest = await t.store.loadManifest(t.cp.beforeManifestId);
+	await expect(migrate(t, "preview", undefined, name)).rejects.toThrow("没有可核验的检查点");
+	await expect(migrate(t, "preview", undefined, undefined, true)).rejects.toThrow("必须指定");
+	const baseline = join(t.base, "transactions", "baseline-Test01");
+	await mkdir(baseline, { recursive: true });
+	const index = join(baseline, basename(dirname(t.git)) + ".index");
+	execFileSync("git", ["--git-dir", t.git, "read-tree", manifest.roots[0]!.treeId!], { env: { ...process.env, GIT_INDEX_FILE: index } });
+	const request = join(baseline, "native-inspect-123-12345678-1234-1234-1234-123456789abc.json");
+	const data = JSON.stringify({ schemaVersion: 1, workspaceRoot: t.workspace, paths: ["value.txt"] });
+	await writeFile(request, data);
+	const saved = await readFile(index);
+	expect(saved.readUInt32BE(8)).toBeGreaterThan(0);
+	const run = (action: Request["action"], code?: string) => migrate(t, action, code, name, true);
+	await expect(run("preview")).rejects.toThrow("活动写入");
+	const old = Math.floor(Date.now() / 1000) - 172800;
+	await utimes(request, old, old);
+	await appendFile(index, "x");
+	await utimes(index, old, old);
+	await expect(run("preview")).rejects.toThrow("抓取索引");
+	await writeFile(index, saved);
+	await utimes(index, old, old);
+	await expect(migrate(t, "preview", undefined, name)).rejects.toThrow("未识别");
+	const preview = await run("preview");
+	expect(preview).toMatchObject({ checkpoints: 0, preserved: preview.manifests });
+	expect(preview.packed!.allocatedAfter).toBeLessThan(preview.packed!.allocatedBefore);
+	expect(preview.after).toBeLessThan(preview.before - MiB / 2);
+	await run("apply", preview.code);
+	expect(list()).toEqual(before);
+	await run("rollback", preview.code);
+	expect(await readFile(index)).toEqual(saved);
+	expect((await lstat(loosePath(t.objects, orphan))).isFile()).toBe(true);
+	const { code } = await run("preview");
+	await run("apply", code);
+	await run("finalize", code);
+	expect(list()).toEqual(before);
+	const fresh = new SnapshotStore({ storeRoot: t.root });
+	expect(await fresh.loadManifest(t.cp.beforeManifestId)).toEqual(manifest);
+	await fresh.assertComplete(t.cp.afterManifestId);
+	expect(await readFile(index)).toEqual(saved);
+	expect(await readFile(request, "utf8")).toBe(data);
+	expect(execFileSync("git", ["--git-dir", t.git, "cat-file", "blob", orphan], { maxBuffer: 2 * MiB })
+		.equals(Buffer.concat([t.bytes, Buffer.from("独有版本")]))).toBe(true);
+	expect((await readdir(t.root)).some(n => n.startsWith(".file-history-"))).toBe(false);
+});
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("无损重打包：物化索引绑定确认码，拒绝覆盖切换后的新写入", async ctx => {
+	const t = await legacy();
+	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "0");
+	if (process.platform === "darwin" && !await gitHelper(t.root)) return ctx.skip();
+	const index = new AfterManifestIndex(t.root, t.store);
+	const after = await t.store.loadManifest(t.cp.afterManifestId);
+	await index.save(t.cp, after);
+	await t.store.pin(after.manifestId, "保留完整历史");
+	const log = await readFile(t.file);
+	execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"], { input: t.bytes.subarray(40) });
+	const name = basename(t.base);
+	const run = (action: Request["action"], code?: string) => migrate(t, action, code, name, true);
+	await expect(migrate(t, "preview", undefined, name)).rejects.toThrow("物化");
+	const first = await run("preview");
+	await index.save(t.cp, after);
+	await expect(run("apply", first.code)).rejects.toThrow("确认码");
+	const { code } = await run("preview");
+	await run("apply", code);
+	expect(await new AfterManifestIndex(t.root, new SnapshotStore({ storeRoot: t.root })).load(t.cp)).toBe(after.manifestId);
+	expect(await readFile(t.file)).toEqual(log);
+	await appendFile(join(t.base, "manifests", after.manifestId + ".json"), " ");
+	for (const action of ["rollback", "finalize"] as const) await expect(run(action, code)).rejects.toThrow("改变了原始文件");
+	expect(await readdir(t.root)).toContain(".file-history-" + code);
+});
 
 it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：独立验包、原子切换和回滚，旧 ID 可重启撤销、重做和树导航", async () => {
 	const t = await legacy();

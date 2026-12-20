@@ -58,13 +58,13 @@ export class FileReferences {
 		for (const id of ids) this.owners.set(id, (this.owners.get(id) ?? root) === root ? root : "");
 	}
 
-	async scopes(root: string, workspace: string, ids: Set<string>, selected = false) {
+	async scopes(root: string, workspace: string, ids: Set<string>, selected = false, lossless = false) {
 		const touches = (a: string, b: string) => ids.has(a) || ids.has(b);
 		const local = (a: string, b: string) => ids.has(a) && ids.has(b);
 		const records = this.at(root);
 		const checkpoints = records.checkpoints.filter(cp => !selected || touches(cp.beforeManifestId, cp.afterManifestId));
 		const cursors = records.cursors.filter(({ cursor: c }) => !selected || touches(c.targetManifestId, c.rollbackManifestId));
-		if (!checkpoints.length) throw new Error("没有可核验的检查点");
+		if (!checkpoints.length && !(selected && lossless)) throw new Error("没有可核验的检查点");
 		const byId = new Map(checkpoints.map(cp => [cp.checkpointId, cp]));
 		if (byId.size !== checkpoints.length) throw new Error("跨会话检查点 ID 重复");
 		// 分库迁移只缩小能独立证明的清单。跨库的另一端不在本次交换内，原样保留本端，绝不借用外库补全。

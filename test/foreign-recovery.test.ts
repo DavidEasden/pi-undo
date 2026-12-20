@@ -1,5 +1,5 @@
 import { appendFileSync } from "node:fs";
-import { appendFile, link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,6 +19,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	};
 });
 
+import { recoveryBinding } from "../scripts/file-history-recovery.ts";
 import { createPiUndoExtension } from "../extensions/pi-undo.ts";
 import * as atomicFs from "../src/atomic-fs.ts";
 import { createDurablePack } from "../src/durable-pack.ts";
@@ -44,7 +45,7 @@ afterEach(async () => {
 });
 
 async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" | "stale-pack" = "cleaned", committed = false, ownSession = false) {
-	const root = await mkdtemp(join(tmpdir(), "pi-undo-foreign-recovery-"));
+	const root = await mkdtemp(join(await realpath(tmpdir()), "pi-undo-foreign-recovery-"));
 	roots.push(root);
 	const workspace = join(root, "workspace");
 	const sessionDir = join(root, "sessions");
@@ -238,6 +239,25 @@ async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" 
 }
 
 describe("/undo-recover 叶节点漂移", () => {
+	it("已保留现场的备份仅能用于无损重打包，绑定事务、边界及原始会话", async () => {
+		const value = await fixture("stale-pack", false, true);
+		value.appendOwner({ type: "message", id: "moved-on", parentId: "owner-after", message: { role: "user", content: "继续操作" } });
+		await value.start();
+		await value.recover();
+		const [backup] = value.runtime.recoveryBackups;
+		const ids = new Set<string>();
+		await expect(recoveryBinding(value.privateRoot, false, ids)).rejects.toThrow("恢复");
+		const binding = await recoveryBinding(value.privateRoot, true, ids);
+		expect(ids.has(value.descriptor.rollbackManifestId)).toBe(true);
+		expect(ids.has(value.descriptor.targetManifestId)).toBe(true);
+		expect(await recoveryBinding(value.privateRoot, true, ids)).toBe(binding);
+		const log = join(backup!, "session.jsonl.backup");
+		await appendFile(log, JSON.stringify({ type: "message", id: "inconsistent" }) + "\n");
+		await expect(recoveryBinding(value.privateRoot, true, ids)).rejects.toThrow("边界");
+		await writeFile(join(backup!, "transaction", "preserve-current.json"), "{}");
+		await expect(recoveryBinding(value.privateRoot, true, ids)).rejects.toThrow("原事务");
+	});
+
 	it.each([true, false])("真实故障形态：INTENT pack、无 cursor、后续文件已变且残留 target，一次恢复可用；同会话=%s", async (ownSession) => {
 		const value = await fixture("stale-pack", false, ownSession);
 		value.appendOwner({ type: "custom", id: "old-start", parentId: "owner-after", customType: "pi-undo:start", data: {} });

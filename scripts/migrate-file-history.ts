@@ -12,7 +12,9 @@ import { activeStores, historyInventory } from "../src/orphaned-history.ts";
 import { isWithin, SnapshotStore } from "../src/snapshot-store.ts";
 import { checkDirectory, directoryNames, regularFile } from "../src/storage-maintenance.ts";
 import { WorkspaceLock } from "../src/workspace-lock.ts";
-import { FileReferences, optionalNames, planHistory } from "./file-history-plan.ts";
+import { buildLossless, checkArtifacts, verifyLossless } from "./file-history-lossless.ts";
+import { FileReferences, planHistory, type FilePlan } from "./file-history-plan.ts";
+import { recoveryBinding } from "./file-history-recovery.ts";
 import { buildHistory, preserveArtifacts, verifyHistory } from "./file-history-store.ts";
 
 // Node 的 rename 无法原子交换两个非空目录。只用系统原语；不支持时绝不退回两次改名。
@@ -35,21 +37,22 @@ if result:
 }
 
 type Action = "preview" | "apply" | "rollback" | "finalize";
-export interface Request { project: string; action: Action; confirm?: string; store?: string }
+export interface Request { project: string; action: Action; confirm?: string; store?: string; lossless?: boolean }
 const token = /^[a-f0-9]{24}$/;
-const digest = async (directory: string, carry: string[] = []) => historyInventory(directory, true, carry, true);
+function planCode(root: string, name: string, selected: boolean, original: string, plan: FilePlan) {
+	return checksum(canonicalJson(["file-versions-v2", root, name, selected, plan.binding, original, [...plan.changes.values()],
+		[...plan.output].map(([id, bytes]) => [id, checksum(bytes)])])).slice(0, 24);
+}
 
-async function idle(root: string, registry: string, refs: FileReferences) {
+async function idle(root: string, registry: string, refs: FileReferences, lossless: boolean) {
 	if ((await activeStores(registry)).has(checksum(root))) throw new Error("目标仍有窗口登记");
-	for (const name of ["recovery-backup", "recovery-boundaries", "checkpoint-after", "worktree-receipts"]) {
-		if ((await optionalNames(join(root, name))).length) throw new Error("有恢复、物化或工作树依赖");
-	}
 	await refs.refs.protectIndexes(root);
+	return recoveryBinding(root, lossless, refs.refs.protected);
 }
 
 /** 只删除经清单、对象、身份戳复核的隔离库；外层有未知内容时保留，不做递归删除。 */
-async function retire(directory: string, expected: string) {
-	if ((await digest(directory)).digest !== expected) throw new Error("隔离目录内容已变化，禁止清理");
+async function retire(directory: string, expected: string, lossless: boolean) {
+	if ((await historyInventory(directory, true, [], true, lossless ? [] : undefined)).digest !== expected) throw new Error("隔离目录内容已变化，禁止清理");
 	const stores = dirname(directory), stage = dirname(stores);
 	await rm(directory, { recursive: true });
 	await rmdir(stores);
@@ -59,8 +62,11 @@ async function retire(directory: string, expected: string) {
 }
 
 async function migrate(root: string, request: Request, refs: FileReferences, lock: WorkspaceLock, registry: string) {
-	const { action, confirm } = request;
-	if (action !== "preview" && !token.test(confirm ?? "")) throw new Error("需要核对预演确认码");
+	const { action, confirm, lossless = false } = request;
+	if (lossless && !request.store) throw new Error("无损重打包必须指定完整库 ID");
+	const digest = (dir: string, carry: string[] = [], files: string[] = []) =>
+		historyInventory(dir, true, carry, true, lossless ? files : undefined);
+	if (action !== "preview" && (typeof confirm !== "string" || !token.test(confirm))) throw new Error("需要核对预演确认码");
 	const stores = join(root, "stores");
 	const names = (await directoryNames(stores)).filter(n => n !== ".DS_Store");
 	const selected = request.store !== undefined;
@@ -81,8 +87,8 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 		await checkDirectory(source);
 		const original = join(source, "stores", name);
 		await checkDirectory(dirname(original));
-		const carry: string[] = [];
-		const before = await digest(original, carry);
+		const carry: string[] = [], oldFiles: string[] = [], newFiles: string[] = [];
+		const before = await digest(original, carry, oldFiles);
 		const pins = carry.filter(path => path.startsWith("pins/"));
 		if (!selected && pins.length) throw new Error("有固定引用，需要显式分库核验");
 		const ids = new Set((await directoryNames(join(original, "manifests"))).map(f => f.slice(0, -5)));
@@ -95,30 +101,39 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 				}
 			}
 		};
-		await idle(root, registry, refs);
+		const recovery = await idle(root, registry, refs, lossless);
 		await checkStores();
+		if (lossless) await checkArtifacts(original, workspace, ids, carry);
 		const scratch = await mkdtemp(join(await realpath(tmpdir()), "pi-undo-migrate-"));
 		let unpublished: string | undefined;
 		try {
 			const git = await isolatedGit(scratch, 1024);
-			const plan = await planHistory(root, source, name, workspace, refs, git, selected, pins);
-			const code = checksum(canonicalJson(["file-versions-v2", root, name, selected, plan.binding, before.digest, [...plan.changes.values()],
-				[...plan.output].map(([id, bytes]) => [id, checksum(bytes)])])).slice(0, 24);
-			if (action !== "preview" && code !== confirm) throw new Error("确认码失效，原库或历史依赖已变化");
-			const stage = action === "preview" ? join(scratch, "preview") : join(root, ".file-history-" + code);
+			const plan = lossless ? undefined : await planHistory(root, source, name, workspace, refs, git, selected, pins);
+			const scope = plan ?? await refs.scopes(root, workspace, ids, selected, lossless);
+			const planned = plan && planCode(root, name, selected, before.digest, plan);
+			if (planned && action !== "preview" && planned !== confirm) throw new Error("确认码失效，原库或历史依赖已变化");
+			const stage = action === "preview" ? join(scratch, "preview") : join(root, ".file-history-" + confirm);
 			const archived = join(stage, "stores", name), replacement = finishing ? live : archived;
 			const receipt = join(stage, "receipt.json");
 			if (!finishing) {
 				await mkdir(stage, { mode: 0o700 });
 				unpublished = stage;
 				await mkdir(dirname(archived));
-				await buildHistory(replacement, plan, git);
+				if (plan) await buildHistory(replacement, plan, git);
+				else await buildLossless(original, replacement, workspace, git, scratch);
 			}
-			const artifacts = [...carry, ...plan.proofs.map(id => "ignored-v1/" + id + ".gz")];
-			await preserveArtifacts(original, replacement, artifacts, !finishing);
+			if (plan) {
+				const artifacts = [...carry, ...plan.proofs.map(id => "ignored-v1/" + id + ".gz")];
+				await preserveArtifacts(original, replacement, artifacts, !finishing);
+			}
 			const retained: string[] = [];
-			const after = await digest(replacement, retained);
+			const after = await digest(replacement, retained, newFiles);
 			if (canonicalJson(retained) !== canonicalJson(carry)) throw new Error("保留文件集合变化");
+			const packed = plan ? undefined : await verifyLossless(original, replacement, oldFiles, newFiles, git, scratch);
+			// 无损模式的确认码还需绑定实际通过核验的新包，不能仅凭原库的摘要批准另一组对象。
+			const code = planned ?? checksum(canonicalJson(["lossless-v1", root, name, scope.binding, recovery,
+				before.digest, packed!.binding])).slice(0, 24);
+			if (action !== "preview" && code !== confirm) throw new Error("确认码失效，原库或历史依赖已变化");
 			const proof = Buffer.from(canonicalJson({ code, original: before.digest, replacement: after.digest }));
 			if (finishing) {
 				await regularFile(receipt);
@@ -127,21 +142,23 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 				await writeBytesExclusive(receipt, proof, 0o600);
 				await fsyncDirectory(dirname(stage));
 			}
-			await verifyHistory(replacement, plan, git, join(scratch, "objects"));
-			const result = { action, code, store: name, before: before.size, after: after.size, checkpoints: plan.checkpoints,
-				preserved: plan.preserved, transactions: plan.transactions, roots: plan.databases.size,
-				cursors: plan.cursors, manifests: plan.targets.size, versions: plan.versions, unbound: plan.unbound };
+			if (plan) await verifyHistory(replacement, plan, git, join(scratch, "objects"));
+			const result = { action, code, store: name, before: before.size, after: after.size,
+				checkpoints: typeof scope.checkpoints === "number" ? scope.checkpoints : scope.checkpoints.length,
+				preserved: plan?.preserved ?? ids.size, transactions: scope.transactions, cursors: scope.cursors,
+				roots: plan?.databases.size ?? (await directoryNames(join(original, "roots"))).filter(n => n !== ".DS_Store").length,
+				manifests: plan?.targets.size ?? ids.size, versions: plan?.versions, unbound: plan?.unbound, packed };
 			if (after.size >= before.size) throw new Error("验证通过，但换库没有净收益");
 			if ((await digest(original)).digest !== before.digest || (await digest(replacement)).digest !== after.digest) {
 				throw new Error("核验期间快照库已变化");
 			}
-			await idle(root, registry, refs);
+			if (recovery !== await idle(root, registry, refs, lossless)) throw new Error("恢复记录发生变化");
 			await checkStores();
-			if ((await refs.scopes(root, workspace, ids, selected)).binding !== plan.binding) throw new Error("恢复依赖发生变化");
+			if ((await refs.scopes(root, workspace, ids, selected, lossless)).binding !== scope.binding) throw new Error("恢复依赖发生变化");
 			await refs.refs.checkLogs();
 			if (action === "preview") return result;
 			if (action === "finalize") {
-				await retire(archived, before.digest);
+				await retire(archived, before.digest, lossless);
 				return result;
 			}
 			// 从调用系统交换原语开始，即使进程退出状态不明也保留两份，绝不在 finally 中删除原库。
@@ -152,7 +169,7 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 			if ((await digest(live)).digest !== published || (await digest(archived)).digest !== isolated) {
 				throw new Error("切换后身份不符，保留两份快照库");
 			}
-			if (action === "rollback") await retire(archived, isolated);
+			if (action === "rollback") await retire(archived, isolated, lossless);
 			return result;
 		} finally {
 			if (unpublished && action === "apply") await rm(unpublished, { recursive: true, force: true });
@@ -189,11 +206,13 @@ export async function migrateHistories(sessions: string, requests: Request[]) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const [sessions, project, action = "preview", ...args] = process.argv.slice(2);
 	const confirm = action === "preview" ? undefined : args.shift();
+	const lossless = args.at(-1) === "--lossless";
+	if (lossless) args.pop();
 	const [option, store] = args;
 	if (!sessions || !project || (args.length && (option !== "--store" || args.length !== 2))) {
-		throw new Error("用法：migrate-file-history.ts <sessions> <项目相对目录> [preview|apply|rollback|finalize] [确认码] [--store 库ID]");
+		throw new Error("用法：migrate-file-history.ts <sessions> <项目相对目录> [preview|apply|rollback|finalize] [确认码] [--store 库ID [--lossless]]");
 	}
-	const [result] = await migrateHistories(resolve(sessions), [{ project, action: action as Action, confirm, store }]);
+	const [result] = await migrateHistories(resolve(sessions), [{ project, action: action as Action, confirm, store, lossless }]);
 	console.log(JSON.stringify(result));
 	if ("error" in result!) process.exitCode = 1;
 }

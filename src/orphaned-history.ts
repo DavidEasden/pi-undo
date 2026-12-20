@@ -77,7 +77,8 @@ function knownFile(path: string) {
 		/^objects\/pack\/pack-(?:[a-f0-9]{40}|[a-f0-9]{64})\.(?:pack|idx|rev|bitmap)$/.test(git));
 }
 
-export async function historyInventory(directory: string, allowCompactionMarker = false, carry?: string[], preservePins = false) {
+export async function historyInventory(directory: string, allowCompactionMarker = false, carry?: string[], preservePins = false,
+	losslessFiles?: string[]) {
 	const base = await stat(directory);
 	if (!base?.isDirectory() || !base.ino) throw new Error("快照库身份无效");
 	const hash = createHash("sha256");
@@ -90,7 +91,8 @@ export async function historyInventory(directory: string, allowCompactionMarker 
 			if (!s || s.dev !== base.dev || !s.ino) throw new Error("快照库目录已变化");
 			hash.update(JSON.stringify([path, s.dev, s.ino, s.size, s.ctimeNs, s.mode].map(String)));
 			if (s.isDirectory()) {
-				const capture = carry && /^transactions\/capture-[a-zA-Z0-9]{6}$/.test(path);
+				const capture = carry && (/^transactions\/capture-[a-zA-Z0-9]{6}$/.test(path) ||
+					losslessFiles && /^transactions\/baseline-[a-zA-Z0-9]{6}$/.test(path));
 				if (capture && !(await directoryNames(file)).length) throw new Error("抓取目录为空，无法排除活动写入");
 				if (!capture && !/^(?:manifests|ignored-v1|roots|transactions|pins|roots\/[a-f0-9]{64}(?:\/git(?:\/(?:branches|info|hooks|refs(?:\/(?:heads|tags))?|objects(?:\/(?:[a-f0-9]{2}|pack|info))?))?)?)$/.test(path)) {
 					throw new Error("存在未识别的目录或未完成的事务");
@@ -104,9 +106,11 @@ export async function historyInventory(directory: string, allowCompactionMarker 
 					carry.push(path);
 				} else if (carry && s.isFile() && s.nlink === 1n && Number(s.mtimeMs) <= Date.now() - 86400000 &&
 					(/^transactions\/capture-[a-zA-Z0-9]{6}\/[a-f0-9]{64}\.index$/.test(path) ||
+						(losslessFiles && /^transactions\/baseline-[a-zA-Z0-9]{6}\/(?:[a-f0-9]{64}\.index|native-inspect-\d+-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json)$/.test(path)) ||
 						(!(s.mode & 0o222n) && /^roots\/[a-f0-9]{64}\/git\/objects\/pack\/tmp_pack_[a-zA-Z0-9]{6}$/.test(path)))) {
 					carry.push(path);
 				} else if (!s.isFile() || s.nlink !== 1n || !(marker || knownFile(path))) throw new Error("快照库包含未知文件、链接或活动写入");
+				losslessFiles?.push(path);
 				size += Number(s.size);
 			}
 		}

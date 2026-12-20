@@ -13,7 +13,7 @@ import { directoryNames, recheckFile, regularFile } from "../src/storage-mainten
 import type { FilePlan } from "./file-history-plan.ts";
 import { HistorySource } from "./file-history-source.ts";
 
-async function fileDigest(file: string) {
+export async function fileDigest(file: string) {
 	const hash = createHash("sha256");
 	for await (const chunk of createReadStream(file)) hash.update(chunk);
 	return hash.digest("hex");
@@ -46,7 +46,7 @@ export async function preserveArtifacts(original: string, replacement: string, p
 }
 
 /** Git 即使指定包的输出路径也会在活动对象库中创建临时文件。借读目录必须是独立的空库。 */
-async function packObjects(directory: string, objects: string, pack: string, ids: string[], git: RunGit) {
+export async function packObjects(directory: string, objects: string, pack: string, ids: string[], git: RunGit) {
 	if (/[\r\n]/.test(objects)) throw new Error("源库路径不可安全借读");
 	const borrowed = await mkdtemp(join(dirname(directory), ".borrow-"));
 	try {
