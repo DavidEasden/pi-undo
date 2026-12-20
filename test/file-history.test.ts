@@ -7,7 +7,7 @@ import { gunzipSync } from "node:zlib";
 import { afterEach, expect, it } from "vitest";
 
 import { measureFileHistory } from "../scripts/file-history.ts";
-import type { Change } from "../scripts/file-history-source.ts";
+import type { Change } from "../src/file-history-source.ts";
 import { AfterManifestIndex } from "../src/after-manifest-index.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import type { CheckpointRecord, ManifestId } from "../src/model.ts";

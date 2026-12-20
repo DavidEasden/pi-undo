@@ -17,6 +17,7 @@ import { JournalStore } from "../src/journal.ts";
 import { gitHelper } from "../src/native-git-delta.ts";
 import { projectTree, treeObjectClosure } from "../src/path-snapshot.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
+import { SlimReferences } from "../src/slim-references.ts";
 import { SlimRoot } from "../src/slim-root.ts";
 import { measureStorage } from "../src/storage-maintenance.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
@@ -120,6 +121,125 @@ async function migrate(t: Awaited<ReturnType<typeof legacy>>, action: Request["a
 	if ("error" in result!) throw new Error(result.error);
 	return result;
 }
+
+async function compactCaller(t: Awaited<ReturnType<typeof legacy>>) {
+	const agentDir = dirname(t.sessions), workspace = join(dirname(t.workspace), "caller");
+	vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+	vi.stubEnv("TMPDIR", agentDir);
+	await mkdir(workspace);
+	const dir = join(t.sessions, "--caller--");
+	const h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.create(workspace, dir) });
+	return {
+		async run(args = "") {
+			const count = h.notices.length;
+			await h.session.prompt(("/undo-compact " + args).trim());
+			expect(h.notices.length).toBeGreaterThan(count);
+			return h.notices.at(-1)!.text;
+		},
+		close: () => closeHarness(h, dir),
+	};
+}
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：跨项目预演、确认码失效、迁移子会话，旧 ID 可重启撤销和重做", async () => {
+	const t = await legacy(true), log = await readFile(t.file), caller = await compactCaller(t);
+	const manifest = join(t.base, "manifests", t.cp.beforeManifestId + ".json");
+	const before = await readFile(manifest);
+	try {
+		for (const args of ["--confirm", "--confirm 1234", "--confirm " + "0".repeat(16), "--confirm " + "0".repeat(24) + " --dry-run",
+			"--confirm " + "0".repeat(24) + " --gc", "--confirm " + "0".repeat(24) + " --confirm", "--usage --confirm", "--apply"]) {
+			expect(await caller.run(args)).toContain("用法");
+		}
+		const active = await t.open(t.file);
+		try {
+			expect(await caller.run()).not.toContain("--confirm");
+		} finally { await closeHarness(active, t.dir); }
+		const preview = await caller.run();
+		expect(preview, preview).toContain("逐文件迁移 1 库");
+		expect(preview).toContain("parent/child/run-0");
+		expect(preview).toMatch(/\/undo-compact --confirm [a-f0-9]{24}$/);
+		expect(await caller.run("--dry-run")).toBe(preview);
+		expect(await readFile(manifest)).toEqual(before);
+		expect((await readdir(t.root)).some(n => n.startsWith(".file-history-"))).toBe(false);
+		await utimes(manifest, 1, 1);
+		const stale = await caller.run(preview.match(/--confirm .+$/)![0]);
+		expect(stale, stale).toContain("确认码不匹配");
+		expect(await readFile(manifest)).toEqual(before);
+		const report = await caller.run(stale.match(/--confirm .+$/)![0]);
+		expect(report, report).toContain("已完成 1/1 库");
+		expect(await readFile(t.file)).toEqual(log);
+		expect((await readdir(t.root)).some(n => n.startsWith(".file-history-"))).toBe(false);
+		const fresh = new SnapshotStore({ storeRoot: t.root });
+		for (const id of [t.cp.beforeManifestId, t.cp.afterManifestId]) {
+			const m = await fresh.loadManifest(id);
+			expect(m.scopePaths).toEqual(["value.txt"]);
+			expect(m.slimSourceId).toBe(id);
+			await fresh.assertComplete(id);
+		}
+		expect(await caller.run()).not.toContain("--confirm");
+	} finally { await caller.close(); }
+	const h = await t.open(t.file);
+	try {
+		await h.session.prompt("/diff");
+		expect(h.notices.at(-1)?.text).toContain("value.txt");
+		await h.session.prompt("/undo");
+		expect(await readValue(t.workspace)).toBe("before\n");
+		await h.session.prompt("/redo");
+		expect(await readValue(t.workspace)).toBe("修改");
+		expect(await readFile(t.extra)).toEqual(t.bytes);
+	} finally { await closeHarness(h, t.dir); }
+});
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：交换后复核失败时保留原库与单库回执，可用离线工具回滚", async () => {
+	const t = await legacy(), caller = await compactCaller(t);
+	const manifest = join(t.base, "manifests", t.cp.beforeManifestId + ".json");
+	const original = await readFile(manifest);
+	try {
+		const preview = await caller.run();
+		const check = SlimReferences.prototype.checkLogs;
+		const spy = vi.spyOn(SlimReferences.prototype, "checkLogs").mockImplementation(async function (this: SlimReferences) {
+			await check.call(this);
+			if (!(await readFile(manifest)).equals(original)) throw new Error("模拟切换后日志变化");
+		});
+		const report = await caller.run(preview.match(/--confirm .+$/)![0]);
+		spy.mockRestore();
+		expect(report, report).toContain("模拟切换后日志变化");
+		const code = report.match(/[.]file-history-([a-f0-9]{24})/)![1]!;
+		const stage = join(t.root, ".file-history-" + code);
+		expect(JSON.parse(await readFile(join(stage, "receipt.json"), "utf8")).code).toBe(code);
+		expect(await readFile(join(stage, relative(t.root, manifest)))).toEqual(original);
+		expect(await caller.run()).not.toContain("--confirm");
+		await migrate(t, "rollback", code, basename(t.base));
+		expect(await readFile(manifest)).toEqual(original);
+	} finally { await caller.close(); }
+});
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：缺少检查点只可走无损打包，隔离库未收尾时不得继续", async ctx => {
+	const t = await legacy();
+	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "0");
+	if (process.platform === "darwin" && !await gitHelper(t.root)) return ctx.skip();
+	await rename(t.file, t.file + ".backup");
+	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"], {
+		input: t.bytes.subarray(30), encoding: "utf8",
+	}).trim();
+	const list = () => execFileSync("git", ["--git-dir", t.git, "cat-file", "--batch-all-objects", "--batch-check"], { encoding: "utf8" }).split("\n").sort();
+	const objects = list(), caller = await compactCaller(t);
+	try {
+		const pending = join(t.root, ".file-history-" + "1".repeat(24));
+		await mkdir(pending);
+		const blocked = await caller.run();
+		expect(blocked).toContain("隔离库");
+		expect(blocked).not.toContain("--confirm");
+		await rename(pending, join(t.root, "保留"));
+		const preview = await caller.run();
+		expect(preview, preview).toContain("无损重打包 1 库");
+		expect(preview).toContain("逐文件迁移 0 库");
+		expect((await lstat(loosePath(t.objects, orphan))).isFile()).toBe(true);
+		const report = await caller.run(preview.match(/--confirm .+$/)![0]);
+		expect(report, report).toContain("已完成 1/1 库");
+		expect(list()).toEqual(objects);
+		expect((await readdir(t.root)).some(n => n.startsWith(".file-history-"))).toBe(false);
+	} finally { await caller.close(); }
+});
 
 it.skipIf(!["linux", "darwin"].includes(process.platform))("无损重打包：无配对检查点也保留全部对象、非空索引和基线请求，支持回滚", async ctx => {
 	const t = await legacy();

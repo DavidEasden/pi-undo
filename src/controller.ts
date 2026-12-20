@@ -1480,7 +1480,7 @@ export class UndoControllerImpl implements UndoController {
 			const checkpoint = action === "undo" ? this.undoStack.at(-1) : redo?.checkpoint;
 			if (checkpoint === undefined) return done(noop());
 			if (checkpoint.review && !checkpoint.reviewOptional) return done({ code: "review_required", changedFiles: 0,
-				message: "本轮还有待确认文件，请运行 /undo-checkpoint 选择范围" });
+				message: "本轮还有待确认文件，请运行 /undo checkpoint 选择范围" });
 			if (checkpoint.changedPaths.length && this.dependencies.requiresToolProof?.() && checkpoint.writeScope === undefined) {
 				return done({ code: "legacy_scope_unverified", changedFiles: 0, message: "旧检查点没有窗口写入凭据；可用 /diff 查看，未更改文件或会话" });
 			}

@@ -1,23 +1,26 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { canonicalJson, checksum, ignoredPresentClosure } from "../src/encoding.ts";
-import { encodeFileVersions, fileScopes } from "../src/file-history-index.ts";
-import { inventory, type CheckTree, type RunGit } from "../src/git-object-analysis.ts";
-import { transactionsSettled } from "../src/global-history-dedup.ts";
-import { JournalStore } from "../src/journal.ts";
-import { InspectionProofCache, slimLink } from "../src/manifest-storage.ts";
-import type { CheckpointRecord, CursorState, ManifestId, SnapshotManifest } from "../src/model.ts";
-import { pathManifest, projectRoot, projectTree, treeObjectClosure, type PathRoot } from "../src/path-snapshot.ts";
-import { hasValidPlanDigest, type RestorePlan } from "../src/restore-plan.ts";
-import { SlimReferences } from "../src/slim-references.ts";
-import { inactiveRootClosure, readPin, rootStoreId, SnapshotStore } from "../src/snapshot-store.ts";
-import { checkDirectory, directoryNames, regularFile } from "../src/storage-maintenance.ts";
+import { canonicalJson, checksum, ignoredPresentClosure } from "./encoding.ts";
+import { encodeFileVersions, fileScopes } from "./file-history-index.ts";
+import { inventory, type CheckTree, type RunGit } from "./git-object-analysis.ts";
+import { transactionsSettled } from "./global-history-dedup.ts";
+import { JournalStore } from "./journal.ts";
+import { InspectionProofCache, slimLink } from "./manifest-storage.ts";
+import type { CheckpointRecord, CursorState, ManifestId, SnapshotManifest } from "./model.ts";
+import { pathManifest, projectRoot, projectTree, treeObjectClosure, type PathRoot } from "./path-snapshot.ts";
+import { hasValidPlanDigest, type RestorePlan } from "./restore-plan.ts";
+import { SlimReferences } from "./slim-references.ts";
+import { inactiveRootClosure, readPin, rootStoreId, SnapshotStore } from "./snapshot-store.ts";
+import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
 import { HistorySource, Unresolved } from "./file-history-source.ts";
 
 type Entry = Parameters<CheckTree>[1][number];
 type Files = Map<string, Entry>;
 const empty = "paths:" + checksum("[]");
+
+/** 无法缩小范围时，只允许进入独立核验、保留全部对象的重打包流程。 */
+export class RepackOnly extends Error {}
 
 export async function optionalNames(path: string) {
 	return directoryNames(path).catch(e => { if (e.code !== "ENOENT") throw e; return [] as string[]; });
@@ -64,7 +67,7 @@ export class FileReferences {
 		const records = this.at(root);
 		const checkpoints = records.checkpoints.filter(cp => !selected || touches(cp.beforeManifestId, cp.afterManifestId));
 		const cursors = records.cursors.filter(({ cursor: c }) => !selected || touches(c.targetManifestId, c.rollbackManifestId));
-		if (!checkpoints.length && !(selected && lossless)) throw new Error("没有可核验的检查点");
+		if (!checkpoints.length && !(selected && lossless)) throw new RepackOnly("没有可核验的检查点");
 		const byId = new Map(checkpoints.map(cp => [cp.checkpointId, cp]));
 		if (byId.size !== checkpoints.length) throw new Error("跨会话检查点 ID 重复");
 		// 分库迁移只缩小能独立证明的清单。跨库的另一端不在本次交换内，原样保留本端，绝不借用外库补全。
@@ -171,7 +174,7 @@ function same(a: Entry, b?: Entry) {
 }
 
 export async function planHistory(root: string, source: string, name: string, workspace: string, refs: FileReferences, git: RunGit,
-	selected: boolean, pins: string[]) {
+	selected: boolean, pins: string[], legacyOnly = false) {
 	const directory = join(source, "stores", name), store = new Source({ storeRoot: source });
 	const ids = (await directoryNames(join(directory, "manifests"))).sort().map(file => {
 		if (!/^[a-f0-9]{64}\.json$/.test(file)) throw new Error("未知清单");
@@ -227,6 +230,9 @@ export async function planHistory(root: string, source: string, name: string, wo
 	}
 	for (const key of await directoryNames(join(directory, "roots"))) {
 		if (!databases.has(key) && key !== ".DS_Store") throw new Error("有未归属的 Git 根");
+	}
+	if (legacyOnly && ![...manifests].some(([id, m]) => m.coverage === "complete" && !keep.has(id))) {
+		throw new Error("没有需要迁移的完整快照");
 	}
 	for (const db of databases.values()) await readDatabase(db, git);
 

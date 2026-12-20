@@ -80,7 +80,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 		let replaying: DeferredPrompt | undefined;
 		let acceptedReplay: DeferredPrompt | undefined;
 		let activeCommands = new Set<symbol>();
-		let activeAction: "undo" | "redo" | "undo-checkpoint" | "storage" | undefined;
+		let activeAction: "undo" | "redo" | "checkpoint" | "storage" | undefined;
 		let storageTask: { abort: AbortController; result: Promise<string> } | undefined;
 		const stopStorage = async () => {
 			const task = storageTask;
@@ -231,7 +231,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				context.ui.notify("当前轮次没有可以补记的文件。", "info"); return;
 			}
 			const empty = preview.files.length === 0;
-			const usage = `/${undo ? "undo" : "undo-checkpoint"} ${preview.id} ${empty ? "none" : "all（可换成序号或 none）"}`;
+			const usage = `/${undo ? "undo" : "undo checkpoint"} ${preview.id} ${empty ? "none" : "all（可换成序号或 none）"}`;
 			let selection: string | undefined;
 			if (!args.trim()) {
 				const lines = preview.files.map((f, i) => `${i + 1}. ${f.status} ${quoteCheckpointPath(f.path)}`);
@@ -244,7 +244,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				if (!selection?.trim()) { context.ui.notify("已取消补点，文件和历史未变。", "info"); return; }
 			} else {
 				const [id, ...parts] = args.trim().split(/\s+/);
-				if (id !== preview.id || !parts.length) { context.ui.notify(`确认编号不匹配或缺少选择，请先运行 /undo-checkpoint。用法：${usage}`, "warning"); return; }
+				if (id !== preview.id || !parts.length) { context.ui.notify(`确认编号不匹配或缺少选择，请先运行 /undo checkpoint。用法：${usage}`, "warning"); return; }
 				selection = parts.join(" ");
 			}
 			const value = selection.trim();
@@ -275,7 +275,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				return;
 			}
 			if (activeAction === "storage") { context.ui.notify("存储维护中，请稍后重试", "warning"); return; }
-			if (activeAction === "undo-checkpoint") { context.ui.notify("正在确认补点，请稍后重试", "warning"); return; }
+			if (activeAction === "checkpoint") { context.ui.notify("正在确认补点，请稍后重试", "warning"); return; }
 			const commandToken = Symbol(action);
 			const commandSet = activeCommands;
 			// 只有当前执行命令能安装/清理导航上下文；busy 的第二个命令不得覆盖或清空它。
@@ -294,7 +294,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				if (ownsCommandContext && action === "undo" && result.code === "review_required" &&
 					commandGeneration === generation && runtime === active) {
 					active.reporter.endOperation();
-					activeAction = "undo-checkpoint";
+					activeAction = "checkpoint";
 					if (!await selectReview(partial ? "" : args, context, active, commandGeneration, true) ||
 						commandGeneration !== generation || runtime !== active) {
 						commandSet.delete(commandToken);
@@ -397,7 +397,20 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 
 		pi.registerCommand("undo", {
 			description: "Undo the last completed Agent run",
-			handler: async (args: string, context: ExtensionCommandContext) => runCommand("undo", context, args),
+			handler: async (args: string, context: ExtensionCommandContext) => {
+				const input = args.trim();
+				const command = input.split(/\s+/, 1)[0]!;
+				const rest = input.slice(command.length).trim();
+				switch (command) {
+					case "checkpoint": return checkpoint(rest, context);
+					case "tree": return conversationOnly(rest, context);
+					case "reclaim": return reclaim(rest, context);
+					case "cancel":
+						if (rest) { context.ui.notify("用法：/undo cancel", "warning"); return; }
+						return cancel(context);
+					default: return runCommand("undo", context, input);
+				}
+			},
 		});
 		pi.registerCommand("redo", {
 			description: "Redo the last undone Agent run",
@@ -407,29 +420,26 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			description: "Review files changed by an Agent run (latest, or /diff N)",
 			handler: async (args: string, context: ExtensionCommandContext) => runDiff(args, context),
 		});
-		pi.registerCommand("undo-checkpoint", {
-			description: "提前选择当前撤销点中待确认的文件",
-			handler: async (args: string, context: ExtensionCommandContext) => {
-				const active = runtime, commandGeneration = generation;
-				if (!active || initializing || activeCommands.size || !context.isIdle()) {
-					context.ui.notify("请在当前轮次和撤回操作结束后补记", "warning"); return;
-				}
-				if (active.controller.history().locked) {
-					context.ui.notify("恢复事务尚未完成，不能补点；请先运行 /undo-recover", "warning"); return;
-				}
+		const checkpoint = async (args: string, context: ExtensionCommandContext) => {
+			const active = runtime, commandGeneration = generation;
+			if (!active || initializing || activeCommands.size || !context.isIdle()) {
+				context.ui.notify("请在当前轮次和撤回操作结束后补记", "warning"); return;
+			}
+			if (active.controller.history().locked) {
+				context.ui.notify("恢复事务尚未完成，不能补点；请先运行 /undo-recover", "warning"); return;
+			}
 
-				const commandSet = activeCommands, token = Symbol("undo-checkpoint");
-				commandSet.add(token);
-				activeAction = "undo-checkpoint";
-				try {
-					await selectReview(args, context, active, commandGeneration, false);
-				} finally {
-					commandSet.delete(token);
-					if (commandSet === activeCommands) activeAction = undefined;
-					resumeDeferredPrompts(active, commandGeneration, active.controller.recoveryReason?.() ?? "history_paused");
-				}
-			},
-		});
+			const commandSet = activeCommands, token = Symbol("checkpoint");
+			commandSet.add(token);
+			activeAction = "checkpoint";
+			try {
+				await selectReview(args, context, active, commandGeneration, false);
+			} finally {
+				commandSet.delete(token);
+				if (commandSet === activeCommands) activeAction = undefined;
+				resumeDeferredPrompts(active, commandGeneration, active.controller.recoveryReason?.() ?? "history_paused");
+			}
+		};
 		const runStorage = async (action: StorageAction, context: ExtensionCommandContext, mode: StorageCommandMode = "objects", memory?: number, details?: boolean, confirmation?: string, exclude?: string) => {
 			const active = runtime;
 			if (!active?.storage || initializing || activeCommands.size || !context.isIdle() || active.controller.isCheckpointPending?.()) {
@@ -441,7 +451,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			activeAction = "storage";
 			const abort = new AbortController();
 			const currentGeneration = generation;
-			active.reporter.startOperation(action === "usage" ? "undo-storage" : "undo-gc");
+			active.reporter.startOperation("undo-compact");
 			active.reporter.setOperationPhase(action === "usage" ? "统计存储" : "检查存储");
 			try {
 				storageTask = { abort, result: active.storage(action, mode, abort.signal, memory, details, confirmation, exclude) };
@@ -460,26 +470,23 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				}
 			}
 		};
-		pi.registerCommand("undo-storage", {
-			description: "统计当前会话目录的存储，--all 汇总标准会话，--all --details 列出 Git 根库明细",
-			handler: async (args, context) => {
-				const flags = args.trim().split(/\s+/).filter(Boolean).sort().join(" ");
-				if (!["", "--all", "--all --details"].includes(flags)) {
-					context.ui.notify("用法 /undo-storage [--all [--details]]", "warning"); return;
-				}
-				await runStorage("usage", context, flags ? "usage-all" : "objects", undefined, flags.includes("--details"));
-			},
-		});
 		const storageModes = new Map<string, StorageCommandMode>([
-			["", "objects"], ["--compact", "compact"], ["--temp", "temp"], ["--dedup", "dedup"],
+			["", "history"], ["--gc", "objects"], ["--manifests", "compact"], ["--temp", "temp"], ["--dedup", "dedup"],
 			["--all --dedup", "dedup-all"], ["--all --optimize", "optimize-all"],
 			["--all --physical", "physical-all"], ["--all --cache", "cache-all"], ["--all --baseline", "baseline-all"],
 			["--all --delta", "delta-all"], ["--all --orphaned", "orphaned-all"], ["--all --slim", "slim-all"], ["--all --repack", "repack-all"], ["--all --deep --optimize", "deep-all"],
 		]);
-		pi.registerCommand("undo-gc", {
-			description: "清理孤立对象和缓存，--compact 压缩清单，--temp 清理 Git 临时文件，--dedup [--all] 去重，--physical --all [--exclude 关键词] 优化 Git 实际占用，--optimize --all [--deep] 优化全部会话，--slim --all 精简 Git 历史，--delta --all 预演历史增量迁移，--baseline --all 核对原文件并精简未变副本，--cache --all 回收预制恢复包，--orphaned --all 预演失效工作区回收，--repack --all 仅重打包，--dry-run 预演，--details 显示重打包明细",
+		pi.registerCommand("undo-compact", {
+			description: "预演旧会话压缩，确认后按文件迁移或无损重打包",
 			handler: async (args, context) => {
 				const argsList = args.trim().split(/\s+/).filter(Boolean);
+				if (argsList.includes("--usage")) {
+					const flags = argsList.sort().join(" ");
+					if (!["--usage", "--all --usage", "--all --details --usage"].includes(flags)) {
+						context.ui.notify("用法 /undo-compact --usage [--all [--details]]", "warning"); return;
+					}
+					return runStorage("usage", context, flags === "--usage" ? "objects" : "usage-all", undefined, argsList.includes("--details"));
+				}
 				const skip = argsList.indexOf("--exclude");
 				const exclude = skip < 0 ? undefined : argsList.splice(skip, 2)[1] ?? "";
 				const confirm = argsList.indexOf("--confirm");
@@ -492,59 +499,51 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				const details = flags.delete("--details");
 				const mode = storageModes.get([...flags].sort().join(" "));
 				const repack = mode === "physical-all" || mode === "deep-all" || mode === "repack-all" || mode === "slim-all" || mode === "baseline-all" || mode === "delta-all";
-				const guarded = mode === "orphaned-all" || mode === "delta-all";
+				const guarded = mode === "history" || mode === "orphaned-all" || mode === "delta-all";
+				const token = mode === "history" ? /^[a-f0-9]{24}$/ : /^[a-f0-9]{16}$/;
 				if (!mode || flags.size + Number(preview) + Number(details) !== argsList.length || (details && !repack && mode !== "cache-all") ||
 					(exclude !== undefined && (mode !== "physical-all" || !/^[^\s\p{C}/\\-][^\s\p{C}/\\]{0,127}$/u.test(exclude))) ||
-					(confirmation !== undefined && (!guarded || preview || !/^[a-f0-9]{16}$/.test(confirmation))) ||
+					(confirmation !== undefined && (!guarded || preview || !token.test(confirmation))) ||
 					(memory !== undefined && (!repack || !/^[1-9]\d*$/.test(value!) || memory < 128 || memory > 4096))) {
-					context.ui.notify("用法 /undo-gc [--compact | --temp | --dedup [--all] | --physical --all [--exclude 关键词] | --optimize --all [--deep] | --repack --all | --slim --all | --baseline --all | --delta --all [--confirm 确认码] | --cache --all | --orphaned --all [--confirm 确认码]] [--dry-run]；物理优化、深度优化、精简或重打包可加 --details 和 --memory 128～4096，缓存可加 --details", "warning"); return;
+					context.ui.notify("用法 /undo-compact [--dry-run | --confirm 确认码]，默认只预演。", "warning"); return;
 				}
 				await runStorage(preview || (guarded && !confirmation) ? "preview" : "collect", context, mode, memory, details, confirmation, exclude);
 			},
 		});
-		pi.registerCommand("undo-reclaim", {
-			description: "收回已关闭的子工作区：/undo-reclaim <相对目录>",
-			handler: async (args: string, context: ExtensionCommandContext) => {
-				const active = runtime, path = args.trim();
-				if (!path) { context.ui.notify("用法：/undo-reclaim <子工作区相对目录>", "info"); return; }
-				if (!active?.reclaim || initializing || activeCommands.size || !context.isIdle()) {
-					context.ui.notify("请在当前操作完成后再收回子工作区。", "warning"); return;
-				}
-				try {
-					await active.reclaim(path);
-					if (runtime === active) context.ui.notify(`已收回 ${quoteCheckpointPath(path)}，未修改文件或历史。`, "info");
-				} catch (error) {
-					context.ui.notify(`未收回子工作区：${error instanceof WorkspaceLockError && error.code === "lock_timeout" ? "busy " : ""}${sanitizeDisplayText(errorMessage(error), 120)}`, "warning");
-				}
-			},
-		});
-		pi.registerCommand("undo-tree", {
-			description: "仅切换对话，保留当前文件：/undo-tree <节点 ID>",
-			handler: async (args: string, context: ExtensionCommandContext) => {
-				const target = args.trim();
-				if (!target || !context.sessionManager.getEntry(target)) {
-					context.ui.notify("请输入当前会话的节点 ID：/undo-tree <节点 ID>", "warning"); return;
-				}
-				if (!runtime || initializing || conversationTarget || activeCommands.size || !context.isIdle()) {
-					context.ui.notify("请在当前操作完成后再切换对话。", "warning"); return;
-				}
-				conversationTarget = target;
-				try { await context.navigateTree(target, { summarize: false }); }
-				finally { conversationTarget = undefined; }
-			},
-		});
-		pi.registerCommand("undo-cancel", {
-			description: "安全停止正在执行的撤回、重做或存储维护",
-			handler: async (_args: string, context: ExtensionCommandContext) => {
-				if (storageTask) {
-					storageTask.abort.abort();
-					context.ui.notify("已请求停止存储操作，正在等待当前步骤结束", "info");
-					return;
-				}
-				const requested = runtime?.controller.cancelOperation?.() ?? false;
-				context.ui.notify(requested ? "已请求停止，正在等待写入结束并恢复一致状态" : "当前没有可取消的撤回操作", "info");
-			},
-		});
+		const reclaim = async (args: string, context: ExtensionCommandContext) => {
+			const active = runtime, path = args.trim();
+			if (!path) { context.ui.notify("用法：/undo reclaim <子工作区相对目录>", "info"); return; }
+			if (!active?.reclaim || initializing || activeCommands.size || !context.isIdle()) {
+				context.ui.notify("请在当前操作完成后再收回子工作区。", "warning"); return;
+			}
+			try {
+				await active.reclaim(path);
+				if (runtime === active) context.ui.notify(`已收回 ${quoteCheckpointPath(path)}，未修改文件或历史。`, "info");
+			} catch (error) {
+				context.ui.notify(`未收回子工作区：${error instanceof WorkspaceLockError && error.code === "lock_timeout" ? "busy " : ""}${sanitizeDisplayText(errorMessage(error), 120)}`, "warning");
+			}
+		};
+		const conversationOnly = async (args: string, context: ExtensionCommandContext) => {
+			const target = args.trim();
+			if (!target || !context.sessionManager.getEntry(target)) {
+				context.ui.notify("请输入当前会话的节点 ID：/undo tree <节点 ID>", "warning"); return;
+			}
+			if (!runtime || initializing || conversationTarget || activeCommands.size || !context.isIdle()) {
+				context.ui.notify("请在当前操作完成后再切换对话。", "warning"); return;
+			}
+			conversationTarget = target;
+			try { await context.navigateTree(target, { summarize: false }); }
+			finally { conversationTarget = undefined; }
+		};
+		const cancel = async (context: ExtensionCommandContext) => {
+			if (storageTask) {
+				storageTask.abort.abort();
+				context.ui.notify("已请求停止存储操作，正在等待当前步骤结束", "info");
+				return;
+			}
+			const requested = runtime?.controller.cancelOperation?.() ?? false;
+			context.ui.notify(requested ? "已请求停止，正在等待写入结束并恢复一致状态" : "当前没有可取消的撤回操作", "info");
+		};
 		pi.registerCommand("undo-recover", {
 			description: "Re-run pi-undo recovery and refresh undo history",
 			handler: async (_args: string, context: ExtensionCommandContext) => {
@@ -752,7 +751,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 					if (accepted && !event.signal?.aborted && runtime === active) {
 						result = await active.controller.beforeTree({ ...request, sessionOnly: true });
 					}
-				} else context.ui.notify(`无法同步恢复文件。仅切换对话并保留现场：/undo-tree ${sanitizeDisplayText(targetLeafId, 100)}`, "warning");
+				} else context.ui.notify(`无法同步恢复文件。仅切换对话并保留现场：/undo tree ${sanitizeDisplayText(targetLeafId, 100)}`, "warning");
 			}
 			if (result !== undefined || event.signal?.aborted || runtime !== active) {
 				if (result?.busy && !event.signal?.aborted) context.ui.notify(`busy：${result.busy}，未切换对话。`, "warning");

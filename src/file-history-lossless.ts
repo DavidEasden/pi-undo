@@ -5,15 +5,15 @@ import { copyFile, cp, mkdtemp, readFile, rm, statfs, unlink } from "node:fs/pro
 import { basename, dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 
-import { fsyncDirectory, fsyncFile } from "../src/atomic-fs.ts";
-import { canonicalJson, checksum } from "../src/encoding.ts";
-import { inventory, LARGE_BLOB, loosePath, MiB, OID, packBase, stamp, type RunGit, type Source } from "../src/git-object-analysis.ts";
-import { verifier } from "../src/git-repack.ts";
-import { buildDelta, gitHelper, MAX_VERSIONS, supportsMany, unshared } from "../src/native-git-delta.ts";
-import type { ManifestId } from "../src/model.ts";
-import { treeObjectClosure } from "../src/path-snapshot.ts";
-import { inactiveRootClosure, readPin, rootStoreId } from "../src/snapshot-store.ts";
-import { directoryNames, regularFile } from "../src/storage-maintenance.ts";
+import { fsyncDirectory, fsyncFile } from "./atomic-fs.ts";
+import { canonicalJson, checksum } from "./encoding.ts";
+import { inventory, LARGE_BLOB, loosePath, MiB, OID, packBase, stamp, type RunGit, type Source } from "./git-object-analysis.ts";
+import { verifier } from "./git-repack.ts";
+import { buildDelta, gitHelper, MAX_VERSIONS, supportsMany, unshared } from "./native-git-delta.ts";
+import type { ManifestId } from "./model.ts";
+import { treeObjectClosure } from "./path-snapshot.ts";
+import { inactiveRootClosure, readPin, rootStoreId } from "./snapshot-store.ts";
+import { directoryNames, regularFile } from "./storage-maintenance.ts";
 import { fileDigest, packObjects } from "./file-history-store.ts";
 
 interface Batch { objects: string; sources: Source[]; large: boolean }

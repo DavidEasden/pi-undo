@@ -19,7 +19,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	};
 });
 
-import { recoveryBinding } from "../scripts/file-history-recovery.ts";
+import { recoveryBinding } from "../src/file-history-recovery.ts";
 import { createPiUndoExtension } from "../extensions/pi-undo.ts";
 import * as atomicFs from "../src/atomic-fs.ts";
 import { createDurablePack } from "../src/durable-pack.ts";

@@ -162,7 +162,7 @@ it("重新打开子会话时祖先登记也受命令预算约束，超时不移�
 		await write(child, "B", "子");
 		const file = child.session.sessionFile!;
 		await t.close(child);
-		await parent.session.prompt("/undo-reclaim sub");
+		await parent.session.prompt("/undo reclaim sub");
 		child = await t.open(t.sub, file);
 		const lock = new WorkspaceLock({ lockRoot: join(t.agentDir, "pi-undo-workspaces-v1", "locks") });
 		const held = await lock.acquire(t.workspace.normalize("NFC").toUpperCase().normalize("NFC"));
@@ -242,11 +242,11 @@ it("补记和显式恢复争用时返回 busy，不放行缺少保护的写入�
 		const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
 		const global = await owner.acquireToolFence(undefined, ["A"]);
 		try {
-			await h.session.prompt("/undo-checkpoint " + preview.id + " all");
+			await h.session.prompt("/undo checkpoint " + preview.id + " all");
 			expect(h.notices.at(-1)?.text).toMatch(/busy.*工具写入锁/);
 			expect(h.runtime().controller.manualPreview!()?.id).toBe(preview.id);
 		} finally { await global.release(); }
-		await h.session.prompt("/undo-checkpoint " + preview.id + " all");
+		await h.session.prompt("/undo checkpoint " + preview.id + " all");
 		expect(paths(h)).toEqual(["A"]);
 		const held = await new WorkspaceLock().acquire(t.workspace);
 		try {
@@ -941,7 +941,7 @@ it.each(["同根", "父先", "子先", "子先跨界"])("%s 的两个真实 Bash
 		}
 		for (const h of [a, b]) {
 			expect(h.runtime().controller.manualPreview!()).toBeUndefined();
-			expect(h.notices.some((n) => /待确认|undo-checkpoint|等待写入锁/.test(n.text))).toBe(false);
+			expect(h.notices.some((n) => /待确认|undo checkpoint|等待写入锁/.test(n.text))).toBe(false);
 			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok files:1");
 			if (h === a) expect(await t.disk(onDisk)).toBe("乙");
 		}
@@ -1106,7 +1106,7 @@ it.each(["普通", "嵌套"])("%s Bash 交错追加，撤销前一段保留后�
 		await writeFile(done, "结束"); await active;
 		for (const h of [a, b]) {
 			expect(paths(h)).toEqual(["A"]);
-			expect(h.notices.some((n) => /待确认|undo-checkpoint/.test(n.text))).toBe(false);
+			expect(h.notices.some((n) => /待确认|undo checkpoint/.test(n.text))).toBe(false);
 		}
 		await a.session.prompt("/undo"); expect(await t.disk("A"), JSON.stringify(a.notices)).toBe("初始\n乙\n");
 		const file = a.session.sessionFile!; await t.close(a);

@@ -104,7 +104,7 @@ export async function maintainSessions(mode: GlobalStorageMode, sessionsRoot: st
 		const code = checksum(canonicalJson([...approvals].sort())).slice(0, 16);
 		if (execute && confirmation === code) return scan(true);
 		return (execute && confirmation ? "确认码不匹配，未执行迁移。\n" : "") + report +
-			"\n备份会话并关闭相关窗口后执行：/undo-gc --delta --all --confirm " + code +
+			"\n备份会话并关闭相关窗口后执行：/undo-compact --delta --all --confirm " + code +
 			(memory === 512 ? "" : " --memory " + memory);
 	});
 	const run = () => scanSessions(mode, sessionsRoot, execute, ready, onStore, memory, details, registry, exclude);

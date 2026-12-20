@@ -59,7 +59,7 @@ it("全局命令默认预演，确认后只删除子代理的失效库，保留�
 	try {
 		setUpRun(h.faux, "main.txt", "保留", "完成");
 		await h.session.prompt("主目录写入");
-		const run = async (flags: string) => { await h.session.prompt("/undo-gc " + flags); return h.notices.at(-1)!.text; };
+		const run = async (flags: string) => { await h.session.prompt("/undo-compact " + flags); return h.notices.at(-1)!.text; };
 		for (const flags of ["--orphaned", "--orphaned --all --memory 128", "--orphaned --all --confirm",
 			"--orphaned --all --dry-run --confirm 0000000000000000", "--all --confirm 0000000000000000", "--orphaned --all --optimize"]) {
 			expect(await run(flags)).toContain("用法");

@@ -131,8 +131,8 @@ describe("真实 Pi SDK", () => {
 				{ stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
 			await h.session.prompt("第二轮");
 			expect((await h.session.navigateTree(target, { summarize: false })).cancelled).toBe(true);
-			expect(h.notices.at(-1)?.text).toContain("/undo-tree");
-			await h.session.prompt("/undo-tree " + target);
+			expect(h.notices.at(-1)?.text).toContain("/undo tree");
+			await h.session.prompt("/undo tree " + target);
 			expect(h.runtime().controller.history()).toEqual({ undoCount: 0, redoCount: 0, locked: false });
 			expect(await readValue(temp.workspace)).toBe("第二轮");
 			const file = h.session.sessionFile!; await closeHarness(h, temp.sessionDir);
@@ -269,7 +269,7 @@ describe("真实 Pi SDK", () => {
 			});
 			expect(current.runtime().controller.recoveryReason?.()).toBe("session_identity_mismatch");
 			const currentId = current.session.sessionId;
-			await current.session.prompt("/undo-gc");
+			await current.session.prompt("/undo-compact --gc");
 			expect(current.notices.at(-1)?.text).toContain("请先完成恢复事务");
 			await current.session.prompt("/undo-recover");
 			expect(current.runtime().controller.history().locked).toBe(false);

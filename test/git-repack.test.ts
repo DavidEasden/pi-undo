@@ -187,42 +187,42 @@ it("全局命令只接受明确组合；预演不发布，普通深度打包保�
 			"--delta", "--delta --all --slim", "--delta --all --cache", "--delta --all --confirm", "--delta --all --memory 127",
 			"--delta --all --dry-run --confirm 0000000000000000", "--baseline --all --slim", "--slim", "--slim --all --deep", "--slim --all --optimize", "--repack", "--deep --all", "--optimize --deep", "--all --repack --deep", "--optimize --all --memory 512",
 			"--repack --all --memory", "--repack --all --memory 16", "--all --repack --memory 4097", "--all --repack --memory 512 --memory 128"]) {
-			expect(await run("/undo-gc " + flags)).toContain("用法");
+			expect(await run("/undo-compact " + flags)).toContain("用法");
 		}
-		for (const args of ["/undo-storage --details", "/undo-gc --details", "/undo-gc --optimize --all --details",
-			"/undo-gc --repack --all --details --details"]) expect(await run(args)).toContain("用法");
-		const physical = await run("/undo-gc --exclude History --all --physical --dry-run --details --memory 128");
+		for (const args of ["/undo-compact --usage --details", "/undo-compact --details", "/undo-compact --optimize --all --details",
+			"/undo-compact --repack --all --details --details"]) expect(await run(args)).toContain("用法");
+		const physical = await run("/undo-compact --exclude History --all --physical --dry-run --details --memory 128");
 		expect(physical).toContain("全局 Git 物理优化预演");
 		expect(physical).toContain("排除关键词 History");
 		expect(physical).not.toContain("--history--");
-		expect(await run("/undo-gc --cache --all --dry-run --details")).toContain("全局恢复缓存清理预演");
-		expect(await run("/undo-gc --all --baseline --dry-run --memory 128")).toContain("全局 Git 未变副本精简预演");
-		expect(await run("/undo-gc --all --delta --details --memory 128")).toContain("全局 Git 历史增量迁移预演");
-		const slim = await run("/undo-gc --memory 128 --all --slim --dry-run --details");
+		expect(await run("/undo-compact --cache --all --dry-run --details")).toContain("全局恢复缓存清理预演");
+		expect(await run("/undo-compact --all --baseline --dry-run --memory 128")).toContain("全局 Git 未变副本精简预演");
+		expect(await run("/undo-compact --all --delta --details --memory 128")).toContain("全局 Git 历史增量迁移预演");
+		const slim = await run("/undo-compact --memory 128 --all --slim --dry-run --details");
 		expect(slim).toContain("全局 Git 精简预演");
 		expect(slim).toContain("--history-- / ");
 		expect(slim).toContain("预计逻辑净减少");
 		expect(f.list()).toEqual(before);
-		const usage = await run("/undo-storage --all --details");
+		const usage = await run("/undo-compact --usage --all --details");
 		expect(usage).toContain("--history-- / ");
 		expect(usage).not.toContain(f.root);
 		expect(usage).toContain("包 2 个");
 		expect(usage).not.toContain("共享 0 个对象");
 		expect(usage).toContain("已用差量的对象 0 个");
 		if (!await canPack()) return;
-		const preview = await run("/undo-gc --memory 512 --all --repack --dry-run --details");
+		const preview = await run("/undo-compact --memory 512 --all --repack --dry-run --details");
 		expect(preview).toContain("预计可重打包 1 批");
 		expect(preview).toContain("→ 预计");
 		expect(preview).toContain("预计节省");
 		expect(await readdir(f.pack)).toEqual(initial);
-		const report = await run("/undo-gc --all --optimize --deep --details");
+		const report = await run("/undo-compact --all --optimize --deep --details");
 		expect(report).toContain("已重打包 1 批");
 		expect(report).toMatch(/--history-- .* → .*，节省/);
 		expect(f.list()).toEqual(before);
 		expect(f.cmd(["cat-file", "blob", orphan])).toBe("不在历史树中");
 		expect((await readdir(f.pack)).filter((v) => v.endsWith(".pack"))).toHaveLength(1);
-		expect(await run("/undo-gc --repack --all")).toContain("已重打包 0 批");
-		expect(await run("/undo-storage --all")).toContain("已用差量的对象 1 个");
+		expect(await run("/undo-compact --repack --all")).toContain("已重打包 0 批");
+		expect(await run("/undo-compact --usage --all")).toContain("已用差量的对象 1 个");
 		for (const m of [f.a, f.b]) await f.fresh().assertComplete(m.manifestId);
 	} finally { await closeHarness(h, session); }
 });

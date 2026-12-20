@@ -77,11 +77,11 @@ describe.each(["git", "files"])("父子独立 Pi 会话 / %s", (backend) => {
 		try {
 			setUpRun(child.faux, "B.txt", "子修改", "完成"); await child.session.prompt("子修改");
 			await closeHarness(child, t.otherSessions);
-			await parent.session.prompt("/undo-reclaim sub");
+			await parent.session.prompt("/undo reclaim sub");
 			expect(parent.notices.at(-1)?.text).toContain("仍在使用");
 			await closeHarness(second, t.otherSessions);
-			await parent.session.prompt("/undo-reclaim ../sub"); expect(parent.notices.at(-1)?.text).toContain("未收回");
-			await parent.session.prompt("/undo-reclaim sub"); expect(parent.notices.at(-1)?.text).toContain("已收回");
+			await parent.session.prompt("/undo reclaim ../sub"); expect(parent.notices.at(-1)?.text).toContain("未收回");
+			await parent.session.prompt("/undo reclaim sub"); expect(parent.notices.at(-1)?.text).toContain("已收回");
 			expect(await t.contents()).toEqual(["a0", "子修改"]);
 			setUpRun(parent.faux, "sub/B.txt", "父修改", "完成"); await parent.session.prompt("父修改");
 			expect(parent.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["sub/B.txt"]);

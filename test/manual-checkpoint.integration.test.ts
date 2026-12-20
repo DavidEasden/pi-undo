@@ -35,8 +35,8 @@ async function shell(h: SdkHarness, command: string) {
 	await h.session.prompt("导出报告");
 }
 async function preview(h: SdkHarness) {
-	await h.session.prompt("/undo-checkpoint");
-	const id = /确认方式：\/undo-checkpoint (\S+)/.exec(h.notices.at(-1)?.text ?? "")?.[1];
+	await h.session.prompt("/undo checkpoint");
+	const id = /确认方式：\/undo checkpoint (\S+)/.exec(h.notices.at(-1)?.text ?? "")?.[1];
 	expect(id, h.notices.at(-1)?.text).toBeTruthy();
 	const p = h.runtime().controller.manualPreview!()!;
 	expect(p.id).toBe(id); return p;
@@ -69,15 +69,15 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 			let h = await t.open();
 			await write(h, "报告.docx", "初稿"); await write(h, "删除.txt", "待删");
 			await shell(h, "printf '定稿' > 报告.docx && printf '导出' > 报告.pdf && printf '锁' > '~$报告.docx' && rm 删除.txt");
-			expect(h.notices.at(-1)?.text).toContain("/undo-checkpoint");
+			expect(h.notices.at(-1)?.text).toContain("/undo checkpoint");
 			const leaf = h.session.sessionManager.getLeafId(), p = await preview(h);
 			expect(p.files).toEqual([{ path: "~$报告.docx", status: "新增" }, { path: "删除.txt", status: "删除" },
 				{ path: "报告.docx", status: "修改" }, { path: "报告.pdf", status: "新增" }]);
 			for (const args of ["过期 all", `${p.id} 0`, `${p.id} 1,1`]) {
-				await h.session.prompt("/undo-checkpoint " + args);
+				await h.session.prompt("/undo checkpoint " + args);
 				expect(h.runtime().controller.manualPreview!()?.id).toBe(p.id); expect(h.session.sessionManager.getLeafId()).toBe(leaf);
 			}
-			await h.session.prompt(`/undo-checkpoint ${p.id} 4,2,3`);
+			await h.session.prompt(`/undo checkpoint ${p.id} 4,2,3`);
 			expect(h.notices.at(-1)?.text).toContain("已为本轮补记 3 个文件");
 			expect(await t.disk("报告.docx")).toBe("定稿"); expect(await t.disk("~$报告.docx")).toBe("锁");
 			h = await t.reopen(h);
@@ -105,9 +105,9 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 			const h = await t.open(); await shell(h, "printf 1 > A && printf 2 > B");
 			const p = await preview(h), other = await t.open();
 			await write(other, "B", "其他版本"); await write(other, "B", "2");
-			await h.session.prompt(`/undo-checkpoint ${p.id} all`); expect(h.notices.at(-1)?.text).toContain("write_conflict");
+			await h.session.prompt(`/undo checkpoint ${p.id} all`); expect(h.notices.at(-1)?.text).toContain("write_conflict");
 			expect(h.runtime().controller.manualPreview!()?.id).toBe(p.id);
-			await h.session.prompt(`/undo-checkpoint ${p.id} 1`); expect(h.runtime().controller.history().undoCount).toBe(1);
+			await h.session.prompt(`/undo checkpoint ${p.id} 1`); expect(h.runtime().controller.history().undoCount).toBe(1);
 			await writeFile(join(t.workspace, "A"), "手改"); await h.session.prompt("/undo");
 			expect(h.notices.at(-1)?.text).toContain("write_conflict"); expect(await t.disk("A")).toBe("手改"); expect(await t.disk("B")).toBe("2");
 		} finally { await t.dispose(); }
@@ -124,7 +124,7 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 				fauxAssistantMessage(fauxToolCall("bash", { command: "printf '脚本' > B" }), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
 			await h.session.prompt("混合写入"); const p = await preview(h); expect(p.files.map((f) => f.path)).toEqual(["B"]);
 			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["A"]);
-			await h.session.prompt(`/undo-checkpoint ${p.id} all`);
+			await h.session.prompt(`/undo checkpoint ${p.id} all`);
 			await write(h, "B", "下一轮"); h = await t.reopen(h); expect(h.runtime().controller.history().undoCount).toBe(2);
 			await h.session.prompt("/undo"); expect(await t.disk("B")).toBe("脚本");
 			await h.session.prompt("/undo"); await expect(t.disk("A")).rejects.toMatchObject({ code: "ENOENT" });
@@ -147,7 +147,7 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 				fauxAssistantMessage(fauxToolCall("bash", { command }), { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
 			await h.session.prompt("两批生成"); const p = await preview(h);
 			expect(p.files.map((f) => f.path)).toEqual(between === "无插写" ? ["A", "B"] : ["B"]);
-			await h.session.prompt(`/undo-checkpoint ${p.id} all`); await h.session.prompt("/undo");
+			await h.session.prompt(`/undo checkpoint ${p.id} all`); await h.session.prompt("/undo");
 			if (between === "无插写") await expect(t.disk("A")).rejects.toMatchObject({ code: "ENOENT" });
 			else expect(await t.disk("A")).toBe("2");
 		} finally { await t.dispose(); }
@@ -193,10 +193,10 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 			vi.spyOn(FileVersions.prototype, "advance").mockImplementationOnce(async function (this: FileVersions, versions) {
 				await advance.call(this, versions.slice(0, 1)); throw new Error("模拟分片发布失败");
 			});
-			await h.session.prompt(`/undo-checkpoint ${p.id} all`);
+			await h.session.prompt(`/undo checkpoint ${p.id} all`);
 			expect(h.notices.at(-1)?.text).toContain("capture_failed"); expect(h.session.sessionManager.getLeafId()).toBe(leaf);
 			expect(h.runtime().controller.manualPreview!()?.id).toBe(p.id);
-			await h.session.prompt(`/undo-checkpoint ${p.id} all`); expect(h.runtime().controller.listCheckpoints()).toHaveLength(1);
+			await h.session.prompt(`/undo checkpoint ${p.id} all`); expect(h.runtime().controller.listCheckpoints()).toHaveLength(1);
 			await h.session.prompt("/undo"); await expect(t.disk("A")).rejects.toMatchObject({ code: "ENOENT" });
 			await expect(t.disk("B")).rejects.toMatchObject({ code: "ENOENT" });
 		} finally { await t.dispose(); }
@@ -208,7 +208,7 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 			let h = await t.open(); await write(h, "旧文件", "保留");
 			const old = h.runtime().controller.listCheckpoints()[0]!;
 			await shell(h, "printf 1 > A && printf 2 > B");
-			const p = await preview(h); await h.session.prompt(`/undo-checkpoint ${p.id} 1`); h = await t.reopen(h);
+			const p = await preview(h); await h.session.prompt(`/undo checkpoint ${p.id} 1`); h = await t.reopen(h);
 			const cp = h.runtime().controller.listCheckpoints().at(-1)!;
 			expect((await h.session.navigateTree(old.userEntryId, { summarize: false })).cancelled).toBe(false);
 			await expect(t.disk("旧文件")).rejects.toMatchObject({ code: "ENOENT" });
@@ -223,7 +223,7 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 		const t = await setup(backend);
 		try {
 			let h = await t.open(); await write(h, "A", "原值");
-			await h.session.prompt("/undo-checkpoint"); expect(h.notices.at(-1)?.text).toContain("没有可以补记");
+			await h.session.prompt("/undo checkpoint"); expect(h.notices.at(-1)?.text).toContain("没有可以补记");
 			await shell(h, "printf 1 > B"); const p = await preview(h); await write(h, "C", "新");
 			await h.session.prompt(`/undo ${p.id} all`); expect(h.notices.at(-1)?.text).toContain("没有可以补记");
 			h = await t.reopen(h);
@@ -269,7 +269,7 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 		try {
 			let h = await t.open(); await write(h, "旧文件", "旧");
 			await shell(h, "printf 1 > A"); const p = await preview(h);
-			await h.session.prompt(`/undo-checkpoint ${p.id} all`);
+			await h.session.prompt(`/undo checkpoint ${p.id} all`);
 			const file = h.session.sessionFile!; await t.close(h);
 			const entries = (await readFile(file, "utf8")).trimEnd().split("\n").map((s) => JSON.parse(s));
 			const decision = entries.find((e) => e.customType === "pi-undo:review");
@@ -288,8 +288,8 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 			const h = await t.open();
 			h.faux.setResponses([fauxAssistantMessage(fauxToolCall("bash", { command: "printf 1 > A" }), { stopReason: "toolUse" }),
 				fauxAssistantMessage(fauxToolCall("write", { path: "X", content: "新" }), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
-			await h.session.prompt("写入"); expect(h.notices.at(-1)?.text).not.toContain("/undo-checkpoint");
-			await h.session.prompt("/undo-checkpoint"); expect(h.notices.at(-1)?.text).toContain("没有可以补记");
+			await h.session.prompt("写入"); expect(h.notices.at(-1)?.text).not.toContain("/undo checkpoint");
+			await h.session.prompt("/undo checkpoint"); expect(h.notices.at(-1)?.text).toContain("没有可以补记");
 			expect(h.runtime().controller.isHistoryPaused!()).toBe(true); expect(await t.disk("Y")).toBe("新");
 		} finally { await t.dispose(); }
 	});
@@ -302,7 +302,7 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 			const child = await t.open(undefined, sub); await write(child, "C", "子写");
 			const h = await t.open(); await shell(h, "printf 1 > linked && printf 2 > sub/C && printf 3 > ignored && printf 4 > A");
 			const p = await preview(h); expect(p.files.map((f) => f.path)).toEqual(["A"]);
-			await h.session.prompt(`/undo-checkpoint ${p.id} all`); await h.session.prompt("/undo");
+			await h.session.prompt(`/undo checkpoint ${p.id} all`); await h.session.prompt("/undo");
 			expect(await t.disk("alias")).toBe("1"); expect(await t.disk("sub/C")).toBe("2"); expect(await t.disk("ignored")).toBe("3");
 		} finally { await t.dispose(); }
 	});
@@ -776,7 +776,7 @@ describe.each(["files", "git"])("Bash 默认静默结算 / %s", (backend) => {
 			expect(cp.changedPaths).toEqual(["旧", "要删除", ...generated].sort());
 			expect(cp.review).toBeUndefined();
 			expect(JSON.stringify(cp)).not.toMatch(/内容|printf/);
-			expect(h.notices.some((n) => /待确认|undo-checkpoint/.test(n.text))).toBe(false);
+			expect(h.notices.some((n) => /待确认|undo checkpoint/.test(n.text))).toBe(false);
 			h = await t.reopen(h);
 			await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok files:9");
 			expect(await t.disk("旧")).toBe("之前"); expect(await t.disk("要删除")).toBe("保留");
@@ -798,7 +798,7 @@ describe.each(["files", "git"])("Bash 默认静默结算 / %s", (backend) => {
 				fauxToolCall("bash", { command: "p=B; printf '脚本' > \"$p\"" })].map((c) =>
 				fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
 			await h.session.prompt("整理");
-			expect(h.notices.some((n) => /待确认|undo-checkpoint/.test(n.text))).toBe(false);
+			expect(h.notices.some((n) => /待确认|undo checkpoint/.test(n.text))).toBe(false);
 			h = await t.reopen(h);
 			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["A", "B"]);
 			expect(h.runtime().controller.manualPreview!()).toBeUndefined();
@@ -845,7 +845,7 @@ it.each(["files", "git"])("TUI / %s 动态脚本生成九个文件，自动确�
 		await shell(h, 'for i in 1 2 3 4 5 6 7 8 9; do printf x > "$i"; done');
 		await vi.waitFor(() => expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toHaveLength(9), { timeout: 5000 });
 		expect(h.runtime().controller.manualPreview!()).toBeUndefined();
-		expect(h.notices.some((n) => /待确认|undo-checkpoint/.test(n.text))).toBe(false);
+		expect(h.notices.some((n) => /待确认|undo checkpoint/.test(n.text))).toBe(false);
 		await h.session.prompt("/undo");
 		expect(h.notices.at(-1)?.text).toContain("ok files:9"); expect(input).not.toHaveBeenCalled();
 		for (let i = 1; i <= 9; i++) await expect(t.disk(String(i))).rejects.toMatchObject({ code: "ENOENT" });
@@ -871,7 +871,7 @@ it("没有逐文件回执的自定义生成器不自动认领目录，确认后�
 		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual([]);
 		const pending = h.runtime().controller.manualPreview!()!;
 		expect(pending.files.map((f) => f.path)).toEqual(files);
-		await h.session.prompt(`/undo-checkpoint ${pending.id} all`);
+		await h.session.prompt(`/undo checkpoint ${pending.id} all`);
 		expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(files);
 		expect(h.runtime().controller.manualPreview!()).toBeUndefined();
 		const next = await t.reopen(h);

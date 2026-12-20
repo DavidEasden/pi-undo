@@ -119,7 +119,7 @@ export function operationProcessOptions(defaultTimeoutMs = 120_000): OperationPr
 export interface OperationScopeOptions {
 	/** 不传表示没有 deadline（只受 signal 控制）。 */
 	readonly timeoutMs?: number;
-	/** 上层取消（例如 /undo-cancel 或父作用域）会传播到本作用域。 */
+	/** 上层取消（例如 /undo cancel 或父作用域）会传播到本作用域。 */
 	readonly signal?: AbortSignal;
 	readonly onProgress?: (phase: string) => void;
 	readonly onProcess?: (diagnostic: ProcessDiagnostic) => void;

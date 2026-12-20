@@ -75,23 +75,23 @@ it("一次命令覆盖同一配置的两个后端和多个会话目录；普通�
 		await h.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("旧值");
 		const share = mockSharing();
-		for (const args of ["--all", "--all --dry-run", "--temp --all", "--compact --all", "--dedup --all --all", "--all --dedup --invalid",
+		for (const args of ["--all", "--all --dry-run", "--temp --all", "--manifests --all", "--dedup --all --all", "--all --dedup --invalid",
 			"--optimize", "--optimize --dry-run", "--all --optimize --temp", "--optimize --all --dedup", "--optimize --all --all",
 			"--optimize --all --optimize", "--optimize --all --dry-run --dry-run", "--optimize --all --invalid"]) {
-			await h.session.prompt("/undo-gc " + args);
+			await h.session.prompt("/undo-compact " + args);
 			expect(h.notices.at(-1)?.text).toContain("用法");
 		}
 		expect(share).not.toHaveBeenCalled();
-		await h.session.prompt("/undo-gc --dedup --dry-run");
+		await h.session.prompt("/undo-compact --dedup --dry-run");
 		const local = join(session, ".pi-undo", "stores");
 		expect(share.mock.calls.map(([root]) => root)).toEqual([local]);
 		share.mockClear();
-		await h.session.prompt("/undo-gc --dry-run --all --dedup");
+		await h.session.prompt("/undo-compact --dry-run --all --dedup");
 		expect(h.notices.at(-1)?.text).toContain("全局预演 · 3 个会话目录 · 已检查 4/4 个快照库 · 预计可共享 4 个对象，逻辑大小 4.0 KiB");
 		expect(share.mock.calls.map(([root, , apply]) => [root, apply])).toEqual([local, b.stores, a.stores, c.stores].map((p) => [p, false]));
 		share.mockClear();
 		await writeFile(join(c.dir, "pins", c.manifest.manifestId + ".json"), "{}");
-		await h.session.prompt("/undo-gc --dedup --all");
+		await h.session.prompt("/undo-compact --dedup --all");
 		expect(h.notices.at(-1)?.text).toContain("已检查 3/4 个快照库 · 已共享 3 个对象");
 		expect(share.mock.calls.map(([root, , apply]) => [root, apply])).toEqual([local, b.stores, a.stores].map((p) => [p, true]));
 		await h.session.prompt("/redo");

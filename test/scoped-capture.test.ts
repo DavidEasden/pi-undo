@@ -57,7 +57,7 @@ it.for(["git", "files"])("%s 连续扩展写入范围，保留首个版本；重
 		const { manifestId, ...bad } = { ...before, scopePaths: ["未捕获"] };
 		expect(() => assertManifest({ ...bad, manifestId: checksum(canonicalJson(bad)) })).toThrow();
 		await h.session.prompt("/diff");
-		await h.session.prompt("/undo-gc");
+		await h.session.prompt("/undo-compact --gc");
 		expect(h.notices.at(-1)?.text).toContain("已清理");
 		const original = h.session.sessionFile!;
 		await closeHarness(h, temp.sessionDir);
@@ -233,7 +233,7 @@ it.for(["git", "files"])("%s 字面量重命名保留源和目标旧版本，不
 		expect(before.scopePaths).toEqual(["value.txt", "已有文件"]);
 		expect(after.scopePaths).toEqual(before.scopePaths);
 		const manual = h.runtime().controller.manualPreview?.();
-		if (manual) await h.session.prompt("/undo-checkpoint " + manual.id + " all");
+		if (manual) await h.session.prompt("/undo checkpoint " + manual.id + " all");
 		expect((await snapshot(h)).cp.changedPaths).toEqual(before.scopePaths);
 		await h.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("before\n");

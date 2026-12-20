@@ -3,13 +3,13 @@ import { constants, createReadStream } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, statfs, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { fsyncDirectory, fsyncFile, writeBytesExclusive } from "../src/atomic-fs.ts";
-import { canonicalJson, checksum } from "../src/encoding.ts";
-import { inventory, MiB, OID, type RunGit } from "../src/git-object-analysis.ts";
-import { verifier } from "../src/git-repack.ts";
-import { publishTrees, treeObjectClosure } from "../src/path-snapshot.ts";
-import { rootStoreId, SnapshotStore } from "../src/snapshot-store.ts";
-import { directoryNames, recheckFile, regularFile } from "../src/storage-maintenance.ts";
+import { fsyncDirectory, fsyncFile, writeBytesExclusive } from "./atomic-fs.ts";
+import { canonicalJson, checksum } from "./encoding.ts";
+import { inventory, MiB, OID, type RunGit } from "./git-object-analysis.ts";
+import { verifier } from "./git-repack.ts";
+import { publishTrees, treeObjectClosure } from "./path-snapshot.ts";
+import { rootStoreId, SnapshotStore } from "./snapshot-store.ts";
+import { directoryNames, recheckFile, regularFile } from "./storage-maintenance.ts";
 import type { FilePlan } from "./file-history-plan.ts";
 import { HistorySource } from "./file-history-source.ts";
 

@@ -227,5 +227,5 @@ export async function orphanedHistory(sessionsRoot: string, execute: boolean, co
 	return [(execute ? "已回收" : "只读预演：可回收") + "失效工作区 Git 库 " + count + " 个，表观 " + bytes(size) +
 		"，共检查 " + scanned + " 个库，跳过 " + skipped.length + " 项；保留对话", ...lines, ...skipped.map(s => "跳过 " + s),
 		...(!execute && count ? ["删除后无法撤销对应文件。确认所有路径确已废弃、并非迁移或离线后执行：",
-			"/undo-gc --orphaned --all --confirm " + code] : [])].join("\n");
+			"/undo-compact --orphaned --all --confirm " + code] : [])].join("\n");
 }

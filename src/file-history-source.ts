@@ -2,16 +2,16 @@ import { createReadStream } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 
-import { AfterManifestIndex } from "../src/after-manifest-index.ts";
-import { canonicalJson, checksum, coversPaths, standaloneRootChanges } from "../src/encoding.ts";
-import { OID, type RunGit } from "../src/git-object-analysis.ts";
-import { InspectionProofCache } from "../src/manifest-storage.ts";
-import type { CheckpointRecord, SnapshotManifest, SnapshotRoot } from "../src/model.ts";
-import { relativeSafePath, sortedPathIsCovered, sortedStartsWith } from "../src/path-safety.ts";
-import { treeObjectClosure } from "../src/path-snapshot.ts";
-import { checkpointFromEntry, isCheckpointChainTrusted, type SessionEntry } from "../src/session-state.ts";
-import { captureCoverage, parseTreeEntries, rootStoreId, SnapshotStore } from "../src/snapshot-store.ts";
-import { checkDirectory } from "../src/storage-maintenance.ts";
+import { AfterManifestIndex } from "./after-manifest-index.ts";
+import { canonicalJson, checksum, coversPaths, standaloneRootChanges } from "./encoding.ts";
+import { OID, type RunGit } from "./git-object-analysis.ts";
+import { InspectionProofCache } from "./manifest-storage.ts";
+import type { CheckpointRecord, SnapshotManifest, SnapshotRoot } from "./model.ts";
+import { relativeSafePath, sortedPathIsCovered, sortedStartsWith } from "./path-safety.ts";
+import { treeObjectClosure } from "./path-snapshot.ts";
+import { checkpointFromEntry, isCheckpointChainTrusted, type SessionEntry } from "./session-state.ts";
+import { captureCoverage, parseTreeEntries, rootStoreId, SnapshotStore } from "./snapshot-store.ts";
+import { checkDirectory } from "./storage-maintenance.ts";
 
 /** 只读实验：只认原会话签发的检查点，不从当前工作区补写缺失版本。 */
 export class Unresolved extends Error {}

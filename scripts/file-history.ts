@@ -9,7 +9,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { MiB, OID, type RunGit } from "../src/git-object-analysis.ts";
 import { isolatedGit, verifier } from "../src/git-repack.ts";
 import { SnapshotStoreError } from "../src/snapshot-store.ts";
-import { checkpoints, HistorySource, Unresolved, type Change } from "./file-history-source.ts";
+import { checkpoints, HistorySource, Unresolved, type Change } from "../src/file-history-source.ts";
 
 interface RecordEntry {
 	checkpointId: string;

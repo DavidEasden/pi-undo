@@ -19,7 +19,7 @@ it.for(["git", "files"])("%s 新旧孤立对象都能立即清理，保留备份
 	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
 	const { temp, harness: h } = await createFreshHarness();
 	try {
-		await h.session.prompt("/undo-gc --dry-run");
+		await h.session.prompt("/undo-compact --gc --dry-run");
 		expect(h.notices.at(-1)?.text).toContain("预计可清理 0 项");
 		setUpRun(h.faux, "value.txt", "已写", "完成");
 		await h.session.prompt("写文件");
@@ -43,18 +43,18 @@ it.for(["git", "files"])("%s 新旧孤立对象都能立即清理，保留备份
 		await age(backup);
 		await age(orphan);
 
-		await h.session.prompt("/undo-storage");
+		await h.session.prompt("/undo-compact --usage");
 		expect(h.notices.at(-1)?.text).toContain("恢复备份 6 B");
 		expect(h.notices.at(-1)?.text).not.toMatch(/预算|超出/);
-		await h.session.prompt("/undo-gc --dry-run");
+		await h.session.prompt("/undo-compact --gc --dry-run");
 		const candidates = [orphan, recent];
 		if ((await readdir(dir)).includes("leaf-cache.json")) candidates.push(join(dir, "leaf-cache.json"));
 		const sizes = await Promise.all(candidates.map(async (path) => (await lstat(path)).size));
 		const report = candidates.length + " 项，共 " + sizes.reduce((sum, size) => sum + size, 0) + " B";
 		expect(h.notices.at(-1)?.text).toContain("预计可清理 " + report);
-		await h.session.prompt("/undo-gc --invalid");
+		await h.session.prompt("/undo-compact --invalid");
 		expect(await readFile(orphan, "utf8")).toBe("unused");
-		await h.session.prompt("/undo-gc");
+		await h.session.prompt("/undo-compact --gc");
 		expect(h.notices.at(-1)?.text).toContain("已清理 " + report);
 		for (const path of candidates) await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
 		expect(await readFile(backup, "utf8")).toBe("unused");
@@ -67,7 +67,7 @@ it.for(["git", "files"])("%s 新旧孤立对象都能立即清理，保留备份
 		await age(orphan);
 		const damaged = join(dir, "manifests", "0".repeat(64) + ".json");
 		await writeFile(damaged, "{}");
-		await h.session.prompt("/undo-gc");
+		await h.session.prompt("/undo-compact --gc");
 		expect(h.notices.at(-1)?.text).toContain("存储操作停止");
 		expect(await readFile(orphan, "utf8")).toBe("unused");
 	} finally { await closeHarness(h, temp.sessionDir); }
@@ -90,7 +90,7 @@ it.for(["git", "files"])("%s 新会话清理后，旧会话仍能重做和再次
 			if ((await lstat(file)).isFile()) await age(file);
 		}
 		current = await createHarness({ workspace, agentDir, sessionManager: SessionManager.create(workspace, sessionDir) });
-		await current.session.prompt("/undo-gc");
+		await current.session.prompt("/undo-compact --gc");
 		expect(current.notices.at(-1)?.text).toContain("已清理");
 		await closeHarness(current, sessionDir);
 		resumed = await createHarness({ workspace, agentDir, sessionManager: SessionManager.open(original) });
@@ -129,18 +129,18 @@ it("仅回收匹配目录和名称的过期临时文件，预演、无效参数�
 		setUpRun(h.faux, "value.txt", "新版", "完成");
 		await h.session.prompt("改文件");
 		const t = await gitFiles(join(temp.sessionDir, ".pi-undo"));
-		for (const flags of ["--temp --compact", "--temp --temp", "--dry-run --dry-run", "--dedup --temp", "--dedup --compact", "--dedup --dedup"]) {
-			await h.session.prompt("/undo-gc " + flags);
+		for (const flags of ["--temp --manifests", "--temp --temp", "--dry-run --dry-run", "--dedup --temp", "--dedup --manifests", "--dedup --dedup"]) {
+			await h.session.prompt("/undo-compact " + flags);
 			expect(h.notices.at(-1)?.text).toContain("用法");
 		}
-		await h.session.prompt("/undo-gc --dedup --dry-run");
+		await h.session.prompt("/undo-compact --dedup --dry-run");
 		expect(h.notices.at(-1)?.text).toMatch(/预计可共享 0 个对象|已跳过去重/);
-		await h.session.prompt("/undo-gc --temp --dry-run");
+		await h.session.prompt("/undo-compact --temp --dry-run");
 		expect(h.notices.at(-1)?.text).toContain("Git 临时文件 2 项，6 B");
-		await h.session.prompt("/undo-gc --dry-run");
+		await h.session.prompt("/undo-compact --gc --dry-run");
 		expect(h.notices.at(-1)?.text).toContain("Git 临时文件 2 项，6 B");
 		for (const f of t.old) expect(await readFile(f, "utf8")).toBe("abc");
-		await h.session.prompt("/undo-gc --temp");
+		await h.session.prompt("/undo-compact --temp");
 		expect(h.notices.at(-1)?.text).toContain("已清理 2 项，共 6 B");
 		for (const f of t.old) await expect(lstat(f)).rejects.toMatchObject({ code: "ENOENT" });
 		for (const f of t.keep) expect(await readFile(f, "utf8")).toBe("abc");
@@ -217,9 +217,9 @@ it.skipIf(process.platform === "win32")("私有目录内的链接不能成为清
 	try {
 		const root = join(temp.sessionDir, ".pi-undo");
 		await symlink(temp.workspace, join(root, "files-v1"));
-		await h.session.prompt("/undo-gc");
+		await h.session.prompt("/undo-compact --gc");
 		expect(h.notices.at(-1)?.text).toContain("存储操作停止");
-		await h.session.prompt("/undo-storage");
+		await h.session.prompt("/undo-compact --usage");
 		expect(h.notices.at(-1)?.text).toContain("跳过 1 项");
 	} finally { await closeHarness(h, temp.sessionDir); }
 });

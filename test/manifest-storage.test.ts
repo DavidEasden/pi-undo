@@ -239,7 +239,7 @@ it("全局优化无需原生助手；跨后端预演不写，减量与实测一�
 	const { temp, harness: h } = await standardSession(profile, "git", "caller");
 	try {
 		const run = async (args: string) => {
-			await h.session.prompt("/undo-gc " + args);
+			await h.session.prompt("/undo-compact " + args);
 			return h.notices.at(-1)!.text;
 		};
 		const preview = await run("--dry-run --all --optimize");
@@ -302,7 +302,7 @@ it("坏 pin 或核验后清单被替换时，不能压缩旧清单或继续删�
 	expect(await readFile(expired, "utf8")).toBe("保留");
 });
 
-it.for(["--compact", "--optimize --all"])("%s 第二份清单时取消，首份已提交，重试只处理剩余清单且仍可撤销", async (mode) => {
+it.for(["--manifests", "--optimize --all"])("%s 第二份清单时取消，首份已提交，重试只处理剩余清单且仍可撤销", async (mode) => {
 	vi.stubEnv("PI_UNDO_OPERATION_TIMEOUT_MS", undefined);
 	const { temp, harness: h } = await standardSession(await createTempRoot(), "git");
 	try {
@@ -313,19 +313,19 @@ it.for(["--compact", "--optimize --all"])("%s 第二份清单时取消，首份�
 			const tmp = await stage(...args);
 			if (++steps === 2) {
 				remaining = currentOperationContext()!.deadline - Date.now();
-				await h.session.prompt("/undo-cancel");
+				await h.session.prompt("/undo cancel");
 			}
 			return tmp;
 		});
-		await h.session.prompt("/undo-gc " + mode);
+		await h.session.prompt("/undo-compact " + mode);
 		spy.mockRestore();
 		expect(h.notices.at(-1)?.text).toContain("操作已被取消");
 		expect(remaining).toBeGreaterThan(3_500_000);
 		expect(await readdir(manifests)).toEqual(files);
 		expect(await readdir(proofs)).toHaveLength(1);
-		await h.session.prompt("/undo-gc " + mode + " --dry-run");
+		await h.session.prompt("/undo-compact " + mode + " --dry-run");
 		expect(h.notices.at(-1)?.text).toContain("预计可压缩 " + (files.length - 1) + " 份清单");
-		await h.session.prompt("/undo-gc " + mode);
+		await h.session.prompt("/undo-compact " + mode);
 		expect(h.notices.at(-1)?.text).toContain("已压缩 " + (files.length - 1) + " 份清单");
 		await h.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("before\n");
@@ -339,16 +339,16 @@ it.for(["git", "files"])("%s 旧清单预演不写入、只计一次新对象；
 	try {
 		const { proofs, files } = await legacyRound(temp, h, backend);
 		const original = h.session.sessionFile!;
-		await h.session.prompt("/undo-gc --dry-run --compact");
+		await h.session.prompt("/undo-compact --dry-run --manifests");
 		const preview = h.notices.at(-1)?.text;
 		expect(preview).toContain("预计可压缩 " + files.length + " 份清单");
 		await expect(lstat(proofs)).rejects.toMatchObject({ code: "ENOENT" });
-		await h.session.prompt("/undo-gc --compact");
+		await h.session.prompt("/undo-compact --manifests");
 		expect(h.notices.at(-1)?.text).toBe(preview?.replace("预计可压缩", "已压缩"));
 		expect(await readdir(proofs)).toHaveLength(1);
 		await closeHarness(h, temp.sessionDir);
 		next = await createHarness({ workspace: temp.workspace, agentDir: temp.agentDir, sessionManager: SessionManager.open(original) });
-		await next.session.prompt("/undo-gc");
+		await next.session.prompt("/undo-compact --gc");
 		expect(next.notices.at(-1)?.text).toContain("已清理");
 		await next.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("before\n");

@@ -136,7 +136,7 @@ describe("pi-undo extension", () => {
 		expect(statuses.at(-1)).toBe("ready undo:1 redo:0");
 	});
 
-	it("注册 undo、redo 和 diff 命令", () => {
+	it("只注册五个公开命令，存储维护和辅助操作不再占用独立命令", () => {
 		const commandDescriptions = new Map<string, string | undefined>();
 		const pi = {
 			registerCommand(name: string, options: { description?: string }): void {
@@ -147,7 +147,8 @@ describe("pi-undo extension", () => {
 
 		extension(pi);
 
-		expect([...commandDescriptions.keys()].sort()).toEqual(["diff", "redo", "undo", "undo-cancel", "undo-checkpoint", "undo-gc", "undo-reclaim", "undo-recover", "undo-storage", "undo-tree"]);
+		expect([...commandDescriptions.keys()].sort()).toEqual(["diff", "redo", "undo", "undo-compact", "undo-recover"]);
+		expect(commandDescriptions.get("undo-compact")).toContain("预演");
 		expect(commandDescriptions.get("undo")).toContain("last completed Agent run");
 		expect(commandDescriptions.get("diff")).toContain("Review files changed");
 		expect(commandDescriptions.get("undo-recover")).toContain("Re-run pi-undo recovery");

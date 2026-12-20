@@ -929,10 +929,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			} else if (settlement.outcome === "ok" && process.env.PI_UNDO_BASH_REVIEW === "1") {
 				const preview = controller?.manualPreview();
 				if (preview && !preview.files.length) context.ui.notify("本轮有无法核验的文件变化，未授予文件恢复权限。撤销时可选择仅撤对话。", "warning");
-				else if (preview) context.ui.notify(`本轮已记录 ${settlement.changedFiles ?? 0} 个文件，另有 ${preview.files.length} 个待确认。撤销时选择，或用 /undo-checkpoint 提前确认。`, "info");
+				else if (preview) context.ui.notify(`本轮已记录 ${settlement.changedFiles ?? 0} 个文件，另有 ${preview.files.length} 个待确认。撤销时选择，或用 /undo checkpoint 提前确认。`, "info");
 			}
 			if (settlement.outcome === "ok" && settlement.skippedNestedPaths !== undefined) {
-				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销。子窗口正常退出后可用 /undo-reclaim <相对目录> 收回。`, "info");
+				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销。子窗口正常退出后可用 /undo reclaim <相对目录> 收回。`, "info");
 			}
 			if (settlement.outcome === "ok" && settlement.fastPath !== "session_only") maintenance.schedule();
 			if (settlement.outcome === "ok" && settlement.durationMs < 1_000 && settlement.fastPath === undefined) return;
@@ -1005,7 +1005,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				const deadline = Date.now() + COMMAND_LOCK_WAIT_MS;
 				await waitForCommandBackground(maintenance.pause().then(waitForFinalization), deadline);
 				// 全局命令在每个目标库内单独取锁，不跨项目持有发起窗口的工作区锁。
-				const global = mode === "physical-all" || mode === "dedup-all" || mode === "optimize-all" || mode === "repack-all" ||
+				const global = mode === "history" || mode === "physical-all" || mode === "dedup-all" || mode === "optimize-all" || mode === "repack-all" ||
 					mode === "deep-all" || mode === "usage-all" || mode === "slim-all" || mode === "baseline-all" || mode === "delta-all" || mode === "cache-all" || mode === "orphaned-all";
 				const lease = global ? undefined : await ownership.acquireMutationLock(workspaceLock, "workspace", deadline);
 				try {
@@ -1015,6 +1015,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 						const sessions = await prospectiveCanonicalPath(sessionsRoot);
 						if (isWithin(ownership.workspace, sessions) || isWithin(sessions, ownership.workspace)) {
 							throw new Error("会话目录与工作区重叠");
+						}
+						if (mode === "history") {
+							const { compactSessions } = await import("./session-compact.ts");
+							return await compactSessions(sessionsRoot, workspaceRegistryDir, originRoot, action === "collect", confirmation);
 						}
 						return await maintainSessions(mode, sessionsRoot, action === "collect",
 							(root) => root !== originRoot || (!activeController.history().locked && !activeController.isCheckpointPending() && context.isIdle()),

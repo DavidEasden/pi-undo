@@ -3,19 +3,20 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
-import { assertJournalState, assertOperationDescriptor, canonicalJson, checksum } from "../src/encoding.ts";
-import { loadRecoveryBoundary } from "../src/preserved-recovery.ts";
-import { hasValidPlanDigest } from "../src/restore-plan.ts";
-import { directoryNames, recheckFile, regularFile } from "../src/storage-maintenance.ts";
+import { assertJournalState, assertOperationDescriptor, canonicalJson, checksum } from "./encoding.ts";
+import { loadRecoveryBoundary } from "./preserved-recovery.ts";
+import { hasValidPlanDigest } from "./restore-plan.ts";
+import { directoryNames, recheckFile, regularFile } from "./storage-maintenance.ts";
 
-import { optionalNames } from "./file-history-plan.ts";
+import { optionalNames, RepackOnly } from "./file-history-plan.ts";
 
 /** 只识别已移出活动事务目录的保留现场备份。备份只增加保护范围，不能授权精简。 */
 export async function recoveryBinding(root: string, lossless: boolean, protect: Set<string>) {
 	const stamps: string[][] = [];
 	const names = async (path: string) => {
 		const entries = (await optionalNames(join(root, path))).sort();
-		if (entries.length && (!lossless || path === "worktree-receipts")) throw new Error("有恢复、物化或工作树依赖");
+		if (entries.length && path === "worktree-receipts") throw new Error("有恢复、物化或工作树依赖");
+		if (entries.length && !lossless) throw new RepackOnly("有恢复、物化或工作树依赖");
 		return entries;
 	};
 	const record = async (file: string) => {
