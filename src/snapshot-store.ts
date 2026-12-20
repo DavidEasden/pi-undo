@@ -1165,6 +1165,16 @@ export class SnapshotStore {
 		return this.loadManifestFromPath(id, await this.findManifestPath(id), options.immutable === true);
 	}
 
+	/** 只读批量核验复用忽略证明，不长期持有展开的完整清单。 */
+	protected async inspectManifest(id: ManifestId, cache: InspectionProofCache) {
+		const path = await this.findManifestPath(id);
+		const manifest = await this.loadManifestFromPath(id, path, false, { cache, proofs: new Set() });
+		if (dirname(dirname(path)) !== this.storeDirectory(manifest) || manifest.roots.some(root => !isGitIgnorePolicy(root.ignorePolicy))) {
+			throw new SnapshotStoreError("manifest_invalid", "清单不属于当前 Git 快照库");
+		}
+		return manifest;
+	}
+
 	protected validateStoredManifest(value: unknown): SnapshotManifest {
 		return assertManifest(value);
 	}
@@ -3712,7 +3722,7 @@ async function createPrivateTemplate(transactionDirectory: string): Promise<stri
 	return template;
 }
 
-function rootStoreId(root: RootTopologyIdentity): string {
+export function rootStoreId(root: RootTopologyIdentity): string {
 	return checksum(canonicalJson({
 		relativeRoot: root.relativeRoot,
 		sourceIdentity: root.sourceIdentity,
@@ -4229,7 +4239,7 @@ function treeScopeContains(scope: ReadonlySet<string>, path: string): boolean {
 	return false;
 }
 
-function parseTreeEntries(output: Uint8Array): CapturedTreeEntry[] {
+export function parseTreeEntries(output: Uint8Array): CapturedTreeEntry[] {
 	const entries: CapturedTreeEntry[] = [];
 	for (const record of splitNulRecords(output)) {
 		const tab = record.indexOf(0x09);
