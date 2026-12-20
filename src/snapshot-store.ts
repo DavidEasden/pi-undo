@@ -3720,7 +3720,7 @@ function brokenRootPaths(topology: Pick<RootTopology, "roots">): string[] {
 	return topology.roots.filter((root) => root.state === "broken").map((root) => root.relativeRoot);
 }
 
-function inactiveRootClosure(root: Pick<RootTopologyIdentity, "relativeRoot" | "state">): string {
+export function inactiveRootClosure(root: Pick<RootTopologyIdentity, "relativeRoot" | "state">): string {
 	return checksum(canonicalJson({
 		relativeRoot: root.relativeRoot,
 		state: root.state,
@@ -4331,7 +4331,7 @@ function decodeUtf8(bytes: Uint8Array, message = "工作区路径不是可无损
 	return value;
 }
 
-async function readPin(path: string, expectedManifestId: ManifestId): Promise<PinRecord | null> {
+export async function readPin(path: string, expectedManifestId: ManifestId): Promise<PinRecord | null> {
 	try {
 		const value: unknown = JSON.parse(await readFile(path, "utf8"));
 		if (!isPinRecord(value) || value.manifestId !== expectedManifestId) {

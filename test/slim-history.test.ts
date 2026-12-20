@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFile, chmod, lstat, mkdir, readFile, readdir, rename, statfs, unlink, utimes, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
@@ -12,6 +12,7 @@ import { canonicalJson, checksum, topologyFingerprint } from "../src/encoding.ts
 import { loosePath, MiB } from "../src/git-object-analysis.ts";
 import { isolatedGit } from "../src/git-repack.ts";
 import { maintainSessions } from "../src/global-history-dedup.ts";
+import { JournalStore } from "../src/journal.ts";
 import { gitHelper } from "../src/native-git-delta.ts";
 import { projectTree, treeObjectClosure } from "../src/path-snapshot.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
@@ -53,17 +54,22 @@ it("分批核验的树闭包与历史清单逐字节兼容，不计入额外字�
 	}
 });
 
-async function legacy(child = false, multi = false) {
+async function legacy(child: boolean | string = false, multi = false, inactive = false) {
 	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1");
 	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
 	vi.stubEnv("PI_UNDO_FULL_CAPTURE", "1");
 	const { workspace, agentDir } = await createTempRoot();
 	const sessions = join(agentDir, "sessions");
-	const dir = join(sessions, "--project--", child ? "parent/child/run-0" : "");
+	const dir = join(sessions, "--project--", typeof child === "string" ? child : child ? "parent/child/run-0" : "");
 	await mkdir(dir, { recursive: true });
 	const extra = join(workspace, "素材.zip"), bytes = randomBytes(MiB);
 	await writeFile(extra, bytes);
 	await writeFile(join(workspace, "value.txt"), "before\n");
+	if (inactive) {
+		await createGitRepo(workspace);
+		await mkdir(join(workspace, ".worktrees/missing"), { recursive: true });
+		await writeFile(join(workspace, ".worktrees/missing/.git"), "gitdir: /nonexistent/.git/worktrees/missing\n");
+	}
 	if (multi) {
 		await createGitRepo(workspace);
 		const repo = join(workspace, "lib/repo");
@@ -106,10 +112,10 @@ async function legacy(child = false, multi = false) {
 	} catch (e) { await closeHarness(h, dir); throw e; }
 }
 
-async function migrate(t: Awaited<ReturnType<typeof legacy>>, action: Request["action"], confirm?: string) {
+async function migrate(t: Awaited<ReturnType<typeof legacy>>, action: Request["action"], confirm?: string, store?: string) {
 	// 隔离离线换库的全局维护锁，不与并行测试或真实窗口竞争。
 	vi.stubEnv("TMPDIR", join(t.sessions, ".."));
-	const [result] = await migrateHistories(t.sessions, [{ action, project: "--project--", confirm }]);
+	const [result] = await migrateHistories(t.sessions, [{ action, project: relative(t.sessions, t.dir), confirm, store }]);
 	if ("error" in result!) throw new Error(result.error);
 	return result;
 }
@@ -227,6 +233,108 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：多�
 	const old = new SnapshotStore({ storeRoot: join(t.root, ".file-history-" + code) });
 	expect((await old.loadManifest(id)).coverage).toBe("complete");
 });
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：未初始化的子仓库保留边界，不落入父库", async () => {
+	const t = await legacy(false, false, true);
+	const name = basename(t.base);
+	const before = await t.store.loadManifest(t.cp.beforeManifestId);
+	expect(before.roots[1]?.state).toBe("uninitialized");
+	await expect(migrate(t, "preview")).rejects.toThrow("根不可用");
+	const { code, roots } = await migrate(t, "preview", undefined, name);
+	expect(roots).toBe(1);
+	await migrate(t, "apply", code, name);
+	await migrate(t, "finalize", code, name);
+	const fresh = new SnapshotStore({ storeRoot: t.root });
+	for (const id of [t.cp.beforeManifestId, t.cp.afterManifestId]) {
+		const m = await fresh.loadManifest(id);
+		expect(m.scopePaths).toEqual(["value.txt"]);
+		expect(m.roots[1]).toMatchObject({ state: "uninitialized", relativeRoot: ".worktrees/missing", treeId: null,
+			coverage: "none", objectClosure: before.roots[1]!.objectClosure });
+		await fresh.assertComplete(id);
+	}
+});
+
+it.skipIf(!["linux", "darwin"].includes(process.platform)).for([true, "2026-01-02T03-04-05-000Z_00000000-0000-7000-8000-000000000001/forks"] as const)(
+	"文件历史：独立选择子代理或分叉中的单库，回滚和收尾不改变相邻库 %s", async child => {
+		const t = await legacy(child);
+		const name = basename(t.base);
+		const other = join(t.workspace, "..", "second");
+		await mkdir(other);
+		await writeFile(join(other, "value.txt"), "相邻库");
+		const discovery = new RootDiscovery();
+		const peer = await t.store.capture(await discovery.discover(other));
+		await discovery.dispose();
+		const log = await readFile(t.file);
+		await expect(migrate(t, "preview")).rejects.toThrow("多库");
+		const { code } = await migrate(t, "preview", undefined, name);
+		await migrate(t, "apply", code, name);
+		await migrate(t, "rollback", code, name);
+		expect((await t.store.loadManifest(t.cp.beforeManifestId)).coverage).toBe("complete");
+		const second = await migrate(t, "preview", undefined, name);
+		await migrate(t, "apply", second.code, name);
+		await migrate(t, "finalize", second.code, name);
+		const fresh = new SnapshotStore({ storeRoot: t.root });
+		await fresh.assertComplete(peer.manifestId);
+		expect(await fresh.loadManifest(peer.manifestId)).toEqual(peer);
+		expect((await fresh.loadManifest(t.cp.afterManifestId)).scopePaths).toEqual(["value.txt"]);
+		expect(await readFile(t.file)).toEqual(log);
+	},
+);
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))(
+	"文件历史：不同拓扑的两端完整保留，固定引用、旧提交及已中止事务与文件版本共存", async () => {
+		const t = await legacy();
+		const name = basename(t.base);
+		await unlink(t.extra);
+		const discovery = new RootDiscovery();
+		const a = await t.store.capture(await discovery.discover(t.workspace));
+		const dir = join(t.workspace, "nested");
+		await createGitRepo(dir);
+		await mkdir(join(dir, "sub"));
+		await writeFile(join(dir, "sub/value"), "仅子仓可见");
+		const b = await t.store.capture(await discovery.discover(t.workspace));
+		await discovery.dispose();
+		expect(a.roots.length).toBeLessThan(b.roots.length);
+		const manual = { startEntryId: "start", beforeManifestId: a.manifestId, afterManifestId: b.manifestId };
+		await appendFile(t.file, [
+			{ type: "custom", customType: "pi-undo:start", id: "start", parentId: null, data: { schemaVersion: 1, inputCapturePending: true } },
+			{ type: "message", id: "user", parentId: "start", message: { role: "user" } },
+			{ type: "custom", customType: "pi-undo:barrier", id: "boundary", parentId: "user", data: { reason: "settled_capture_failed", manual } },
+		].map(v => JSON.stringify(v)).join("\n") + "\n");
+		await expect(migrate(t, "preview")).rejects.toThrow("拓扑");
+		expect((await migrate(t, "preview", undefined, name)).preserved).toBe(2);
+		await t.store.pin(b.manifestId, "保留旧库");
+		const pin = join(t.base, "pins", b.manifestId + ".json");
+		const original = await readFile(pin);
+		const journal = new JournalStore({ transactionsRoot: join(t.root, "transactions") });
+		const data = { currentManifestId: a.manifestId, targetManifestId: b.manifestId, writePaths: [], deletePaths: [],
+			boundaryRoots: [], scopePaths: [] };
+		const plan = { ...data, planDigest: checksum(canonicalJson(data)) };
+		for (const opId of ["past", "aborted"]) {
+			const payload = { schemaVersion: 1 as const, opId, action: "tree" as const, sessionIdentity: t.cp.sessionIdentity,
+				workspaceIdentity: t.workspace, fromLogicalLeaf: "a", toLogicalLeaf: "b", rollbackManifestId: a.manifestId,
+				targetManifestId: b.manifestId, coverage: "paths:" + checksum("[]"), scopePaths: [], planDigest: plan.planDigest };
+			await journal.prepare({ ...payload, checksum: checksum(canonicalJson(payload)) }, plan);
+			await expect(migrate(t, "preview", undefined, name)).rejects.toThrow("未完成");
+			await journal.setPhases(opId, opId === "aborted" ? [{ phase: "ABORTING" }, { phase: "ABORTED" }] : [
+				{ phase: "SESSION_MOVED" }, { phase: "APPLYING" }, { phase: "FILES_VERIFIED" },
+				{ phase: "CURSOR_COMMITTED" }, { phase: "COMMITTED" },
+			]);
+		}
+		const result = await migrate(t, "preview", undefined, name);
+		expect(result).toMatchObject({ preserved: 2, transactions: 2, cursors: 0 });
+		await migrate(t, "apply", result.code, name);
+		await migrate(t, "finalize", result.code, name);
+		const fresh = new SnapshotStore({ storeRoot: t.root });
+		for (const m of [a, b]) {
+			expect(await fresh.loadManifest(m.manifestId)).toEqual(m);
+			await fresh.assertComplete(m.manifestId);
+		}
+		expect(await readFile(pin)).toEqual(original);
+		expect((await fresh.loadManifest(t.cp.afterManifestId)).scopePaths).toEqual(["value.txt"]);
+		await fresh.assertComplete(t.cp.afterManifestId);
+	},
+);
 
 function delta(t: Awaited<ReturnType<typeof legacy>>, code?: string) {
 	return maintainSessions("delta-all", t.sessions, code !== undefined, () => true, undefined, 128, true, code);

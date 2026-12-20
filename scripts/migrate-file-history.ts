@@ -35,17 +35,16 @@ if result:
 }
 
 type Action = "preview" | "apply" | "rollback" | "finalize";
-export interface Request { project: string; action: Action; confirm?: string }
+export interface Request { project: string; action: Action; confirm?: string; store?: string }
 const token = /^[a-f0-9]{24}$/;
-const digest = async (directory: string, carry: string[] = []) => historyInventory(directory, true, carry);
+const digest = async (directory: string, carry: string[] = []) => historyInventory(directory, true, carry, true);
 
-async function idle(root: string, registry: string, refs: FileReferences, workspace: string, ids: Set<string>) {
+async function idle(root: string, registry: string, refs: FileReferences) {
 	if ((await activeStores(registry)).has(checksum(root))) throw new Error("目标仍有窗口登记");
 	for (const name of ["recovery-backup", "recovery-boundaries", "checkpoint-after", "worktree-receipts"]) {
 		if ((await optionalNames(join(root, name))).length) throw new Error("有恢复、物化或工作树依赖");
 	}
 	await refs.refs.protectIndexes(root);
-	await refs.scopes(root, workspace, ids);
 }
 
 /** 只删除经清单、对象、身份戳复核的隔离库；外层有未知内容时保留，不做递归删除。 */
@@ -64,8 +63,12 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 	if (action !== "preview" && !token.test(confirm ?? "")) throw new Error("需要核对预演确认码");
 	const stores = join(root, "stores");
 	const names = (await directoryNames(stores)).filter(n => n !== ".DS_Store");
-	if (names.length !== 1 || !/^[a-f0-9]{64}$/.test(names[0]!)) throw new Error("只处理单一、无暂存的 Git 库");
-	const name = names[0]!, live = join(stores, name);
+	const selected = request.store !== undefined;
+	const name = request.store ?? names[0];
+	if ((!selected && names.length !== 1) || !name || !names.includes(name) || names.some(n => !/^[a-f0-9]{64}$/.test(n))) {
+		throw new Error("必须选择唯一、无暂存的 Git 库，多库时请指定完整库 ID");
+	}
+	const live = join(stores, name);
 	const workspace = await new SnapshotStore({ storeRoot: root }).historyOwner(name);
 	if (!workspace || resolve(workspace) !== workspace || isWithin(workspace, root) || isWithin(root, workspace)) throw new Error("工作区归属无效");
 	return lock.withLock(workspace, () => lock.withLock("snapshot-store:" + stores, async () => {
@@ -80,14 +83,26 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 		await checkDirectory(dirname(original));
 		const carry: string[] = [];
 		const before = await digest(original, carry);
+		const pins = carry.filter(path => path.startsWith("pins/"));
+		if (!selected && pins.length) throw new Error("有固定引用，需要显式分库核验");
 		const ids = new Set((await directoryNames(join(original, "manifests"))).map(f => f.slice(0, -5)));
-		await idle(root, registry, refs, workspace, ids);
+		const checkStores = async () => {
+			const current = (await directoryNames(stores)).filter(n => n !== ".DS_Store");
+			if (current.length !== names.length || current.some(n => !names.includes(n))) throw new Error("库列表发生变化");
+			for (const other of current) if (other !== name) {
+				for (const file of await directoryNames(join(stores, other, "manifests"))) {
+					if (ids.has(file.slice(0, -5))) throw new Error("同一清单存在于多个库，无法确定归属");
+				}
+			}
+		};
+		await idle(root, registry, refs);
+		await checkStores();
 		const scratch = await mkdtemp(join(await realpath(tmpdir()), "pi-undo-migrate-"));
 		let unpublished: string | undefined;
 		try {
 			const git = await isolatedGit(scratch, 1024);
-			const plan = await planHistory(root, source, name, workspace, refs, git);
-			const code = checksum(canonicalJson(["file-versions-v1", root, name, before.digest, [...plan.changes.values()],
+			const plan = await planHistory(root, source, name, workspace, refs, git, selected, pins);
+			const code = checksum(canonicalJson(["file-versions-v2", root, name, selected, plan.binding, before.digest, [...plan.changes.values()],
 				[...plan.output].map(([id, bytes]) => [id, checksum(bytes)])])).slice(0, 24);
 			if (action !== "preview" && code !== confirm) throw new Error("确认码失效，原库或历史依赖已变化");
 			const stage = action === "preview" ? join(scratch, "preview") : join(root, ".file-history-" + code);
@@ -99,7 +114,8 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 				await mkdir(dirname(archived));
 				await buildHistory(replacement, plan, git);
 			}
-			await preserveArtifacts(original, replacement, carry, !finishing);
+			const artifacts = [...carry, ...plan.proofs.map(id => "ignored-v1/" + id + ".gz")];
+			await preserveArtifacts(original, replacement, artifacts, !finishing);
 			const retained: string[] = [];
 			const after = await digest(replacement, retained);
 			if (canonicalJson(retained) !== canonicalJson(carry)) throw new Error("保留文件集合变化");
@@ -112,13 +128,16 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 				await fsyncDirectory(dirname(stage));
 			}
 			await verifyHistory(replacement, plan, git, join(scratch, "objects"));
-			const result = { action, code, before: before.size, after: after.size, checkpoints: plan.checkpoints,
+			const result = { action, code, store: name, before: before.size, after: after.size, checkpoints: plan.checkpoints,
+				preserved: plan.preserved, transactions: plan.transactions, roots: plan.databases.size,
 				cursors: plan.cursors, manifests: plan.targets.size, versions: plan.versions, unbound: plan.unbound };
 			if (after.size >= before.size) throw new Error("验证通过，但换库没有净收益");
 			if ((await digest(original)).digest !== before.digest || (await digest(replacement)).digest !== after.digest) {
 				throw new Error("核验期间快照库已变化");
 			}
-			await idle(root, registry, refs, workspace, ids);
+			await idle(root, registry, refs);
+			await checkStores();
+			if ((await refs.scopes(root, workspace, ids, selected)).binding !== plan.binding) throw new Error("恢复依赖发生变化");
 			await refs.refs.checkLogs();
 			if (action === "preview") return result;
 			if (action === "finalize") {
@@ -155,7 +174,8 @@ export async function migrateHistories(sessions: string, requests: Request[]) {
 		for (const request of requests) {
 			const { project } = request, root = join(sessions, project, ".pi-undo");
 			try {
-				if (!/^--[^/\\]+--$/.test(project) || !refs.refs.roots.includes(root) ||
+				if (!project || project.includes("\\") || project.split("/").some(s => !s || s === "." || s === "..") ||
+					!refs.refs.roots.includes(root) ||
 					!["preview", "apply", "rollback", "finalize"].includes(request.action)) throw new Error("项目或操作无效");
 				results.push({ project, ...await migrate(root, request, refs, lock, registry) });
 			} catch (error) {
@@ -167,9 +187,13 @@ export async function migrateHistories(sessions: string, requests: Request[]) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const [sessions, project, action = "preview", confirm, ...extra] = process.argv.slice(2);
-	if (!sessions || !project || extra.length) throw new Error("用法：migrate-file-history.ts <sessions> <项目目录名> [preview|apply|rollback|finalize] [确认码]");
-	const [result] = await migrateHistories(resolve(sessions), [{ project, action: action as Action, confirm }]);
+	const [sessions, project, action = "preview", ...args] = process.argv.slice(2);
+	const confirm = action === "preview" ? undefined : args.shift();
+	const [option, store] = args;
+	if (!sessions || !project || (args.length && (option !== "--store" || args.length !== 2))) {
+		throw new Error("用法：migrate-file-history.ts <sessions> <项目相对目录> [preview|apply|rollback|finalize] [确认码] [--store 库ID]");
+	}
+	const [result] = await migrateHistories(resolve(sessions), [{ project, action: action as Action, confirm, store }]);
 	console.log(JSON.stringify(result));
 	if ("error" in result!) process.exitCode = 1;
 }

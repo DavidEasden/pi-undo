@@ -156,7 +156,7 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 	const discovery = (slim || cache || physical) && entries.length ? new SlimReferences(undefined, baseline, delta) : undefined;
 	const references = slim ? discovery : undefined;
 	if (discovery) {
-		const sources = await discovery.discover(sessions, physical);
+		const sources = await discovery.discover(sessions, physical, cache);
 		if (references) {
 			await references.readReferences(sources, registryDir);
 			if (delta) for (const root of sources.indexes) await transactionsSettled(root, references);

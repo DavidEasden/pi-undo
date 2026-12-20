@@ -19,7 +19,7 @@ async function fileDigest(file: string) {
 	return hash.digest("hex");
 }
 
-/** 未到清理期的只读包和中断抓取的空索引原样保留，不把它们计为迁移收益。 */
+/** 原样保留固定引用、旧证明、静止的空索引与只读临时包，不把它们计为迁移收益。 */
 export async function preserveArtifacts(original: string, replacement: string, paths: string[], create: boolean) {
 	for (const path of paths) {
 		const from = join(original, path), to = join(replacement, path);
@@ -31,7 +31,7 @@ export async function preserveArtifacts(original: string, replacement: string, p
 				!createHash("sha1").update(data.subarray(0, -20)).digest().equals(data.subarray(-20))) throw new Error("无法核验空抓取索引");
 		}
 		if (create) {
-			if (path.endsWith(".index")) await mkdir(dirname(to), { recursive: true, mode: 0o700 });
+			if (!path.startsWith("roots/")) await mkdir(dirname(to), { recursive: true, mode: 0o700 });
 			await copyFile(from, to, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
 			await utimes(to, Number(stat.atimeMs) / 1000, Number(stat.mtimeMs) / 1000);
 			await fsyncFile(to);
@@ -46,7 +46,7 @@ export async function preserveArtifacts(original: string, replacement: string, p
 }
 
 /** Git 即使指定包的输出路径也会在活动对象库中创建临时文件。借读目录必须是独立的空库。 */
-async function packBlobs(directory: string, objects: string, pack: string, ids: string[], git: RunGit) {
+async function packObjects(directory: string, objects: string, pack: string, ids: string[], git: RunGit) {
 	if (/[\r\n]/.test(objects)) throw new Error("源库路径不可安全借读");
 	const borrowed = await mkdtemp(join(dirname(directory), ".borrow-"));
 	try {
@@ -72,8 +72,9 @@ export async function buildHistory(directory: string, plan: FilePlan, git: RunGi
 		await mkdir(join(repo, "refs"));
 		await write(join(repo, "HEAD"), "ref: refs/heads/main\n");
 		await write(join(repo, "config"), "[core]\n\tbare = true\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n");
-		if (db.blobs.size) {
-			const hash = await packBlobs(directory, db.objects, pack, [...db.blobs.keys()], git);
+		const ids = [...db.blobs.keys(), ...db.originalTrees].sort();
+		if (ids.length) {
+			const hash = await packObjects(directory, db.objects, pack, ids, git);
 			if (!OID.test(hash)) throw new Error("未生成独立内容包");
 			for (const suffix of [".pack", ".idx"]) await fsyncFile(join(pack, "pack-" + hash + suffix));
 			await fsyncDirectory(pack);
@@ -103,16 +104,19 @@ export async function verifyHistory(directory: string, plan: FilePlan, git: RunG
 			entries.sort((a, b) => a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0);
 			if (treeObjectClosure(tree, entries) !== closures.get(tree)) throw new Error("落盘树闭包不一致");
 		});
-		if (info.size !== db.blobs.size + db.trees.size) throw new Error("对象数不符");
+		const packed = db.blobs.size + db.originalTrees.size;
+		if (info.size !== packed + db.trees.size) throw new Error("对象数不符");
 		for (const [id, size] of db.blobs) {
 			const entry = info.get(id);
 			if (entry?.type !== "blob" || entry.size !== size) throw new Error("文件版本缺失或长度不符");
 		}
 		const packs = sources.filter(item => item.kind === "pack");
-		if (packs.length !== Number(db.blobs.size > 0)) throw new Error("独立包数量异常");
+		if (packs.length !== Number(packed > 0)) throw new Error("独立包数量异常");
 		for (const { hash } of packs) {
 			const ids = await verify(join(objects, "pack", "pack-" + hash), hash, false);
-			if (ids.size !== db.blobs.size || [...ids].some(id => !db.blobs.has(id))) throw new Error("独立包对象集合不符");
+			if (ids.size !== packed || [...ids].some(id => !db.blobs.has(id) && !db.originalTrees.has(id))) {
+				throw new Error("独立包对象集合不符");
+			}
 		}
 	}
 	const storeRoot = dirname(dirname(directory));

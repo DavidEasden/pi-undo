@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 
 import { assertCursor, canonicalJson, checksum } from "./encoding.ts";
 import type { CheckpointRecord, CursorState, SnapshotManifest } from "./model.ts";
+import { isSessionFork } from "./native-object-dedup.ts";
 import { checkOperation, reportOperationProgress } from "./operation-context.ts";
 import { checkpointFromEntry, isCheckpointChainTrusted, type SessionEntry } from "./session-state.ts";
 import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
@@ -211,7 +212,7 @@ export class SlimReferences {
 	}
 
 	/** 先枚举目录。没有失效路径时不必解析全部 JSONL；实际删除前仍要核对目录和日志戳。 */
-	async discover(sessions: string, physical?: { excluded: (path: string) => boolean }) {
+	async discover(sessions: string, physical?: { excluded: (path: string) => boolean }, includeForks = false) {
 		const logs: string[] = [], indexes: string[] = [];
 		const visit = async (dir: string, depth: number) => {
 			if (depth > 32) throw new Error("会话目录嵌套过深");
@@ -227,9 +228,8 @@ export class SlimReferences {
 				if (item.name === ".pi-undo") {
 					await checkDirectory(path);
 					const parts = relative(sessions, dir).split(sep);
-					// 失效库回收和物理优化还可处理标准分叉；不扩展旧历史精简的目标集合。
-					const fork = (this.onRecord || physical) && parts.length === 3 && parts[2] === "forks" &&
-						/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(parts[1]!);
+					// 只认标准分叉；普通精简仍不处理复制了其他日志前缀的分叉。
+					const fork = (this.onRecord || physical || this.migration || includeForks) && isSessionFork(parts.slice(1));
 					if (/^--.*--$/.test(parts[0]!) && (parts.length === 1 || /^run-\d+$/.test(parts.at(-1)!) || fork)) this.roots.push(path);
 					indexes.push(path);
 				} else if (item.isDirectory()) await visit(path, depth + 1);
@@ -301,7 +301,8 @@ export class SlimReferences {
 	}
 
 	scope(m: SnapshotManifest, root: string) {
-		if (m.coverage !== "complete" || (!this.baseline && m.roots.length !== 1) || m.roots.some(r => r.state !== "active") ||
+		if (m.coverage !== "complete" || (!this.baseline && m.roots.length !== 1) ||
+			m.roots.some(r => r.state !== "active" && !(this.migration && r.state === "uninitialized")) ||
 			this.protected.has(m.manifestId)) return;
 		// 未绑定不是丢弃依据。先留作候选，稍后还需本库检查点两端和现场的逐文件证明。
 		if (this.delta && !this.owners.has(m.manifestId) && !this.pairs.has(m.manifestId)) return new Set<string>();

@@ -77,7 +77,7 @@ function knownFile(path: string) {
 		/^objects\/pack\/pack-(?:[a-f0-9]{40}|[a-f0-9]{64})\.(?:pack|idx|rev|bitmap)$/.test(git));
 }
 
-export async function historyInventory(directory: string, allowCompactionMarker = false, carry?: string[]) {
+export async function historyInventory(directory: string, allowCompactionMarker = false, carry?: string[], preservePins = false) {
 	const base = await stat(directory);
 	if (!base?.isDirectory() || !base.ino) throw new Error("快照库身份无效");
 	const hash = createHash("sha256");
@@ -95,12 +95,14 @@ export async function historyInventory(directory: string, allowCompactionMarker 
 				if (!capture && !/^(?:manifests|ignored-v1|roots|transactions|pins|roots\/[a-f0-9]{64}(?:\/git(?:\/(?:branches|info|hooks|refs(?:\/(?:heads|tags))?|objects(?:\/(?:[a-f0-9]{2}|pack|info))?))?)?)$/.test(path)) {
 					throw new Error("存在未识别的目录或未完成的事务");
 				}
-				if (((path === "transactions" && !carry) || path === "pins") && (await directoryNames(file)).length) throw new Error("有活动事务或固定引用");
+				if (((path === "transactions" && !carry) || (path === "pins" && !preservePins)) && (await directoryNames(file)).length) throw new Error("有活动事务或固定引用");
 				await visit(file, path + "/");
 			} else {
 				const marker = allowCompactionMarker && /^roots\/[a-f0-9]{64}\/git\/pi-undo-compact\.json$/.test(path);
-				// 仅离线重建可携带静止的抓取索引和只读临时包；失效库清理仍拒绝这些文件。
-				if (carry && s.isFile() && s.nlink === 1n && Number(s.mtimeMs) <= Date.now() - 86400000 &&
+				// 只有显式分库迁移会验证并原样携带固定记录；失效库清理仍拒绝它们。
+				if (preservePins && carry && /^pins\/[a-f0-9]{64}\.json$/.test(path) && s.isFile() && s.nlink === 1n) {
+					carry.push(path);
+				} else if (carry && s.isFile() && s.nlink === 1n && Number(s.mtimeMs) <= Date.now() - 86400000 &&
 					(/^transactions\/capture-[a-zA-Z0-9]{6}\/[a-f0-9]{64}\.index$/.test(path) ||
 						(!(s.mode & 0o222n) && /^roots\/[a-f0-9]{64}\/git\/objects\/pack\/tmp_pack_[a-zA-Z0-9]{6}$/.test(path)))) {
 					carry.push(path);

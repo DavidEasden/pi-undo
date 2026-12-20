@@ -27,8 +27,8 @@ async function supported(root: string) {
 		(await statfs(root)).type === 0x1a && await probeNativeCapability(executable, "dedup-objects-v1", root);
 }
 
-async function fixture(sessions: string, backend: string, project: string, data: Buffer, child = false) {
-	const root = join(sessions, "--" + project + "--", child ? "parent/agent/run-0" : "", ".pi-undo");
+async function fixture(sessions: string, backend: string, project: string, data: Buffer, child: boolean | string = false) {
+	const root = join(sessions, "--" + project + "--", typeof child === "string" ? child : child ? "parent/agent/run-0" : "", ".pi-undo");
 	const workspace = join(dirname(sessions), project);
 	await mkdir(workspace, { recursive: true }); await mkdir(root, { recursive: true });
 	await writeFile(join(workspace, "资源"), data);
@@ -231,6 +231,25 @@ describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => 
 		await rm(a.root, { recursive: true });
 		await b.verify();
 	});
+
+	it.for(["parent/agent/run-0", "2026-01-02T03-04-05-000Z_00000000-0000-7000-8000-000000000001/forks"])(
+		"子会话空闲时与主库共享新增文件，移除主库后仍可独立回读 %s", async (child, ctx) => {
+			const { sessionDir } = await createTempRoot();
+			if (!await supported(sessionDir) || !await probeNativeCapability(nativeExecutable()!, "dedup-pool-v2", sessionDir)) return ctx.skip();
+			const data = randomBytes(512 * 1024);
+			const main = await fixture(sessionDir, "git", "shared", data);
+			const member = await fixture(sessionDir, "git", "shared", data, child);
+			ctx.onTestFinished(async () => { await Promise.all([main.discovery.dispose(), member.discovery.dispose()]); });
+			const before = await lstat(member.path);
+			await member.store.maintain(member.topology, async () => true);
+			const copy = await lstat(member.path);
+			expect(copy.ino).not.toBe(before.ino);
+			expect(copy.ino).not.toBe((await lstat(main.path)).ino);
+			expect(copy.nlink).toBe(1);
+			await rm(main.root, { recursive: true });
+			await member.verify();
+		},
+	);
 
 	it("精简池只匹配核验过的主会话和子代理，已有共享块可作来源，不引入硬链接", async (ctx) => {
 		const { sessionDir } = await createTempRoot();

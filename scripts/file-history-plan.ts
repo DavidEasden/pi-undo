@@ -1,6 +1,7 @@
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { canonicalJson, checksum } from "../src/encoding.ts";
+import { canonicalJson, checksum, ignoredPresentClosure } from "../src/encoding.ts";
 import { encodeFileVersions, fileScopes } from "../src/file-history-index.ts";
 import { inventory, type CheckTree, type RunGit } from "../src/git-object-analysis.ts";
 import { transactionsSettled } from "../src/global-history-dedup.ts";
@@ -10,9 +11,9 @@ import type { CheckpointRecord, CursorState, ManifestId, SnapshotManifest } from
 import { pathManifest, projectRoot, projectTree, treeObjectClosure, type PathRoot } from "../src/path-snapshot.ts";
 import { hasValidPlanDigest, type RestorePlan } from "../src/restore-plan.ts";
 import { SlimReferences } from "../src/slim-references.ts";
-import { rootStoreId, SnapshotStore } from "../src/snapshot-store.ts";
+import { inactiveRootClosure, readPin, rootStoreId, SnapshotStore } from "../src/snapshot-store.ts";
 import { checkDirectory, directoryNames, regularFile } from "../src/storage-maintenance.ts";
-import { HistorySource } from "./file-history-source.ts";
+import { HistorySource, Unresolved } from "./file-history-source.ts";
 
 type Entry = Parameters<CheckTree>[1][number];
 type Files = Map<string, Entry>;
@@ -57,53 +58,77 @@ export class FileReferences {
 		for (const id of ids) this.owners.set(id, (this.owners.get(id) ?? root) === root ? root : "");
 	}
 
-	async scopes(root: string, workspace: string, ids: Set<string>) {
-		const { checkpoints, cursors } = this.at(root);
+	async scopes(root: string, workspace: string, ids: Set<string>, selected = false) {
+		const touches = (a: string, b: string) => ids.has(a) || ids.has(b);
+		const local = (a: string, b: string) => ids.has(a) && ids.has(b);
+		const records = this.at(root);
+		const checkpoints = records.checkpoints.filter(cp => !selected || touches(cp.beforeManifestId, cp.afterManifestId));
+		const cursors = records.cursors.filter(({ cursor: c }) => !selected || touches(c.targetManifestId, c.rollbackManifestId));
 		if (!checkpoints.length) throw new Error("没有可核验的检查点");
 		const byId = new Map(checkpoints.map(cp => [cp.checkpointId, cp]));
 		if (byId.size !== checkpoints.length) throw new Error("跨会话检查点 ID 重复");
-		for (const cp of checkpoints) {
-			if (![cp.beforeManifestId, cp.afterManifestId].every(id => ids.has(id) && this.refs.paths.has(id))) {
-				throw new Error("检查点缺少一端或归属不明");
-			}
-		}
+		// 分库迁移只缩小能独立证明的清单。跨库的另一端不在本次交换内，原样保留本端，绝不借用外库补全。
+		const keep = new Set<string>();
+		const preserve = (...keys: string[]) => {
+			if (!selected) throw new Error("有受保护或外部会话引用");
+			for (const key of keys) if (ids.has(key)) keep.add(key);
+		};
 		for (const id of ids) {
-			if (this.refs.protected.has(id) || (this.owners.get(id) ?? root) !== root) throw new Error("有受保护或外部会话引用");
+			if (this.refs.protected.has(id) || (this.owners.get(id) ?? root) !== root) preserve(id);
+			for (const other of this.refs.pairs.get(id) ?? []) if (!ids.has(other)) preserve(id);
+		}
+		for (const cp of checkpoints) {
+			const pair = [cp.beforeManifestId, cp.afterManifestId];
+			if (!pair.every(id => ids.has(id) && this.refs.paths.has(id))) preserve(...pair);
 		}
 		const transactionsRoot = join(root, "transactions"), journal = new JournalStore({ transactionsRoot });
 		if (cursors.some(c => c.workspace !== workspace)) throw new Error("游标工作区不符");
 		const pending = new Map(cursors.map(c => [c.cursor.opId, c.cursor]));
 		if (pending.size !== cursors.length) throw new Error("游标重复");
 		const required = new Map<string, Set<string>>();
+		const transactions: string[] = [];
 		for (const id of (await optionalNames(transactionsRoot)).sort()) {
 			const dir = join(transactionsRoot, id);
 			await checkDirectory(dir);
 			for (const file of ["descriptor.json", "restore-plan.json", "state.json"]) await regularFile(join(dir, file));
-			const { descriptor: d, state, plan } = await journal.load(id);
+			const { descriptor: d, state, plan, preserveCurrent } = await journal.load(id);
+			if (state.phase !== "COMMITTED" && state.phase !== "ABORTED") throw new Error("存在未完成的恢复事务");
+			const { rollbackManifestId: rollback, targetManifestId: target } = d;
+			if (selected && !touches(rollback, target)) continue;
 			const restore = plan as RestorePlan;
 			const cursor = pending.get(id);
-			if (state.phase !== "COMMITTED" || !cursor || d.workspaceIdentity !== workspace || d.checksum !== cursor.descriptorChecksum ||
-				!hasValidPlanDigest(restore) || restore.currentManifestId !== d.rollbackManifestId || restore.targetManifestId !== d.targetManifestId ||
-				canonicalJson(restore.scopePaths) !== canonicalJson(d.scopePaths) ||
-				d.action !== cursor.action || d.rollbackManifestId !== cursor.rollbackManifestId || d.targetManifestId !== cursor.targetManifestId ||
-				canonicalJson(d.sessionIdentity) !== canonicalJson(cursor.sessionIdentity) || !d.coverage.startsWith("paths:") || d.scopePaths.includes(".")) {
-				throw new Error("存在未完成或不可核验的恢复事务");
+			if (d.workspaceIdentity !== workspace || !hasValidPlanDigest(restore) || restore.currentManifestId !== rollback ||
+				restore.targetManifestId !== target || !Array.isArray(restore.writePaths) || !Array.isArray(restore.deletePaths) ||
+				(restore.scopePaths && canonicalJson(restore.scopePaths) !== canonicalJson(d.scopePaths)) ||
+				(cursor && (state.phase !== "COMMITTED" || d.checksum !== cursor.descriptorChecksum || d.action !== cursor.action ||
+					rollback !== cursor.rollbackManifestId || target !== cursor.targetManifestId ||
+					canonicalJson(d.sessionIdentity) !== canonicalJson(cursor.sessionIdentity)))) {
+				throw new Error("存在不可核验的恢复事务");
 			}
+			transactions.push(state.checksum);
 			pending.delete(id);
-			for (const key of [d.targetManifestId, d.rollbackManifestId]) {
-				if (!ids.has(key)) throw new Error("游标指向库外清单");
+			// 缺游标、已中止、保留现场、旧版无范围计划都不是释放依据。仍将两端列入本库保护集。
+			if (!cursor || preserveCurrent || !local(rollback, target) || !restore.scopePaths ||
+				!d.coverage.startsWith("paths:") || d.scopePaths.includes(".")) {
+				preserve(target, rollback);
+				continue;
+			}
+			const scope = new Set(d.scopePaths);
+			if ([...restore.writePaths, ...restore.deletePaths].some(p => !scope.has(p))) throw new Error("恢复计划超出事务范围");
+			for (const key of [target, rollback]) {
 				const paths = required.get(key) ?? new Set<string>();
-				for (const path of d.scopePaths) paths.add(path);
+				for (const path of scope) paths.add(path);
 				required.set(key, paths);
 			}
 			if (cursor.action === "undo" && cursor.redoStack.length) {
 				const cp = byId.get(cursor.redoStack.at(-1)!);
-				if (!cp) throw new Error("重做来源不明");
-				for (const path of cp.changedPaths) required.get(d.rollbackManifestId)!.add(path);
+				if (!cp || canonicalJson(cp.sessionIdentity) !== canonicalJson(cursor.sessionIdentity)) preserve(target, rollback);
+				else for (const path of cp.changedPaths) required.get(rollback)!.add(path);
 			}
 		}
 		if (pending.size) throw new Error("游标缺少对应事务");
-		return { required, checkpoints, cursors: cursors.length };
+		const binding = checksum(canonicalJson([transactions, [...keep].sort(), checkpoints.map(cp => cp.checksum), cursors.map(c => c.cursor.checksum)]));
+		return { required, checkpoints, cursors: cursors.length, transactions: transactions.length, keep, binding };
 	}
 }
 
@@ -118,13 +143,16 @@ interface Database {
 	files: Map<string, Files>;
 	blobs: Map<string, number>;
 	trees: Map<string, Buffer>;
+	subtrees: Map<string, string[]>;
+	originalTrees: Set<string>;
 }
 
 /** 使用清单内的原根身份逐库验树。版本相同但根不同也不能相互代替。 */
 async function readDatabase(db: Database, git: RunGit) {
 	let count = 0;
 	const referenced = new Set<string>();
-	const { info } = await inventory(db.objects, new Set(db.closures.keys()), git, 1024, (tree, entries) => {
+	const { info } = await inventory(db.objects, new Set(db.closures.keys()), git, 1024, (tree, entries, subtrees) => {
+		db.subtrees.set(tree, subtrees);
 		count += entries.length;
 		if (count > 1_000_000) throw new Error("历史树超过离线核验预算");
 		entries.sort((a, b) => a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0);
@@ -142,35 +170,59 @@ function same(a: Entry, b?: Entry) {
 	return a.objectId === b?.objectId && a.mode === b.mode && a.size === b.size;
 }
 
-export async function planHistory(root: string, source: string, name: string, workspace: string, refs: FileReferences, git: RunGit) {
+export async function planHistory(root: string, source: string, name: string, workspace: string, refs: FileReferences, git: RunGit,
+	selected: boolean, pins: string[]) {
 	const directory = join(source, "stores", name), store = new Source({ storeRoot: source });
 	const ids = (await directoryNames(join(directory, "manifests"))).sort().map(file => {
 		if (!/^[a-f0-9]{64}\.json$/.test(file)) throw new Error("未知清单");
 		return file.slice(0, -5) as ManifestId;
 	});
-	const { required, checkpoints, cursors } = await refs.scopes(root, workspace, new Set(ids));
+	const { required, checkpoints, cursors, transactions, keep, binding } = await refs.scopes(root, workspace, new Set(ids), selected);
+	for (const path of pins) {
+		const id = path.slice(5, -5) as ManifestId;
+		if (!ids.includes(id) || !await readPin(join(directory, path), id)) throw new Error("固定引用无法核验");
+		keep.add(id);
+	}
 	const manifests = new Map<string, SnapshotManifest>(), databases = new Map<string, Database>();
 	const scopes = new Map<string, Set<string>>();
+	let proofBytes = 0;
+	const proofArrays = new WeakSet<readonly string[]>();
 	for (const id of ids) {
 		const m = await store.read(id);
 		const legacy = required.get(id);
 		const cursorOnly = legacy && !refs.refs.pairs.has(id) && m.coverage === "paths:" + checksum(canonicalJson([...legacy].sort()));
-		if (m.manifestId !== id || m.slimSourceId || m.scopePaths || m.workspaceIdentity !== workspace ||
-			(!["complete", empty].includes(m.coverage) && !cursorOnly)) {
-			throw new Error("已有路径快照、来源不明或非完整历史");
-		}
+		if (m.manifestId !== id || m.slimSourceId || m.workspaceIdentity !== workspace) throw new Error("已有迁移记录或来源不明");
 		const paths = m.coverage !== "complete" ? new Set<string>() : refs.refs.scope(m, root);
-		if (!paths) throw new Error("无法确定原始范围");
-		scopes.set(id, new Set([...paths, ...(legacy ?? [])]));
+		if (!paths || m.scopePaths || (!["complete", empty].includes(m.coverage) && !cursorOnly)) {
+			if (!selected) throw new Error("已有路径快照或无法确定原始范围");
+			keep.add(id);
+		}
+		scopes.set(id, new Set([...(paths ?? []), ...(legacy ?? [])]));
 		manifests.set(id, m);
 		for (const r of m.roots) {
+			if (selected && r.state === "uninitialized" && r.relativeRoot !== "." && !r.treeId &&
+				r.objectClosure === inactiveRootClosure(r)) continue;
 			if (r.state !== "active" || !r.treeId) throw new Error("根不可用");
+			if (r.ignoredPresentPaths.length && !proofArrays.has(r.ignoredPresentPaths)) {
+				proofArrays.add(r.ignoredPresentPaths);
+				proofBytes += Buffer.byteLength(JSON.stringify(r.ignoredPresentPaths));
+				if (proofBytes > 256 * 1024 ** 2) throw new Error("忽略路径证明超出离线核验预算");
+			}
 			const key = rootStoreId(r);
 			const db = databases.get(key) ?? { objects: join(directory, "roots", key, "git", "objects"),
-				closures: new Map(), files: new Map(), blobs: new Map(), trees: new Map() };
+				closures: new Map(), files: new Map(), blobs: new Map(), trees: new Map(), subtrees: new Map(), originalTrees: new Set<string>() };
 			if ((db.closures.get(r.treeId) ?? r.objectClosure) !== r.objectClosure) throw new Error("同一树的闭包冲突");
 			db.closures.set(r.treeId, r.objectClosure);
 			databases.set(key, db);
+		}
+	}
+	// 拓扑变化只能兼容读取，不能把子根的出现或消失解释成普通文件增删。
+	for (const [id, m] of manifests) for (const other of refs.refs.pairs.get(id) ?? []) {
+		const peer = manifests.get(other);
+		if (!peer || peer.topologyFingerprint !== m.topologyFingerprint || peer.coverage !== m.coverage) {
+			if (!selected) throw new Error("检查点拓扑或覆盖范围不一致");
+			keep.add(id);
+			if (peer) keep.add(other);
 		}
 	}
 	for (const key of await directoryNames(join(directory, "roots"))) {
@@ -182,9 +234,19 @@ export async function planHistory(root: string, source: string, name: string, wo
 	const changes = new Map<CheckpointRecord, string>();
 	for (const cp of checkpoints) {
 		if (!cp.changedPaths.length && !cp.review?.length) continue;
-		const result = await reader.changes(cp, workspace);
-		if (result.archiveOnly) throw new Error("存在只能归档的检查点");
-		changes.set(cp, checksum(canonicalJson(result.changes)));
+		if (keep.has(cp.beforeManifestId) || keep.has(cp.afterManifestId)) {
+			for (const id of [cp.beforeManifestId, cp.afterManifestId]) if (manifests.has(id)) keep.add(id);
+			continue;
+		}
+		try {
+			const result = await reader.changes(cp, workspace);
+			if (result.archiveOnly) throw new Unresolved("存在只能归档的检查点");
+			changes.set(cp, checksum(canonicalJson(result.changes)));
+		} catch (error) {
+			if (!selected || !(error instanceof Unresolved)) throw error;
+			keep.add(cp.beforeManifestId);
+			keep.add(cp.afterManifestId);
+		}
 	}
 
 	// 除日志声明的路径，还保留每对原树的全部净变化（包括老手动屏障、模式和删除）。
@@ -194,9 +256,10 @@ export async function planHistory(root: string, source: string, name: string, wo
 		[m.topologyFingerprint, root, e.mode, e.objectId, e.relativePath].join("\0");
 	for (const [id, m] of manifests) for (const other of refs.refs.pairs.get(id) ?? []) {
 		const peer = manifests.get(other);
-		if (!peer || peer.topologyFingerprint !== m.topologyFingerprint || peer.coverage !== m.coverage) throw new Error("检查点拓扑或覆盖范围不一致");
-		if (id > other || m.coverage === empty) continue;
+		if (!peer || id > other || m.coverage !== "complete" || peer.coverage !== "complete" ||
+			peer.topologyFingerprint !== m.topologyFingerprint || (keep.has(id) && keep.has(other))) continue;
 		for (const [i, r] of m.roots.entries()) {
+			if (!r.treeId) continue;
 			const db = databases.get(rootStoreId(r))!;
 			const left = db.files.get(r.treeId!)!, right = db.files.get(peer.roots[i]!.treeId!)!;
 			const add = (local: string) => {
@@ -212,11 +275,31 @@ export async function planHistory(root: string, source: string, name: string, wo
 	}
 	const output = new Map<string, Buffer>(), targets = new Map<ManifestId, SnapshotManifest>();
 	let versions = 0, unbound = 0;
+	const proofs = new Set<string>();
 	for (const [id, m] of manifests) {
+		if (keep.has(id)) {
+			// 保留原始字节、压缩证明及整棵树；不把归档端点伪装成可恢复的文件范围。
+			const bytes = await readFile(join(directory, "manifests", id + ".json"));
+			const raw = JSON.parse(bytes.toString("utf8"));
+			if (raw.format === "pi-undo:compact-v1") for (const r of raw.manifest.roots) {
+				if (!Array.isArray(r.ignoredPresentPaths)) proofs.add(r.ignoredPresentPaths.gzip);
+			}
+			for (const r of m.roots) {
+				if (!r.treeId) continue;
+				const db = databases.get(rootStoreId(r))!;
+				if (db.originalTrees.has(r.treeId!)) continue;
+				db.originalTrees.add(r.treeId!);
+				for (const oid of db.subtrees.get(r.treeId!)!) db.originalTrees.add(oid);
+				for (const e of db.files.get(r.treeId!)!.values()) db.blobs.set(e.objectId, e.size);
+			}
+			output.set(id, bytes);
+			targets.set(m.manifestId, m);
+			continue;
+		}
 		const paths = scopes.get(id)!;
 		if (m.coverage === "complete" && !refs.refs.pairs.has(id)) {
 			unbound++;
-			for (const r of m.roots) for (const e of databases.get(rootStoreId(r))!.files.get(r.treeId!)!.values()) {
+			for (const r of m.roots) if (r.treeId) for (const e of databases.get(rootStoreId(r))!.files.get(r.treeId)!.values()) {
 				if (!witnessed.has(keyOf(m, r.relativeRoot, e))) paths.add(r.relativeRoot === "." ? e.relativePath : r.relativeRoot + "/" + e.relativePath);
 			}
 		}
@@ -224,7 +307,15 @@ export async function planHistory(root: string, source: string, name: string, wo
 		const parts = new Map<string, PathRoot>(), versionsByRoot = new Map<string, Entry[]>();
 		const local = fileScopes(m.roots, [...paths].sort());
 		for (const r of m.roots) {
-			const db = databases.get(rootStoreId(r))!, scope = local.get(r.relativeRoot)!;
+			const scope = local.get(r.relativeRoot)!;
+			if (!r.treeId) {
+				// 保留未初始化子仓库的边界，不创建 Git 树，也不为其子路径签发缺失证明。
+				if (scope.length) throw new Error("文件范围落入未初始化的子仓库");
+				const root = { ...r, coverage: "none" };
+				parts.set(r.relativeRoot, { scope, root: { ...root, ignoreClosure: ignoredPresentClosure(root) } });
+				continue;
+			}
+			const db = databases.get(rootStoreId(r))!;
 			const tree = projectTree([...db.files.get(r.treeId!)!.values()], scope, true);
 			if (!tree) throw new Error("文件与目录边界不可投影");
 			if (m.coverage !== "complete" && tree.treeId !== r.treeId) throw new Error("游标范围未完整覆盖原树");
@@ -240,7 +331,9 @@ export async function planHistory(root: string, source: string, name: string, wo
 		output.set(target.manifestId, target === m ? Buffer.from(canonicalJson(m)) : encodeFileVersions(target, versionsByRoot));
 		targets.set(m.manifestId, target);
 	}
-	return { workspace, changes, databases, output, targets, versions, unbound, checkpoints: checkpoints.length, cursors };
+	for (const db of databases.values()) for (const tree of db.trees.keys()) db.originalTrees.delete(tree);
+	return { workspace, changes, databases, output, targets, versions, unbound, checkpoints: checkpoints.length, cursors,
+		transactions, binding, preserved: keep.size, proofs: [...proofs].sort() };
 }
 
 export type FilePlan = Awaited<ReturnType<typeof planHistory>>;

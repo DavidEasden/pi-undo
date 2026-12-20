@@ -867,11 +867,11 @@ describe("RestoreEngine", () => {
 		expect(await readFile(join(repository.root, "LICENSE"), "utf8")).toBe("MIT\n");
 	});
 
-	it("全局缓存回收核验索引和包，不动其他固定引用、未知文件和正式快照", async () => {
+	it.for(["", "2026-01-02T03-04-05-000Z_00000000-0000-7000-8000-000000000001/forks"])("全局缓存回收核验索引和包，不动其他固定引用、未知文件和正式快照 %s", async child => {
 		if (!await nativeRestoreAvailable()) return;
 		const workspace = await temporaryRoot("pi-undo-cache-collect-workspace-");
 		const sessions = join(await temporaryRoot("pi-undo-cache-collect-"), "sessions");
-		const storeRoot = join(sessions, "--project--", ".pi-undo");
+		const storeRoot = join(sessions, "--project--", child, ".pi-undo");
 		const discovery = new RootDiscovery();
 		const store = new SnapshotStore({ storeRoot, discovery });
 		await writeFile(workspace, "a.txt", "旧");

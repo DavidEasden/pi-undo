@@ -1,13 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { lstat, realpath, statfs, unlink } from "node:fs/promises";
-import { basename, dirname, join, sep } from "node:path";
-import { checkPack, packBase } from "./git-object-analysis.ts";
+import { basename, dirname, join, relative, sep } from "node:path";
+import { checkPack, loosePath, OID, packBase } from "./git-object-analysis.ts";
 import { repackPending } from "./git-repack-transaction.ts";
 import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { probeNativeCapability } from "./native-capabilities.ts";
 import { nativeExecutable } from "./native-restore.ts";
-import { checkOperation, OperationError, operationProcessOptions, reportOperationProgress } from "./operation-context.ts";
-import { bytes, checkDirectory } from "./storage-maintenance.ts";
+import { checkOperation, OperationError, operationProcessOptions, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
+import { bytes, checkDirectory, directoryNames } from "./storage-maintenance.ts";
 
 const CAPABILITY = "dedup-objects-v1";
 const PACK_CAPABILITY = "dedup-packs-v1";
@@ -21,6 +21,11 @@ export interface DedupResult { readonly count: number; readonly size: number; re
 function privateRoot(stores: string) {
 	const base = dirname(stores);
 	return basename(base) === "files-v1" ? dirname(base) : base;
+}
+
+export function isSessionFork(parts: string[]) {
+	return parts.length === 2 && parts[1] === "forks" &&
+		/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(parts[0]!);
 }
 
 export function dedupReport(result: DedupResult | undefined, execute: boolean) {
@@ -62,7 +67,51 @@ export class NativeObjectDedup {
 		}
 		this.pending.clear();
 		this.queued = 0;
-		if (targets.size) await this.run(stores, targets, true);
+		if (!targets.size) return;
+		await this.run(stores, targets, true);
+		// 子会话仍持有独立对象。只对新发布的大文件尝试从本项目主库写时复制，不建立跨库读取依赖。
+		if (this.sessionsRoot && basename(dirname(stores)) === ".pi-undo") {
+			try { await this.shareWithProject(stores, store, targets); }
+			catch (error) { rethrowOperationFailure(error); }
+		}
+	}
+
+	private async shareWithProject(stores: string, store: string, targets: Map<string, ReadonlySet<string> | undefined>) {
+		const sessions = await realpath(this.sessionsRoot!);
+		const [project, ...child] = relative(sessions, dirname(dirname(stores))).split(sep);
+		if (basename(sessions) !== "sessions" || !project || !/^--.+--$/.test(project) || child.includes(".pi-undo") ||
+			(!/^run-\d+$/.test(child.at(-1) ?? "") && !isSessionFork(child))) return;
+		const main = join(sessions, project, ".pi-undo", "stores");
+		const pool = new NativeObjectDedup(sessions, this.executable, true);
+		if (!await pool.poolHelper(stores)) return;
+		const names = async (directory: string, first: string) => {
+			const list = (await directoryNames(directory)).filter(n => /^[a-f0-9]{64}$/.test(n));
+			return list.includes(first) ? [first, ...list.filter(n => n !== first)] : list;
+		};
+		// 优先尝试相同库和根；worktree 身份不同时按对象名寻找，限制后台探测量。
+		let budget = 512, batches = 8;
+		for (const name of (await names(main, store)).slice(0, 8)) {
+			const roots = join(main, name, "roots");
+			for (const [directory, ids] of targets) {
+				if (!ids?.size) continue;
+				const key = basename(dirname(dirname(directory)));
+				for (const root of (await names(roots, key)).slice(0, 64)) {
+					checkOperation();
+					const peer = join(roots, root, "git", "objects");
+					await checkDirectory(peer);
+					const matches = new Set<string>();
+					for (const id of ids) {
+						if (budget-- <= 0) break;
+						if (OID.test(id) && (await lstat(loosePath(peer, id)).catch(() => undefined))?.isFile()) matches.add(id);
+					}
+					if (matches.size) {
+						await pool.share(stores, new Map([[directory, matches]]), true, { directory: peer, kind: "loose" });
+						batches--;
+					}
+					if (budget <= 0 || !batches) return;
+				}
+			}
+		}
 	}
 
 	/** 执行与预演均由调用方持有当前库的写锁。只允许默认会话布局跨会话只读查找。 */
