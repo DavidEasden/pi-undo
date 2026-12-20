@@ -6,6 +6,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { migrateHistories, type Request } from "../scripts/migrate-file-history.ts";
 import { prepareCheckpointDiff } from "../src/diff-view.ts";
 import { canonicalJson, checksum, topologyFingerprint } from "../src/encoding.ts";
 import { loosePath, MiB } from "../src/git-object-analysis.ts";
@@ -104,6 +105,108 @@ async function legacy(child = false, multi = false) {
 		return { cp, root, base, file, dir, open, store, workspace, extra, bytes, id, objects, slim, pack, files, git, sessions };
 	} catch (e) { await closeHarness(h, dir); throw e; }
 }
+
+async function migrate(t: Awaited<ReturnType<typeof legacy>>, action: Request["action"], confirm?: string) {
+	// 隔离离线换库的全局维护锁，不与并行测试或真实窗口竞争。
+	vi.stubEnv("TMPDIR", join(t.sessions, ".."));
+	const [result] = await migrateHistories(t.sessions, [{ action, project: "--project--", confirm }]);
+	if ("error" in result!) throw new Error(result.error);
+	return result;
+}
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：独立验包、原子切换和回滚，旧 ID 可重启撤销、重做和树导航", async () => {
+	const t = await legacy();
+	const log = await readFile(t.file);
+	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"],
+		{ input: "既有孤立版本", encoding: "utf8" }).trim();
+	const preview = await migrate(t, "preview");
+	expect(preview.after).toBeLessThan(preview.before / 10);
+	expect((await t.store.loadManifest(t.cp.beforeManifestId)).coverage).toBe("complete");
+	await expect(migrate(t, "apply", "0".repeat(24))).rejects.toThrow("确认码");
+	await migrate(t, "apply", preview.code);
+	await migrate(t, "rollback", preview.code);
+	expect((await t.store.loadManifest(t.cp.beforeManifestId)).coverage).toBe("complete");
+	const { code } = await migrate(t, "preview");
+	await migrate(t, "apply", code);
+	await migrate(t, "finalize", code);
+	expect(execFileSync("git", ["--git-dir", t.git, "cat-file", "blob", orphan], { encoding: "utf8" })).toBe("既有孤立版本");
+	expect(await readFile(t.file)).toEqual(log);
+	expect((await readdir(t.root)).some(n => n.startsWith(".file-history-"))).toBe(false);
+	const fresh = new SnapshotStore({ storeRoot: t.root });
+	for (const id of [t.cp.beforeManifestId, t.cp.afterManifestId]) {
+		const m = await fresh.loadManifest(id);
+		expect(m.scopePaths).toEqual(["value.txt"]);
+		expect(m.slimSourceId).toBe(id);
+		await fresh.assertComplete(id);
+	}
+	const h = await t.open(t.file);
+	try {
+		expect((await (await prepareCheckpointDiff(fresh, t.cp)).loadAll())[0]!.diff).toBe("-1 before\n+1 修改");
+		await h.session.prompt("/undo");
+		expect(await readValue(t.workspace)).toBe("before\n");
+		await h.session.prompt("/redo");
+		expect(await readValue(t.workspace)).toBe("修改");
+		expect((await h.session.navigateTree(t.cp.userEntryId, { summarize: false })).cancelled).toBe(false);
+		expect(await readValue(t.workspace)).toBe("before\n");
+		expect(await readFile(t.extra)).toEqual(t.bytes);
+	} finally { await closeHarness(h, t.dir); }
+});
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：切换之前已撤销的检查点能在重启后重做", async () => {
+	const t = await legacy();
+	const first = await t.open(t.file);
+	try {
+		await first.session.prompt("/undo");
+		expect(await readValue(t.workspace)).toBe("before\n");
+	} finally { await closeHarness(first, t.dir); }
+	const log = await readFile(t.file);
+	const { code, cursors } = await migrate(t, "preview");
+	expect(cursors).toBe(1);
+	await migrate(t, "apply", code);
+	await migrate(t, "finalize", code);
+	expect(await readFile(t.file)).toEqual(log);
+	const next = await t.open(t.file);
+	try {
+		await next.session.prompt("/redo");
+		expect(await readValue(t.workspace)).toBe("修改");
+		expect(await readFile(t.extra)).toEqual(t.bytes);
+	} finally { await closeHarness(next, t.dir); }
+});
+
+it("文件历史：固定引用、日志副本、未知文件和未完成事务不允许换库", async () => {
+	const t = await legacy();
+	const { code } = await migrate(t, "preview");
+	await t.store.pin(t.cp.beforeManifestId, "保留");
+	await expect(migrate(t, "apply", code)).rejects.toThrow("固定引用");
+	await t.store.unpin(t.cp.beforeManifestId, "保留");
+	const fork = join(t.dir, "fork.jsonl");
+	await writeFile(fork, await readFile(t.file));
+	await expect(migrate(t, "preview")).rejects.toThrow();
+	await unlink(fork);
+	await writeFile(join(t.base, "用户文件"), "保留");
+	await expect(migrate(t, "preview")).rejects.toThrow("未知文件");
+	await unlink(join(t.base, "用户文件"));
+	await mkdir(join(t.root, "transactions", "op-pending"), { recursive: true });
+	await expect(migrate(t, "preview")).rejects.toThrow();
+	expect((await t.store.loadManifest(t.cp.afterManifestId)).coverage).toBe("complete");
+});
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：多根互不借用对象，切换后的新写入阻止回滚和删除原库", async () => {
+	const t = await legacy(false, true);
+	const { code } = await migrate(t, "preview");
+	await migrate(t, "apply", code);
+	const fresh = new SnapshotStore({ storeRoot: t.root });
+	const id = t.cp.afterManifestId;
+	expect((await fresh.loadManifest(id)).scopePaths).toEqual(["lib/repo/value.txt", "value.txt"]);
+	await fresh.assertComplete(id);
+	const file = (await fresh.listTree(id, "lib/repo")).find(e => e.relativePath === "value.txt")!;
+	expect(Buffer.from(await fresh.readBlob(id, "lib/repo", file.blobId!, "value.txt")).toString()).toBe("子修改");
+	await expect(fresh.readBlob(id, ".", file.blobId!, "value.txt")).rejects.toMatchObject({ code: "object_missing" });
+	await fresh.pin(id, "迁移后新引用");
+	for (const action of ["rollback", "finalize"] as const) await expect(migrate(t, action, code)).rejects.toThrow();
+	const old = new SnapshotStore({ storeRoot: join(t.root, ".file-history-" + code) });
+	expect((await old.loadManifest(id)).coverage).toBe("complete");
+});
 
 function delta(t: Awaited<ReturnType<typeof legacy>>, code?: string) {
 	return maintainSessions("delta-all", t.sessions, code !== undefined, () => true, undefined, 128, true, code);

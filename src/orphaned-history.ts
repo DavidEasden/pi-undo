@@ -77,7 +77,7 @@ function knownFile(path: string) {
 		/^objects\/pack\/pack-(?:[a-f0-9]{40}|[a-f0-9]{64})\.(?:pack|idx|rev|bitmap)$/.test(git));
 }
 
-async function inventory(directory: string) {
+export async function historyInventory(directory: string, allowCompactionMarker = false) {
 	const base = await stat(directory);
 	if (!base?.isDirectory() || !base.ino) throw new Error("快照库身份无效");
 	const hash = createHash("sha256");
@@ -96,7 +96,8 @@ async function inventory(directory: string) {
 				if ((path === "transactions" || path === "pins") && (await directoryNames(file)).length) throw new Error("有活动事务或固定引用");
 				await visit(file, path + "/");
 			} else {
-				if (!s.isFile() || s.nlink !== 1n || !knownFile(path)) throw new Error("快照库包含未知文件、链接或活动写入");
+				const marker = allowCompactionMarker && /^roots\/[a-f0-9]{64}\/git\/pi-undo-compact\.json$/.test(path);
+				if (!s.isFile() || s.nlink !== 1n || !(marker || knownFile(path))) throw new Error("快照库包含未知文件、链接或活动写入");
 				size += Number(s.size);
 			}
 		}
@@ -164,7 +165,7 @@ export async function orphanedHistory(sessionsRoot: string, execute: boolean, co
 			const ids = await new SnapshotStore({ storeRoot: root }).verifyHistoryOwner(name, workspace);
 			if (ids.some(id => references.protected.has(id) || (owners.has(id) && owners.get(id) !== root + "\0" + workspace) ||
 				(transactions.has(id) && transactions.get(id) !== root))) throw new Error("有跨会话、索引或版本依赖");
-			const candidate = { ...target, ...await inventory(path), count: ids.length };
+			const candidate = { ...target, ...await historyInventory(path), count: ids.length };
 			if (!approved) return candidate;
 			if (candidate.digest !== approved.digest || !ready(root) || (await activeStores(directory)).has(checksum(root))) {
 				throw new Error("候选库已变化或在用");
@@ -178,7 +179,7 @@ export async function orphanedHistory(sessionsRoot: string, execute: boolean, co
 			await rename(path, stage);
 			try {
 				await fsyncDirectory(stores);
-				if ((await inventory(stage)).digest !== candidate.digest || !await missing(workspace, sessions)) throw new Error("隔离复核失败");
+				if ((await historyInventory(stage)).digest !== candidate.digest || !await missing(workspace, sessions)) throw new Error("隔离复核失败");
 			} catch (error) {
 				if (!await stat(path)) {
 					await rename(stage, path);

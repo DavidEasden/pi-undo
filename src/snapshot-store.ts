@@ -15,6 +15,7 @@ import {
 	topologyFingerprint,
 } from "./encoding.ts";
 import { collectDurableCache } from "./durable-cache.ts";
+import { encodeFileVersions } from "./file-history-index.ts";
 import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
 import { LARGE_BLOB } from "./git-object-analysis.ts";
 import { GitObjectCompactor } from "./git-object-compactor.ts";
@@ -392,6 +393,7 @@ export class SnapshotStore {
 	private readonly recentManifestIds = new Map<string, ManifestId>();
 	private readonly validatedManifests = new WeakSet<SnapshotManifest>();
 	// Tree 与 blob 都由 object ID 内容寻址；缓存只复用已从私有 ODB 读取的不可变内容。
+	private readonly fileVersions = new WeakMap<SnapshotRoot, Map<string, CapturedTreeEntry>>();
 	private readonly treeEntriesCache = new Map<string, Promise<CapturedTreeEntry[]>>();
 	private readonly treeEntryCounts = new Map<string, number>();
 	private treeEntriesCachedCount = 0;
@@ -461,7 +463,7 @@ export class SnapshotStore {
 		if (root?.state !== "active" || !root.treeId) throw new SnapshotStoreError("object_missing", "大文件根树缺失");
 		const git = this.rootGitDirectory(dirname(dirname(path)), root);
 		await this.assertNoAlternates(git);
-		const items = await this.readTreeEntries(git, root.treeId, [relativeSafePath("/", entry.relativePath)]);
+		const items = await this.versionEntries(git, root, [relativeSafePath("/", entry.relativePath)]);
 		if (!items.some((v) => v.relativePath === entry.relativePath && v.objectId === entry.blobId && v.size === entry.size &&
 			v.mode === entry.mode)) throw new SnapshotStoreError("object_missing", "大文件不属于指定清单路径");
 		return stagedBlob(git, entry.blobId, entry.size);
@@ -571,6 +573,7 @@ export class SnapshotStore {
 			await checkDirectory(stores);
 			const directory = join(stores, basename(this.storeDirectory(source)));
 			let selected = 0;
+			const versions = new Map<string, CapturedTreeEntry[]>();
 			const roots: SnapshotRoot[] = [];
 			for (const root of source.roots) {
 				checkOperation();
@@ -607,6 +610,7 @@ export class SnapshotStore {
 				for (const entry of actual) {
 					if (entry.size >= IDLE_MIN_BYTES) this.dedup.remember(relative(stores, objects), entry.objectId);
 				}
+				versions.set(root.relativeRoot, actual);
 				roots.push({ ...root, coverage, ...proof, treeId: tree.treeId, objectClosure });
 			}
 			if (selected !== paths.length) throw new Error("临时快照范围包含根目录");
@@ -616,7 +620,7 @@ export class SnapshotStore {
 			const manifest = assertManifest({ ...content, manifestId: checksum(canonicalJson(content)) });
 			await this.touchStore(directory);
 			const path = join(directory, "manifests", manifest.manifestId + MANIFEST_SUFFIX);
-			await writeContentAddressed(path, Buffer.from(canonicalJson(manifest)), 0o600);
+			await writeContentAddressed(path, encodeFileVersions(manifest, versions), 0o600);
 			this.manifestLocations.set(manifest.manifestId, path);
 			return this.loadManifest(manifest.manifestId, { immutable: true });
 		});
@@ -1190,7 +1194,8 @@ export class SnapshotStore {
 			const directory = dirname(dirname(manifestPath));
 			if (manifest && entry.stamps) await verifyProofStamps(directory, entry.stamps);
 			if (manifest === undefined) {
-				const { value, stamps } = await decodeManifest(directory, bytes, inspection?.cache);
+				const decoded = await decodeManifest(directory, bytes, inspection?.cache);
+				const { value, stamps } = decoded;
 				const target = slimTarget(value, id);
 				if (target) {
 					if (!allowLink || this.objectDirectories !== SnapshotStore.prototype.objectDirectories) throw new Error("不支持的精简引用");
@@ -1204,6 +1209,9 @@ export class SnapshotStore {
 				entry.stamps = stamps;
 				if (manifest.manifestId !== id) {
 					throw new SnapshotStoreError("manifest_invalid", "manifest 文件名与内容 ID 不一致");
+				}
+				if ("index" in decoded && decoded.index) {
+					for (const [root, entries] of decoded.index) this.fileVersions.set(root, entries);
 				}
 				if (immutable) {
 					freezeParsedJson(manifest);
@@ -1309,7 +1317,7 @@ export class SnapshotStore {
 		const storeDirectory = dirname(dirname(manifestPath));
 		const gitDirectory = this.rootGitDirectory(storeDirectory, root);
 		try {
-			const treeEntries = await this.readTreeEntries(gitDirectory, root.treeId, rootScopePaths);
+			const treeEntries = await this.versionEntries(gitDirectory, root, rootScopePaths);
 			const directories = treeDirectoryPaths(treeEntries);
 			const symlinkEntries = treeEntries.filter((entry) => entry.mode === 0o120000);
 			if (symlinkEntries.length > 0) await this.preloadBlobBytes(gitDirectory, symlinkEntries);
@@ -1385,8 +1393,8 @@ export class SnapshotStore {
 					throw new SnapshotStoreError("object_missing", "指定 root 没有可读取的 tree");
 				}
 				const gitDirectory = this.rootGitDirectory(storeDirectory, root);
-				const entries = await this.readTreeEntries(gitDirectory, root.treeId);
-				const byPath = new Map(entries.map((entry) => [entry.relativePath, entry]));
+				const byPath = this.fileVersions.get(root) ?? new Map((await this.readTreeEntries(gitDirectory, root.treeId))
+					.map((entry) => [entry.relativePath, entry]));
 				const unique = grouped.get(gitDirectory) ?? new Map<string, CapturedTreeEntry>();
 				for (const request of rootRequests) {
 					const safeRelativePath = relativeSafePath("/", request.relativePath!);
@@ -1441,7 +1449,7 @@ export class SnapshotStore {
 			const missingByTree = new Map<string, { gitDirectory: string; treeId: string; paths: string[] }>();
 			for (const request of requests) {
 				const root = roots.get(request.rootPath);
-				if (root === undefined || root.state !== "active" || root.treeId === null || request.relativePath === undefined) continue;
+				if (root === undefined || root.state !== "active" || root.treeId === null || request.relativePath === undefined || this.fileVersions.has(root)) continue;
 				const gitDirectory = this.rootGitDirectory(storeDirectory, root);
 				const safeRelativePath = relativeSafePath("/", request.relativePath);
 				const knownKey = treeBlobMembershipKey(gitDirectory, root.treeId, safeRelativePath);
@@ -1477,8 +1485,13 @@ export class SnapshotStore {
 				const safeRelativePath = request.relativePath === undefined
 					? undefined
 					: relativeSafePath("/", request.relativePath);
-				if (safeRelativePath === undefined) {
-					const entries = await this.readTreeEntries(gitDirectory, root.treeId);
+				const versions = this.fileVersions.get(root);
+				if (versions && safeRelativePath !== undefined) {
+					if (versions.get(safeRelativePath)?.objectId !== request.blobId) {
+						throw new SnapshotStoreError("object_missing", "blob 不属于指定文件版本");
+					}
+				} else if (safeRelativePath === undefined) {
+					const entries = await this.versionEntries(gitDirectory, root);
 					if (!entries.some((entry) => entry.objectId === request.blobId)) {
 						throw new SnapshotStoreError("object_missing", "blob 不属于指定 root tree");
 					}
@@ -3045,6 +3058,15 @@ export class SnapshotStore {
 				throw error;
 			}
 		}
+	}
+
+	/** 正常读直接使用已核验的文件表。完整性检查和维护仍独立核验磁盘上的 Git 路径树。 */
+	private async versionEntries(git: string, root: SnapshotRoot, paths?: readonly string[]) {
+		const versions = this.fileVersions.get(root);
+		if (!versions) return this.readTreeEntries(git, root.treeId!, paths);
+		const scope = paths && new Set(paths.map(path => relativeSafePath("/", path)));
+		const entries = [...versions.values()];
+		return scope ? entries.filter(e => treeScopeContains(scope, e.relativePath)) : entries;
 	}
 
 	private async readTreeEntries(

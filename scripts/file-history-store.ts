@@ -1,0 +1,99 @@
+import { mkdir, mkdtemp, readFile, rm, statfs } from "node:fs/promises";
+import { dirname, join } from "node:path";
+
+import { fsyncDirectory, fsyncFile, writeBytesExclusive } from "../src/atomic-fs.ts";
+import { canonicalJson, checksum } from "../src/encoding.ts";
+import { inventory, MiB, OID, type RunGit } from "../src/git-object-analysis.ts";
+import { verifier } from "../src/git-repack.ts";
+import { publishTrees, treeObjectClosure } from "../src/path-snapshot.ts";
+import { rootStoreId, SnapshotStore } from "../src/snapshot-store.ts";
+import { directoryNames } from "../src/storage-maintenance.ts";
+import type { FilePlan } from "./file-history-plan.ts";
+import { HistorySource } from "./file-history-source.ts";
+
+/** Git 即使指定包的输出路径也会在活动对象库中创建临时文件。借读目录必须是独立的空库。 */
+async function packBlobs(directory: string, objects: string, pack: string, ids: string[], git: RunGit) {
+	if (/[\r\n]/.test(objects)) throw new Error("源库路径不可安全借读");
+	const borrowed = await mkdtemp(join(dirname(directory), ".borrow-"));
+	try {
+		await mkdir(join(borrowed, "info"));
+		await mkdir(join(borrowed, "pack"));
+		await writeBytesExclusive(join(borrowed, "info", "alternates"), Buffer.from(objects + "\n"), 0o600);
+		return (await git(borrowed, ["pack-objects", "-q", "--delta-base-offset", join(pack, "pack")], ids.join("\n") + "\n")).trim();
+	} finally { await rm(borrowed, { recursive: true, force: true }); }
+}
+
+export async function buildHistory(directory: string, plan: FilePlan, git: RunGit) {
+	let raw = 0;
+	for (const db of plan.databases.values()) for (const size of db.blobs.values()) raw += size;
+	const disk = await statfs(dirname(directory), { bigint: true });
+	if (disk.bavail * disk.bsize < BigInt(raw + 256 * MiB)) throw new Error("临时空间不足");
+	await mkdir(directory, { mode: 0o700 });
+	const write = (file: string, data: Buffer | string) => writeBytesExclusive(file, Buffer.from(data), 0o600);
+	for (const name of ["manifests", "roots", "transactions"]) await mkdir(join(directory, name));
+	for (const [key, db] of plan.databases) {
+		const repo = join(directory, "roots", key, "git"), objects = join(repo, "objects"), pack = join(objects, "pack");
+		await mkdir(pack, { recursive: true });
+		await mkdir(join(objects, "info"));
+		await mkdir(join(repo, "refs"));
+		await write(join(repo, "HEAD"), "ref: refs/heads/main\n");
+		await write(join(repo, "config"), "[core]\n\tbare = true\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n");
+		if (db.blobs.size) {
+			const hash = await packBlobs(directory, db.objects, pack, [...db.blobs.keys()], git);
+			if (!OID.test(hash)) throw new Error("未生成独立内容包");
+			for (const suffix of [".pack", ".idx"]) await fsyncFile(join(pack, "pack-" + hash + suffix));
+			await fsyncDirectory(pack);
+		}
+		await publishTrees(objects, db);
+		await fsyncDirectory(repo);
+		await fsyncDirectory(dirname(repo));
+	}
+	await fsyncDirectory(join(directory, "roots"));
+	for (const [id, bytes] of plan.output) await write(join(directory, "manifests", id + ".json"), bytes);
+	// 旧 leaf-cache 的命中只证明原对象库曾经拥有某个 blob，换库后必须使其失效。
+	await write(join(directory, "gc.json"), JSON.stringify({ schemaVersion: 1, lastUsedAt: Date.now() }));
+	await fsyncDirectory(directory);
+	await fsyncDirectory(dirname(directory));
+}
+
+/** 核验独立包的每一个对象和落盘树，不从源库补齐差量基底。再用运行时从旧 ID 回读。 */
+export async function verifyHistory(directory: string, plan: FilePlan, git: RunGit, empty: string) {
+	const verify = verifier(git, empty, undefined, 1024);
+	for (const [key, db] of plan.databases) {
+		const objects = join(directory, "roots", key, "git", "objects");
+		const closures = new Map<string, string>();
+		for (const m of plan.targets.values()) for (const r of m.roots) {
+			if (r.treeId && rootStoreId(r) === key) closures.set(r.treeId, r.objectClosure);
+		}
+		const { sources, info } = await inventory(objects, new Set(closures.keys()), git, 1024, (tree, entries) => {
+			entries.sort((a, b) => a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0);
+			if (treeObjectClosure(tree, entries) !== closures.get(tree)) throw new Error("落盘树闭包不一致");
+		});
+		if (info.size !== db.blobs.size + db.trees.size) throw new Error("对象数不符");
+		for (const [id, size] of db.blobs) {
+			const entry = info.get(id);
+			if (entry?.type !== "blob" || entry.size !== size) throw new Error("文件版本缺失或长度不符");
+		}
+		const packs = sources.filter(item => item.kind === "pack");
+		if (packs.length !== Number(db.blobs.size > 0)) throw new Error("独立包数量异常");
+		for (const { hash } of packs) {
+			const ids = await verify(join(objects, "pack", "pack-" + hash), hash, false);
+			if (ids.size !== db.blobs.size || [...ids].some(id => !db.blobs.has(id))) throw new Error("独立包对象集合不符");
+		}
+	}
+	const storeRoot = dirname(dirname(directory));
+	const reader = new HistorySource(storeRoot, git);
+	for (const [cp, expected] of plan.changes) {
+		const { archiveOnly, changes } = await reader.changes(cp, plan.workspace);
+		if (archiveOnly || checksum(canonicalJson(changes)) !== expected) throw new Error("检查点两端文件版本与迁移前不同");
+	}
+	const store = new SnapshotStore({ storeRoot });
+	const files = join(directory, "manifests");
+	if ((await directoryNames(files)).length !== plan.output.size) throw new Error("清单数变化");
+	for (const [id, bytes] of plan.output) {
+		if (!bytes.equals(await readFile(join(files, id + ".json")))) throw new Error("文件版本表已变化");
+	}
+	for (const [id, target] of plan.targets) {
+		if ((await store.loadManifest(id)).manifestId !== target.manifestId) throw new Error("历史 ID 回读失败");
+	}
+}

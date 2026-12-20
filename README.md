@@ -104,6 +104,16 @@ The preview builds and verifies temporary packs. Eligible private loose objects 
 
 **Reclaim restore caches:** preview with `/undo-gc --cache --all --dry-run --details`, then remove `--dry-run` to apply. The next restore may take longer. New prebuilt packs skip payloads above 8 MiB across both versions. Each backend's cache index targets at most 16 packs and 32 MiB of pack data, not a limit on history or recovery transactions.
 
+**Offline file-history rebuild (source checkout):** New Git tool checkpoints store per-path content IDs, modes and absences. Older manifests remain readable. Upgrade all windows, back up your sessions, close the target project and pause writers. From the repository root on macOS or Linux with atomic directory exchange, Node.js, Git and Python 3, run:
+
+```sh
+node --experimental-transform-types scripts/migrate-file-history.ts "$HOME/.pi/agent/sessions" '--project-directory--' preview
+```
+
+Use the exact directory name under `sessions`. Preview independently rebuilds and verifies the store and reports logical bytes and a confirmation code. Replace `preview` with `apply <code>` to switch atomically, retaining the original in `.pi-undo/.file-history-<code>`. **Before reopening the project**, use `rollback <code>` to undo the switch or `finalize <code>` to reverify and permanently remove the original to reclaim space. Changed stores are not overwritten or discarded. If interrupted, inspect the staging directory rather than deleting it manually.
+
+This mode does not read the live workspace, edit session logs, or expire versions by age or size. It retains actual checkpoint differences, recorded and review paths, verified cursor dependencies, and unique versions from unbound observations. **Unchanged directory copies are not retained as backups**, even if the original files have since been deleted. Only single private Git stores are eligible. Pins, active windows, missing versions, unverifiable transactions and unsupported mixed formats block migration. Migration does not grant file write permissions to legacy records without ownership evidence.
+
 **Migrate older snapshots by checkpoint:** back up the sessions, upgrade all windows and close the target workspaces. From another workspace, run `/undo-gc --delta --all --dry-run --details`. Omitting `--dry-run` still only previews. Check the estimated net savings and the skipped stores. To apply, use the exact `/undo-gc --delta --all --confirm <code>` command from the report. If interrupted, preview again and use the new report.
 
 This mode compares both sides of each verified checkpoint, including supported manual restore boundaries. It keeps actual differences, recorded changes and paths awaiting review. Only unchanged ordinary files that still match the workspace can lose their snapshot copies. An unbound snapshot also needs evidence from a verified checkpoint pair in the same Git root. Original IDs still resolve without rewriting session logs, but omitted files can no longer be recovered from these snapshots. Logical savings and estimated disk savings are separate; neither is a guarantee of free space.

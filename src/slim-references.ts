@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 
 import { assertCursor, canonicalJson, checksum } from "./encoding.ts";
-import type { SnapshotManifest } from "./model.ts";
+import type { CheckpointRecord, CursorState, SnapshotManifest } from "./model.ts";
 import { checkOperation, reportOperationProgress } from "./operation-context.ts";
 import { checkpointFromEntry, isCheckpointChainTrusted, type SessionEntry } from "./session-state.ts";
 import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
@@ -61,7 +61,10 @@ export class SlimReferences {
 
 	/** 失效库整库回收只核对引用来源，不按可投影路径认领或精简检查点。 */
 	constructor(private readonly onRecord?: (root: string, workspace: string | undefined, ids: string[]) => void,
-		readonly baseline = false, readonly delta = false) {}
+		readonly baseline = false, readonly delta = false, private readonly migration?: {
+			checkpoint(root: string, record: CheckpointRecord): void;
+			cursor(root: string, workspace: string, cursor: CursorState): void;
+		}) {}
 
 	private pair(left: string, right: string) {
 		for (const key of [left, right]) {
@@ -121,6 +124,7 @@ export class SlimReferences {
 						const cp = checkpointFromEntry(entry, data.sessionIdentity);
 						if (seen.has(cp.checkpointId)) throw new Error("检查点 ID 重复");
 						seen.add(cp.checkpointId);
+						this.migration?.checkpoint(owner, cp);
 						let trusted = !!header && isCheckpointChainTrusted(cp, entry.id, positions, entries);
 						// 文件顺序包含分叉。不能仅凭一个更早出现的用户节点授权另一条分支上的投影。
 						let ancestor: string | null | undefined = cp.endLeafId;
@@ -161,6 +165,12 @@ export class SlimReferences {
 						break;
 					case "pi-undo:cursor": {
 						const cursor = assertCursor(data);
+						// 离线换库另行核对每一份已提交事务及其精确范围。普通精简仍保护全部游标。
+						if (this.migration && workspace && header && cursor.sessionIdentity.headerChecksum === header &&
+							resolve(cursor.sessionIdentity.path) === file) {
+							this.migration.cursor(owner, workspace, cursor);
+							break;
+						}
 						this.protected.add(cursor.targetManifestId);
 						this.protected.add(cursor.rollbackManifestId);
 						break;

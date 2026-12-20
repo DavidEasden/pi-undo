@@ -407,6 +407,33 @@ describe("SnapshotStore", () => {
 		await expect(store.loadManifest(candidate.manifestId)).rejects.toMatchObject({ code: "manifest_not_found" });
 	});
 
+	it("文件版本逐路径区分缺失，拒绝跨路径读取及被替换的文件表", async () => {
+		const repository = await createGitRepo();
+		temporaryRoots.push(repository.root);
+		const topology = await new RootDiscovery().discover(repository.root);
+		const storeRoot = await temporaryRoot("pi-undo-file-versions-");
+		const store = new SnapshotStore({ storeRoot });
+		const candidate = await store.observe(topology, undefined, {});
+		try {
+			const saved = await store.persistObservation(candidate, ["README.md", "absent"]);
+			const dir = join(storeRoot, "stores");
+			const path = join(dir, (await readdir(dir))[0]!, "manifests", saved.manifestId + ".json");
+			const data = JSON.parse(await readFile(path, "utf8"));
+			expect(data.format).toBe("pi-undo:file-versions-v1");
+			expect(data.versions[1]).toEqual(["absent"]);
+			const reopened = new SnapshotStore({ storeRoot });
+			const id = saved.manifestId, blob = data.versions[0][2];
+			expect(Buffer.from(await reopened.readBlob(id, ".", blob, "README.md")).toString()).toBe("fixture\n");
+			await expect(reopened.readBlob(id, ".", blob, "absent")).rejects.toMatchObject({ code: "object_missing" });
+			await expect(reopened.prefetchBlobs(id, [{ rootPath: ".", relativePath: "other", blobId: blob }])).rejects.toThrow();
+			for (const versions of [[["README.md"], ["absent"]], [["README.md", 0o100755, blob, 8], ["absent"]],
+				[data.versions[0], ["other"]], [data.versions[0], data.versions[0]]]) {
+				await writeFile(path, JSON.stringify({ ...data, versions }));
+				await expect(reopened.loadManifest(id, { immutable: true })).rejects.toMatchObject({ code: "manifest_invalid" });
+			}
+		} finally { await store.discardObservations(); }
+	});
+
 	it("完整 after 索引绑定原 checkpoint checksum 并验证 manifest", async () => {
 		const repository = await createGitRepo();
 		temporaryRoots.push(repository.root);

@@ -31,7 +31,7 @@ async function existingDirectory(path: string) {
 }
 
 /** 历史库可能从未在本进程打开。只核验，不执行恢复，也不沿事务链接访问库外文件。 */
-async function transactionsSettled(root: string, references?: Pick<SlimReferences, "protected">) {
+export async function transactionsSettled(root: string, references?: Pick<SlimReferences, "protected">) {
 	const transactionsRoot = join(root, "transactions");
 	if (!await existingDirectory(transactionsRoot)) return true;
 	const journal = new JournalStore({ transactionsRoot });
