@@ -92,6 +92,45 @@ async function refuses(h: SdkHarness, action: "undo" | "redo", code: string) {
 	} finally { prepare.mockRestore(); }
 }
 
+async function expectSettlement(dir: string, h: SdkHarness, expected: object) {
+	const path = join(dir, ".pi-undo", "diagnostics", h.session.sessionManager.getSessionId() + "-settlement-diagnostic.json");
+	await vi.waitFor(async () => expect(JSON.parse(await readFile(path, "utf8")).settlement).toMatchObject(expected));
+}
+
+it.each(["files", "git"])("%s 放行后私有写入连续争用，只重发冻结字节，重启可恢复写前内容", async backend => {
+	const t = await setup(backend);
+	let release!: () => void, task: Promise<void> | undefined;
+	const gate = new Promise<void>(resolve => { release = resolve; });
+	try {
+		if (backend === "git") await createGitRepo(t.workspace);
+		let h = await t.open();
+		await writeFile(join(t.workspace, "A"), "个人的中间态");
+		const original = atomic.writeContentAddressed;
+		let target: string | undefined;
+		const attempts: string[] = [];
+		const fault = vi.spyOn(atomic, "writeContentAddressed").mockImplementation(async (...args) => {
+			if (!target && (backend === "git" ? basename(dirname(args[0])) === "manifests" : args[0].endsWith(join("blobs", checksum("个人的中间态"))))) target = args[0];
+			if (args[0] === target) {
+				attempts.push(checksum(args[1]));
+				await gate;
+				if (attempts.length <= 2) throw Object.assign(new Error("私有文件繁忙"), { code: "EBUSY" });
+			}
+			return original(...args);
+		});
+		task = write(h, "A", "本轮");
+		await vi.waitFor(async () => expect(await t.disk("A")).toBe("本轮"), { timeout: 5_000 });
+		release(); await task; fault.mockRestore();
+		expect(attempts).toHaveLength(3);
+		expect(new Set(attempts).size).toBe(1);
+		await expectSettlement(t.sessionDir, h, { outcome: "ok", changedFiles: 1, captureStats: {
+			input: { total: 1, retries: 0, failed: 0 }, publish: { firstFailures: 1, retries: 2, failed: 0 },
+		} });
+		const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+		await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("个人的中间态");
+		await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("本轮");
+	} finally { release(); await task?.catch(() => {}); await t.dispose(); }
+});
+
 it.each(["files", "git"])("%s 基线在工具写入后持续报错，重启从回执恢复写前个人版本，不误撤上一轮", async (backend) => {
 	const t = await setup(backend);
 	let release!: () => void;
@@ -119,7 +158,12 @@ it.each(["files", "git"])("%s 基线在工具写入后持续报错，重启从�
 		expect(start).toMatchObject({ data: { inputCapturePending: true } });
 		expect(entries.some((e) => e.parentId === start.id && e.type === "message" && e.message.role === "user")).toBe(true);
 		release(); await task; fault.mockRestore();
-		expect(failures).toBe(2);
+		// 放行后绝不重读输入。Git 复核现场时重新建清单；文件后端仅在修补私有写前版本时再次遇到该对象。
+		expect(failures).toBe(backend === "git" ? 7 : 2);
+		await expectSettlement(t.sessionDir, h, { outcome: "failed", failureStage: "settled.input", captureStats: {
+			input: { total: 1, retries: 0, failed: 1 }, publish: { retries: 0 },
+			receipt: { total: 1, retries: backend === "git" ? 5 : 0, failed: backend === "git" ? 1 : 0 },
+		} });
 		expect(h.notices.filter((n) => n.text.includes("模拟迟到的输入快照错误"))).toHaveLength(1);
 		expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
 		const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
@@ -844,8 +888,8 @@ it("嵌套 Bash 执行后遇到一次快照撕裂，只重采现场，不重跑�
 });
 
 it.each([
-	{ stage: "before", notice: "执行前采集失败", observations: ["0", "0"] },
-	{ stage: "after", notice: "执行后采集失败", observations: ["0", "0X", "0X"] },
+	{ stage: "before", notice: "执行前采集失败", observations: Array(5).fill("0") },
+	{ stage: "after", notice: "执行后采集失败", observations: ["0", ...Array(5).fill("0X")] },
 	{ stage: "compare", notice: "快照差异计算失败", observations: ["0", "0X"] },
 ])("工具快照 $stage 持续失败不跨窗口补采，诊断不泄露异常原文", async ({ stage, notice, observations }) => {
 	const t = await setup("files");
@@ -882,6 +926,37 @@ it.each([
 		vi.restoreAllMocks();
 		await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
 		await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("0X");
+	} finally { await t.dispose(); }
+});
+
+it("混合轮次复核反复遇到扫描竞争，自动保留独立写入，不认领脚本产物", async () => {
+	const t = await setup("files");
+	try {
+		const original = FilesystemSnapshotStore.prototype.capture;
+		let failures = 0;
+		let h = await t.open(t.workspace, undefined, pi => pi.on("tool_result", e => {
+			if (e.toolName !== "bash") return;
+			vi.spyOn(FilesystemSnapshotStore.prototype, "capture").mockImplementation(async function (this: FilesystemSnapshotStore, topology, scope, options) {
+				if (!scope) {
+					failures++;
+					throw new SnapshotStoreError("capture_failed", "模拟无关目录持续变动");
+				}
+				return original.call(this, topology, scope, options);
+			});
+		}));
+		const calls = [fauxToolCall("write", { path: "A", content: "本轮" }),
+			fauxToolCall("bash", { command: "printf XX | tr X Q > B" })];
+		h.faux.setResponses(calls.map(c => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+		await h.session.prompt("混合修改"); vi.restoreAllMocks();
+		expect(failures).toBe(6);
+		expect(paths(h), JSON.stringify(h.notices)).toEqual(["A"]);
+		await expectSettlement(t.sessionDir, h, { outcome: "ok", failureCode: "settled_capture_failed", unverifiedCount: 1,
+			captureStats: { review: { total: 1, firstFailures: 1, retries: 5, failed: 1 }, receipt: { total: 1, failed: 0 } } });
+		const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+		await h.session.prompt("/undo");
+		expect(h.notices.at(-1)?.text).toMatch(/partial files:1.*1 项/);
+		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["0", "QQ"]);
+		await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("本轮");
 	} finally { await t.dispose(); }
 });
 
@@ -964,38 +1039,59 @@ it("纯对话与被后续写入遮盖的版本分别统计，不计入文件恢�
 	} finally { await t.dispose(); }
 });
 
-it("长轮次第 81 次 Bash 写后采集持续失败，重启后只撤回和重做其他 99 个文件", async () => {
+it.each([false, true])("百次 Bash 长轮次：第 81 次写后采集持续失败=%s，重启后撤销重做全部已核验文件", async persistent => {
 	const t = await setup("files");
 	try {
 		let h = await t.open();
 		await write(h, "A", "上一轮");
 		const names = Array.from({ length: 100 }, (_, i) => "F" + String(i + 1).padStart(3, "0"));
 		const original = FilesystemSnapshotStore.prototype.capture;
-		let failures = 0;
+		let failures = 0, completed = 0, burst = 0;
+		const baseline = FilesystemSnapshotStore.prototype.captureBaseline;
+		let settlementFailures = 0;
+		const settle = vi.spyOn(FilesystemSnapshotStore.prototype, "captureBaseline").mockImplementation(async function (this: FilesystemSnapshotStore, topology, before, scope, options) {
+			if (!persistent && !options?.onWorkspaceObserved && settlementFailures < 4) {
+				settlementFailures++;
+				throw Object.assign(new Error("模拟结算阶段文件繁忙"), { code: "EBUSY" });
+			}
+			return baseline.call(this, topology, before, scope, options);
+		});
 		const fault = vi.spyOn(FilesystemSnapshotStore.prototype, "capture").mockImplementation(async function (this: FilesystemSnapshotStore, topology, scope, options) {
-			if (!scope && !options?.onWorkspaceObserved && failures < 2 && await t.disk("F081").catch(() => "") === "QQ") {
-				failures++;
-				throw new SnapshotStoreError("capture_failed", "模拟第 81 次执行后快照失败");
+			// 排除多文件输入基线扩展，只向 Bash 的写前、写后采集注入故障。
+			if (!options?.onWorkspaceObserved && (!scope || scope.length === 1)) {
+				const inject = persistent ? !scope && failures < 5 && await t.disk("F081").catch(() => "") === "QQ"
+					: completed % 20 < 2 && burst < 3;
+				if (inject) {
+					burst++; failures++;
+					throw new SnapshotStoreError("capture_failed", "模拟连续采集失败");
+				}
+				burst = 0; completed++;
 			}
 			return original.call(this, topology, scope, options);
 		});
 		const calls = names.map(path => fauxAssistantMessage(fauxToolCall("bash", {
-			command: path === "F081" ? "printf XX | tr X Q > F081" : "printf " + path + " > " + path,
+			command: persistent && path === "F081" ? "printf XX | tr X Q > F081" : "printf " + path + " > " + path,
 		}), { stopReason: "toolUse" }));
 		h.faux.setResponses([...calls, fauxAssistantMessage("完成")]);
 		await h.session.prompt("分批生成一百个文件");
-		fault.mockRestore();
-		expect(failures).toBe(2);
-		const verified = names.filter(p => p !== "F081");
+		fault.mockRestore(); settle.mockRestore();
+		expect(failures).toBe(persistent ? 5 : 60);
+		expect(settlementFailures).toBe(persistent ? 0 : 4);
+		const verified = names.filter(p => !persistent || p !== "F081");
+		const recovered = { total: 100, firstFailures: 10, retries: 30, failed: 0 };
+		await expectSettlement(t.sessionDir, h, { outcome: "ok", changedFiles: verified.length,
+			...(persistent ? { unverifiedCount: 1, captureStats: { after: { firstFailures: 1, retries: 4, failed: 1 } } }
+				: { captureStats: { before: recovered, after: recovered, settled: { total: 1, firstFailures: 1, retries: 4, failed: 0 } } }) });
 		expect(paths(h), JSON.stringify(h.notices)).toEqual(verified);
 		const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
 		await h.session.prompt("/undo");
-		expect(h.notices.at(-1)?.text, JSON.stringify(h.notices)).toContain("partial files:99");
-		expect(await t.disk("F081")).toBe("QQ");
+		expect(h.notices.at(-1)?.text, JSON.stringify(h.notices)).toContain(persistent ? "partial files:99" : "ok files:100");
+		if (persistent) expect(await t.disk("F081")).toBe("QQ");
 		for (const path of verified) await expect(t.disk(path)).rejects.toMatchObject({ code: "ENOENT" });
 		await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
 		await h.session.prompt("/redo"); await h.session.prompt("/redo");
-		expect(await t.disk("A")).toBe("上一轮"); expect(await t.disk("F081")).toBe("QQ");
+		expect(await t.disk("A")).toBe("上一轮");
+		if (persistent) expect(await t.disk("F081")).toBe("QQ");
 		expect(await Promise.all(verified.map(t.disk))).toEqual(verified);
 	} finally { await t.dispose(); }
 }, 180_000);

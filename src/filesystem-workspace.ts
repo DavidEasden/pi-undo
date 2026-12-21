@@ -91,19 +91,28 @@ export async function readWorkspaceLeaf(cwd: string, path: string, symlink: bool
 const SMALL_LEAF_BATCH = 16, SMALL_LEAF_BYTES = 64 * 1024;
 type LeafBytes = { bytes: Buffer; stat: BigIntStats };
 
+/** 仅在枚举后读取已知路径时，文件消失才是可从头重采的竞争。普通读文件仍保留 ENOENT 语义。 */
+function scanRace(error: unknown): never {
+	const code = (error as NodeJS.ErrnoException)?.code;
+	if (code === "ENOENT" || code === "ENOTDIR") {
+		throw new SnapshotStoreError("capture_failed", "枚举后工作区路径发生变化", { cause: error });
+	}
+	throw error;
+}
+
 /** 用真实 lstat 划分小批次，打开前后仍复核同一 inode；混有大文件时不扩大原来的在途字节预算。 */
 export async function captureWorkspaceLeaves<T>(cwd: string, candidates: readonly FileCandidate[], fileIO: number,
 	consume: (candidate: FileCandidate, leaf: LeafBytes) => Promise<T>): Promise<T[]> {
 	if (candidates.length < SMALL_LEAF_BATCH) {
-		return mapConcurrentOrdered(candidates, fileIO, async (c) => consume(c, await readWorkspaceLeaf(cwd, c.path, c.symlink)));
+		return mapConcurrentOrdered(candidates, fileIO, async (c) => consume(c, await readWorkspaceLeaf(cwd, c.path, c.symlink).catch(scanRace)));
 	}
 	const results: T[] = [];
 	for (let i = 0; i < candidates.length; i += SMALL_LEAF_BATCH) {
 		const batch = candidates.slice(i, i + SMALL_LEAF_BATCH);
-		const inspected = await mapConcurrentOrdered(batch, SMALL_LEAF_BATCH, async (c) => ({ c, binding: await inspectLeaf(cwd, c.path) }));
+		const inspected = await mapConcurrentOrdered(batch, SMALL_LEAF_BATCH, async (c) => ({ c, binding: await inspectLeaf(cwd, c.path).catch(scanRace) }));
 		const small = inspected.every(({ c, binding }) => !c.symlink && binding.stat.isFile() && binding.stat.size <= BigInt(SMALL_LEAF_BYTES));
 		results.push(...await mapConcurrentOrdered(inspected, small ? SMALL_LEAF_BATCH : fileIO, async ({ c, binding }) =>
-			consume(c, await readInspectedLeaf(binding, c.path, c.symlink, MAX_FILE_BYTES, small))));
+			consume(c, await readInspectedLeaf(binding, c.path, c.symlink, MAX_FILE_BYTES, small).catch(scanRace))));
 	}
 	return results;
 }
@@ -200,15 +209,19 @@ export async function scanFileWorkspace(
 					visible.push({ path, symlink: entry.isSymbolicLink() });
 				}
 			}
-		});
+		}).catch(scanRace);
 		level = next;
 	}
 	const verify = async () => {
 		await mapConcurrentOrdered([...bindings], IO_CONCURRENCY, async ([path, before]) => {
-			if (await realpath(path) !== path || !sameBinding(before, await lstat(path, { bigint: true }))) {
-				throw new Error(`枚举期间目录或忽略规则发生变化：${path}`);
+			if (await realpath(path) !== path) throw new Error("文件快照目录绑定已变化");
+			const after = await lstat(path, { bigint: true });
+			if (!sameBinding(before, after)) {
+				throw new SnapshotStoreError("capture_failed", `枚举期间目录或忽略规则发生变化：${path}`, {
+					retryable: before.dev === after.dev && before.ino === after.ino && before.mode === after.mode,
+				});
 			}
-		});
+		}).catch(scanRace);
 	};
 	// 还不存在的写入目标也要按已读取的规则判断，包括尚未创建的中间目录。
 	const excludesTarget = (path: string, directory: boolean): boolean => {

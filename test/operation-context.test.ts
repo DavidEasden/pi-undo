@@ -11,6 +11,7 @@ import {
 	currentOperationContext,
 	operationProcessOptions,
 	type OperationContext,
+	type CaptureStats,
 	reportOperationProgress,
 	runWithOperationContext,
 } from "../src/operation-context.ts";
@@ -84,7 +85,7 @@ describe("operation context", () => {
 		});
 	});
 
-	it.each(["operation_cancelled", "operation_timeout", "process_exit_unconfirmed", "lock_compromised", "ENOSPC", "EACCES"])(
+	it.each(["operation_cancelled", "operation_timeout", "process_exit_unconfirmed", "lock_compromised", "ENOSPC", "EACCES", "EDQUOT", "EPERM", "EROFS", "object_missing", "content_mismatch"])(
 		"快照捕获包装的 %s 不触发重试", async (code) => {
 			const cause = Object.assign(new Error("底层失败"), { code });
 			const error = Object.assign(new Error("捕获失败", { cause }), { name: "SnapshotStoreError", code: "capture_failed" });
@@ -93,6 +94,55 @@ describe("operation context", () => {
 			expect(attempts).toBe(1);
 		},
 	);
+
+	it("连续资源争用按采集而非尝试计数，恢复后不丢首次失败", async () => {
+		const stats: CaptureStats = {};
+		let attempts = 0;
+		const capture = async () => {
+			if (++attempts < 4) throw Object.assign(new Error("短暂争用"), { code: ["EBUSY", "EAGAIN", "EMFILE"][attempts - 1] });
+			return "完成";
+		};
+		await expect(withCaptureRetry(capture, { phase: "after", stats })).resolves.toBe("完成");
+		await withCaptureRetry(capture, { phase: "after", stats });
+		expect(stats.after).toEqual({ total: 2, firstFailures: 1, retries: 3, failed: 0 });
+	});
+
+	it("已放行、退避中关窗、上层预算不足均不开始新一轮读取", async () => {
+		const stats: CaptureStats = {};
+		const error = Object.assign(new Error("争用"), { code: "EBUSY" });
+		let attempts = 0, open = false;
+		const capture = async () => { attempts++; throw error; };
+		const options = { stats, canRetry: () => open, onRetryDelay: () => { open = false; } };
+		await expect(withCaptureRetry(capture, options)).rejects.toBe(error);
+		open = true;
+		await expect(withCaptureRetry(capture, options)).rejects.toBe(error);
+		await runWithOperationContext(contextWith({ timeoutMs: 25 }), () =>
+			expect(withCaptureRetry(capture, { stats })).rejects.toBe(error));
+		expect(attempts).toBe(3);
+		expect(stats.input).toEqual({ total: 3, firstFailures: 3, retries: 0, failed: 3 });
+	});
+
+	it.each([false, true])("退避期间响应取消且不再采集，外层信号=%s", async (parent) => {
+		const scope = createOperationScope(), local = new AbortController();
+		let attempts = 0;
+		try {
+			await runWithOperationContext(scope.context, () => expect(withCaptureRetry(async () => {
+				attempts++;
+				setImmediate(() => parent ? scope.cancel() : local.abort());
+				throw Object.assign(new Error("短暂争用"), { code: "EBUSY" });
+			}, { signal: local.signal })).rejects.toMatchObject({ code: "operation_cancelled" }));
+			expect(attempts).toBe(1);
+		} finally { scope.dispose(); }
+	});
+
+	it("明确不可重试的捕获错误和未包装的缺失对象不会被重新读取", async () => {
+		for (const error of [Object.assign(new Error("已损坏"), { name: "SnapshotStoreError", code: "capture_failed", retryable: false }),
+			Object.assign(new Error("对象不存在"), { code: "ENOENT" })]) {
+			let attempts = 0;
+			await expect(withCaptureRetry(async () => { attempts++; throw error; })).rejects.toBe(error);
+			expect(attempts).toBe(1);
+		}
+	});
 
 	it("signal aborted 时抛 operation_cancelled", () => {
 		const controller = new AbortController();

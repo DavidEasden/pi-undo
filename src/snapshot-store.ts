@@ -44,7 +44,7 @@ import type {
 import type { NativeMetadataEntry, NativeMetadataPort } from "./native-metadata.ts";
 import { NativeMetadataInspector } from "./native-metadata.ts";
 import { IDLE_MIN_BYTES, NativeObjectDedup } from "./native-object-dedup.ts";
-import { allCompleted, checkOperation, configuredTimeout, OperationError, operationHasUnconfirmedExit, operationProcessOptions, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
+import { allCompleted, checkOperation, configuredTimeout, OperationError, operationHasUnconfirmedExit, operationProcessOptions, reportOperationProgress, rethrowOperationFailure, withCaptureRetry, type CaptureStats } from "./operation-context.ts";
 import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath, sortedPathOverlaps } from "./path-safety.ts";
 import { RootDiscovery, type RootDiscoveryReason, type RootTopology } from "./root-discovery.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock } from "./workspace-lock.ts";
@@ -284,6 +284,7 @@ export interface CaptureOptions {
 	readonly excludePaths?: readonly string[];
 	/** 所有工作区读取及复核已完成；此后仅处理固定的私有数据，清单尚不一定可用。 */
 	readonly onWorkspaceObserved?: () => void;
+	readonly captureStats?: CaptureStats;
 	/**
 	 * 调用方刚完成 topology discovery 时跳过重复的入口校验；枚举或捕获结束后的校验仍然执行，
 	 * 因此校验窗口内出现的漂移依然会被拒绝。仅限调用方与本次枚举之间没有文件变更时使用。
@@ -337,10 +338,13 @@ export type SnapshotStoreErrorCode =
 export class SnapshotStoreError extends Error {
 	readonly code: SnapshotStoreErrorCode;
 
-	constructor(code: SnapshotStoreErrorCode, message: string, options?: ErrorOptions) {
+	readonly retryable?: boolean;
+
+	constructor(code: SnapshotStoreErrorCode, message: string, options?: ErrorOptions & { retryable?: boolean }) {
 		super(message, options);
 		this.name = "SnapshotStoreError";
 		this.code = code;
+		this.retryable = options?.retryable;
 	}
 }
 
@@ -541,11 +545,16 @@ export class SnapshotStore {
 
 	/** 同轮的局部、扩展和完整观察共用临时库，不让候选文件或中间版本进入正式历史。 */
 	async observe(topology: RootTopology, scope: readonly string[] | undefined, options: CaptureOptions, baseline?: SnapshotManifest) {
-		const scratch = await (this.observation ??= (async () => {
+		const pending = this.observation ??= (async () => {
 			const base = await realpath(tmpdir());
 			const dir = await mkdtemp(join(isWithin(topology.workspaceIdentity, base) ? this.storeRoot : base, "pi-undo-observe-"));
 			return new SnapshotStore({ storeRoot: dir, discovery: this.discovery, git: this.git, compactMinLooseObjects: 0 });
-		})());
+		})();
+		// 创建失败不能把拒绝的 Promise 留给整轮。已建库的读取失败则必须保留先前的写前凭据。
+		const scratch = await pending.catch(error => {
+			if (this.observation === pending) this.observation = undefined;
+			throw error;
+		});
 		const capture = { ...options, recordScope: true, persistLeafCache: false, deferMaintenance: true };
 		return baseline && scratch.manifestLocations.has(baseline.manifestId)
 			? scratch.captureBaseline(topology, baseline, scope, capture) : scratch.capture(topology, scope, capture);
@@ -564,7 +573,7 @@ export class SnapshotStore {
 
 	/** 只发布真正归属本轮或仍在等待确认的文件。绝不从结算时的工作区重建旧版本。 */
 	async persistObservation(snapshot: SnapshotManifest, scope: string[], options: {
-		base?: SnapshotManifest; reuse?: ManifestId; allowDeferred?: boolean;
+		base?: SnapshotManifest; reuse?: ManifestId; allowDeferred?: boolean; captureStats?: CaptureStats;
 	} = {}) {
 		const scratch = await this.observation;
 		if (!scratch?.manifestLocations.has(snapshot.manifestId)) return snapshot;
@@ -651,9 +660,8 @@ export class SnapshotStore {
 					if (entry.size >= IDLE_MIN_BYTES) this.dedup.remember(relative(stores, objects), entry.objectId);
 				}
 			}
-			await this.touchStore(directory);
 			const path = join(directory, "manifests", manifest.manifestId + MANIFEST_SUFFIX);
-			await writeContentAddressed(path, log?.bytes ?? encodeFileVersions(manifest, versions), 0o600);
+			await this.commitManifest(directory, options, undefined, { path, bytes: log?.bytes ?? encodeFileVersions(manifest, versions) });
 			this.manifestLocations.set(manifest.manifestId, path);
 			return this.loadManifest(manifest.manifestId, { immutable: true });
 		});
@@ -791,7 +799,7 @@ export class SnapshotStore {
 		let transactionDirectory: string | undefined;
 		try {
 			if (topology.fingerprint !== topologyFingerprint(topology.workspaceIdentity, topology.roots)) {
-				throw new SnapshotStoreError("capture_failed", "topology fingerprint 与 roots 不匹配");
+				throw new SnapshotStoreError("capture_failed", "topology fingerprint 与 roots 不匹配", { retryable: false });
 			}
 			const coverage = incremental === undefined ? captureCoverage(topology.workspaceIdentity, scope) : COMPLETE_COVERAGE;
 			const artifactExclusions = captureExclusions(topology.workspaceIdentity, options.excludePaths);
@@ -800,7 +808,7 @@ export class SnapshotStore {
 			}
 			const brokenRoots = brokenRootPaths(topology);
 			if (brokenRoots.length > 0) {
-				throw new SnapshotStoreError("capture_failed", `broken root 不能静默进入快照: ${brokenRoots.join(", ")}`);
+				throw new SnapshotStoreError("capture_failed", `broken root 不能静默进入快照: ${brokenRoots.join(", ")}`, { retryable: false });
 			}
 
 			const storeDirectory = this.storeDirectory(topology);
@@ -851,7 +859,7 @@ export class SnapshotStore {
 			options.onWorkspaceObserved?.();
 			// 基线探测失效和异步增量结算都要求独立的发布结果，不能把旧 ID 当成新证明。
 			const manifest = await this.publishManifest(topology, roots, coverage, undefined, diagnostic?.strategy === "full",
-				options.recordScope && !incremental ? scope : undefined);
+				options.recordScope && !incremental ? scope : undefined, options.onWorkspaceObserved ? options : undefined);
 			for (const { root, cacheUpdate } of capturedRoots) {
 				if (cacheUpdate !== undefined) this.rememberVisibleLeaves(cacheUpdate, root.treeId);
 			}
@@ -904,14 +912,14 @@ export class SnapshotStore {
 	): Promise<SnapshotManifest> {
 		try {
 			if (topology.fingerprint !== topologyFingerprint(topology.workspaceIdentity, topology.roots)) {
-				throw new SnapshotStoreError("capture_failed", "topology fingerprint 与 roots 不匹配");
+				throw new SnapshotStoreError("capture_failed", "topology fingerprint 与 roots 不匹配", { retryable: false });
 			}
 			if (options.topologyAlreadyValidated !== true) {
 				await this.assertTopology(topology, "捕获前 topology 已变化", "safety-snapshot");
 			}
 			const brokenRoots = brokenRootPaths(topology);
 			if (brokenRoots.length > 0) {
-				throw new SnapshotStoreError("capture_failed", `broken root 不能静默进入 baseline 校验: ${brokenRoots.join(", ")}`);
+				throw new SnapshotStoreError("capture_failed", `broken root 不能静默进入 baseline 校验: ${brokenRoots.join(", ")}`, { retryable: false });
 			}
 			const baselineValidationStartedAt = performance.now();
 			let baselineFresh = false;
@@ -931,7 +939,7 @@ export class SnapshotStore {
 				}
 				checkOperation();
 				options.onWorkspaceObserved?.();
-				await this.touchStore(this.storeDirectory(topology));
+				await this.commitManifest(this.storeDirectory(topology), options.onWorkspaceObserved ? options : undefined);
 				return baseline;
 			}
 			// 已完成一次捕获前 topology 校验；完整回退仍保留捕获后的校验。
@@ -1135,7 +1143,7 @@ export class SnapshotStore {
 		let transactionDirectory: string | undefined;
 		try {
 			if (topology.fingerprint !== topologyFingerprint(topology.workspaceIdentity, topology.roots)) {
-				throw new SnapshotStoreError("capture_failed", "topology fingerprint 与 roots 不匹配");
+				throw new SnapshotStoreError("capture_failed", "topology fingerprint 与 roots 不匹配", { retryable: false });
 			}
 			const artifactExclusions = captureExclusions(topology.workspaceIdentity, options.excludePaths);
 			if (options.topologyAlreadyValidated !== true) {
@@ -1143,7 +1151,7 @@ export class SnapshotStore {
 			}
 			const brokenRoots = brokenRootPaths(topology);
 			if (brokenRoots.length > 0) {
-				throw new SnapshotStoreError("capture_failed", `broken root 不能静默进入可见路径枚举: ${brokenRoots.join(", ")}`);
+				throw new SnapshotStoreError("capture_failed", `broken root 不能静默进入可见路径枚举: ${brokenRoots.join(", ")}`, { retryable: false });
 			}
 
 			const storeDirectory = this.storeDirectory(topology);
@@ -3094,7 +3102,7 @@ export class SnapshotStore {
 			const metadata = metadataEntries[index]!;
 			if (metadata === null) continue;
 			if (metadata.kind === "other") {
-				throw new SnapshotStoreError("capture_failed", `不支持的工作区文件类型：${relativePath}`);
+				throw new SnapshotStoreError("capture_failed", `不支持的工作区文件类型：${relativePath}`, { retryable: false });
 			}
 			const cacheable = visibleLeafMetadataCacheable(metadata);
 			leaves.push({
@@ -3554,17 +3562,17 @@ export class SnapshotStore {
 	private async assertPrivateStore(workspaceIdentity: string): Promise<void> {
 		const targets = [this.storeRoot, this.storesRoot];
 		if (targets.some((target) => isWithin(workspaceIdentity, target))) {
-			throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内");
+			throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内", { retryable: false });
 		}
 		const prospectiveTargets = await Promise.all(targets.map(prospectiveCanonicalPath));
 		if (prospectiveTargets.some((target) => isWithin(workspaceIdentity, target))) {
-			throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内");
+			throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内", { retryable: false });
 		}
 
 		await mkdir(this.storesRoot, { recursive: true });
 		const canonicalTargets = await Promise.all(targets.map((target) => realpath(target)));
 		if (canonicalTargets.some((target) => isWithin(workspaceIdentity, target))) {
-			throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内");
+			throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内", { retryable: false });
 		}
 	}
 
@@ -3574,8 +3582,25 @@ export class SnapshotStore {
 		return this.lock.withLock(`snapshot-store:${await prospectiveCanonicalPath(this.storesRoot)}`, capture);
 	}
 
+	/** 放行输入后只允许重发已冻结的私有内容；其他采集由外层在原窗口内重试，避免嵌套放大。 */
+	protected async commitManifest(directory: string, retry?: { captureStats?: CaptureStats }, persistObjects?: () => Promise<void>,
+		manifest?: { path: string; bytes: Uint8Array }): Promise<void> {
+		const publish = async () => {
+			const ready = persistObjects === undefined ? this.touchStore(directory)
+				: allCompleted([persistObjects(), this.touchStore(directory)]);
+			if (!manifest) { await ready; return; }
+			// 先刷临时文件，依赖对象与 GC 元数据耐久后才发布名字；失败也等整批退出。
+			await allCompleted([ready, writeContentAddressed(manifest.path, manifest.bytes, 0o600, {
+				beforeLink: () => ready, deferDirectorySync: true,
+			})]);
+			// 上次可能止于 link 之后。即使重试命中相同字节，也必须重新确认目录耐久。
+			await fsyncDirectory(dirname(manifest.path));
+		};
+		return retry ? withCaptureRetry(publish, { phase: "publish", stats: retry.captureStats }) : publish();
+	}
+
 	protected async publishManifest(topology: RootTopology, roots: SnapshotRoot[], coverage: string,
-		persistObjects?: () => Promise<void>, reuse = true, scope?: readonly string[]): Promise<SnapshotManifest> {
+		persistObjects?: () => Promise<void>, reuse = true, scope?: readonly string[], retry?: { captureStats?: CaptureStats }): Promise<SnapshotManifest> {
 		const storeDirectory = this.storeDirectory(topology);
 		const scopePaths = scope?.length && coverage !== COMPLETE_COVERAGE ? Object.freeze([...new Set(scope)].sort()) : undefined;
 		// 摘要仅查找近期候选。仍须重读磁盘、比较完整路径并完成这次捕获的对象持久化。
@@ -3586,7 +3611,7 @@ export class SnapshotStore {
 			const disk = await this.loadManifest(previous, { immutable: true });
 			if (sameWorkspaceSnapshot(disk, { ...disk, roots, coverage, workspaceIdentity: topology.workspaceIdentity,
 				topologyFingerprint: topology.fingerprint })) {
-				await allCompleted([this.touchStore(storeDirectory), persistObjects?.()]);
+				await this.commitManifest(storeDirectory, retry, persistObjects);
 				// 工具取证用对象身份绑定本次观察到的 HEAD，不能把上次的对象实例再交给调用方。
 				const snapshot = Object.freeze({ ...disk });
 				this.validatedManifests.add(snapshot);
@@ -3608,10 +3633,7 @@ export class SnapshotStore {
 
 		const manifestPath = join(storeDirectory, "manifests", `${manifestId}${MANIFEST_SUFFIX}`);
 		const { bytes, stamps } = await encodeManifest(storeDirectory, manifest);
-		// 两种后端都可先刷清单临时 inode；依赖对象与 GC 元数据耐久后才发布名字，失败也等整批退出。
-		const ready = persistObjects === undefined ? this.touchStore(storeDirectory)
-			: allCompleted([persistObjects(), this.touchStore(storeDirectory)]);
-		await allCompleted([ready, writeContentAddressed(manifestPath, bytes, 0o600, { beforeLink: () => ready })]);
+		await this.commitManifest(storeDirectory, retry, persistObjects, { path: manifestPath, bytes });
 		this.manifestLocations.set(manifestId, manifestPath);
 		// 只冻结 capture 自建的清单及其嵌套容器；弱集合不会延长路径列表的生命周期。
 		for (const root of roots) {
@@ -3632,7 +3654,7 @@ export class SnapshotStore {
 	protected storeDirectory(topology: { workspaceIdentity: string; roots: readonly RootTopologyIdentity[] }): string {
 		const outer = topology.roots.find((root) => root.relativeRoot === ".");
 		if (outer === undefined) {
-			throw new SnapshotStoreError("capture_failed", "topology 缺少 workspace root");
+			throw new SnapshotStoreError("capture_failed", "topology 缺少 workspace root", { retryable: false });
 		}
 		const storeId = checksum(canonicalJson({
 			schemaVersion: SCHEMA_VERSION,
@@ -3719,7 +3741,7 @@ export function captureExclusions(
 	for (const path of excludePaths) {
 		const safe = relativeSafePath(workspaceIdentity, path);
 		if (safe === "." || safe.split("/").some((part) => part.toLowerCase() === ".git")) {
-			throw new SnapshotStoreError("capture_failed", `artifact exclusion 路径无效：${path}`);
+			throw new SnapshotStoreError("capture_failed", `artifact exclusion 路径无效：${path}`, { retryable: false });
 		}
 		result.add(safe);
 	}

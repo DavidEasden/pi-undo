@@ -64,7 +64,7 @@ import { overlayVersions, settleToolWrites, treeWriteScope, WriteConflict } from
 import { admitManualFiles, fileStamp, freezeManualDraft, manualObservationConflicts } from "./manual-checkpoint.ts";
 import { WriteProofError } from "./write-proof-error.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, runWithOperationContext, withCaptureRetry, withRecoveryBudget, type ProcessDiagnostic } from "./operation-context.ts";
+import { allCompleted, checkOperation, configuredTimeout, currentOperationContext, isUnconfirmedExit, operationHasUnconfirmedExit, rethrowOperationFailure, retryableCapture, runWithOperationContext, withCaptureRetry, withRecoveryBudget, type CaptureStats, type ProcessDiagnostic } from "./operation-context.ts";
 
 type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
@@ -175,7 +175,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const useFileScope = () => backend === "git" && proofEnabled && process.env.PI_UNDO_FULL_CAPTURE !== "1";
 	const temporary = (topology: RootTopology) => useFileScope() &&
 		topology.roots.every(root => root.state !== "broken");
-	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing: boolean | "backup" = false) => {
+	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing: boolean | "backup" = false, captureStats?: CaptureStats) => {
 		await ownership.checkIdentity();
 		const actual = await discovery.discover(context.cwd);
 		const topology = rememberTopology(useFileScope() && (observing || scopePaths?.length)
@@ -184,7 +184,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
 		const captureOptions = {
-			onWorkspaceObserved, topologyAlreadyValidated: true, recordScope: true,
+			onWorkspaceObserved, captureStats, topologyAlreadyValidated: true, recordScope: true,
 			// 此处刚完成 discover；工具链结算另按实际写入凭据核对范围，
 			// post-capture topology 校验在锁内是冗余的，跳过以节省一次全量目录扫描。
 			skipPostTopologyCheck: true,
@@ -212,6 +212,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		onTiming?: (phase: string, durationMs: number) => void,
 		options: CaptureBaselineOptions = {},
 		onWorkspaceObserved?: () => void,
+		captureStats?: CaptureStats,
 	) => {
 		await ownership.checkIdentity();
 		const discoveryStartedAt = performance.now();
@@ -229,7 +230,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		if (useFileScope()) topology = await discovery.mainWorktreeTopology(topology, scope);
 		rememberTopology(topology);
 		const captureOptions = {
-			onWorkspaceObserved, topologyAlreadyValidated: true, recordScope: true,
+			onWorkspaceObserved, captureStats, topologyAlreadyValidated: true, recordScope: true,
 			deferMaintenance: true,
 			...(options.skipBaselineProbe === true ? { skipBaselineProbe: true } : {}),
 			// captureBaselineWithWorkspaceLock 已持有工作区独占锁，且此处刚完成 discover；
@@ -572,7 +573,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 					proofEnabled && forMutation === undefined ? () => ["capture:" + randomUUID()] : undefined,
 					deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区事务锁" });
 		},
-		beginToolWrites: () => writes.begin(),
+		beginToolWrites: stats => writes.begin(stats),
 		prepareToolResume: async run => progress?.prepareResume(run) ?? false,
 		resumeToolCheckpoint: async () => {
 			if (!proofEnabled || !progress || !await manualSessionBound()) return;
@@ -624,16 +625,28 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return boundary < 0 ? [] : sessionStateFor(session, branch[boundary]!.id as string).getCheckpoints(sessionIdentity);
 		},
 		reviewOpaque: async (before, run) => {
-			const after = await withCaptureRetry(() => capture(before.scopePaths, undefined, true));
+			let after: SnapshotManifest;
+			try {
+				after = await withCaptureRetry(() => capture(before.scopePaths, undefined, true), { phase: "review", stats: run.captureStats });
+			} catch (error) {
+				// 只有复核的首次取景可以缩小范围。后续认领、版本登记等步骤可能已生效，不能重放。
+				rethrowOperationFailure(error);
+				if (!retryableCapture(error, "review", 1) || !run.witnesses?.size || run.incompleteWitnesses ||
+					(!run.files.size && !run.handoffs?.size)) throw error;
+				const receipts = await dependencies.receiptSnapshots!(run);
+				if (!receipts.changedPaths.length) throw error;
+				return { after: receipts.after, receiptBefore: receipts.before, versions: receipts.changedPaths.map(p => run.versions.get(p)!) };
+			}
 			if (before.coverage !== after.coverage || (!before.scopePaths && before.coverage !== "complete") ||
 				before.topologyFingerprint !== after.topologyFingerprint) return { after };
-			const delta = await dependencies.changedPaths(before, after);
+			const delta = await withCaptureRetry(() => dependencies.changedPaths(before, after), { phase: "compare", stats: run.captureStats });
 			// 轮后无须恢复文件，保留对话和历史，不复活已失效的文件版本头。
 			if (!delta.length) return { after, versions: [] };
 			if (!await manualSessionBound()) return { after };
 			const versions = await reconcileToolChanges(store, ownership, before, after, toolTopologies.get(after)!, run, delta);
 			if (versions) return { after, versions };
-			const draft = await freezeManualDraft(store, ownership, restore, before, after, run);
+			const draft = await withCaptureRetry(() => freezeManualDraft(store, ownership, restore, before, after, run),
+				{ phase: "compare", stats: run.captureStats });
 			// 自动确认后仍无法归属的 Bash 候选可由用户补记；主动开启复核时保留选择流程。
 			const optional = run.workspaceReview && process.env.PI_UNDO_BASH_REVIEW !== "1";
 			if (!draft) return { after, versions: [], draft: optional ? undefined : { after, files: [] } };
@@ -651,7 +664,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			// 冻结后又被替换的文件不拖累其他候选。只重试一次，且不重新签发任何文件戳。
 			for (let attempt = 0; outputs.length && attempt < 2; attempt++) {
 				try {
-					const live = await capture(outputs.map((f) => f.path), undefined, true);
+					const live = await withCaptureRetry(() => capture(outputs.map((f) => f.path), undefined, true),
+						{ phase: "review", stats: run.captureStats });
 					proven.push(...await admitManualFiles(store, ownership, restore, before, after, live, outputs, bases));
 					proven.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 					break;
@@ -670,8 +684,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (!await manualSessionBound()) throw new Error("无法核验补点会话身份");
 			return admitManualFiles(store, ownership, restore, before, after, await capture(files.map((f) => f.path)), files, undefined, claimBudgetMs, availableOnly);
 		},
-		captureObservedInput: (baseline, observed, paths) =>
-			baseline && !paths ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(paths, observed, true),
+		captureObservedInput: (baseline, observed, paths, stats) =>
+			baseline && !paths ? captureBaseline(baseline, undefined, undefined, {}, observed, stats) : capture(paths, observed, true, stats),
 		expandInput: async (before, paths) => {
 			const current = await capture(paths, undefined, true);
 			const topology = toolTopologies.get(current)!;
@@ -684,7 +698,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const files = new Map([...run.files, ...(run.handoffs ?? [])].filter(([p]) =>
 				run.versions.has(p) && !run.witnesses?.has(p) && !run.unverified?.has(p)));
 			if (!files.size) throw new Error("缺少可独立恢复的文件回执");
-			const live = await capture([...files.keys()].sort(), undefined, true);
+			const live = await withCaptureRetry(() => capture([...files.keys()].sort(), undefined, true),
+				{ phase: "receipt", stats: run.captureStats });
 			return settleToolWrites(store, ownership, toolTopologies.get(live)!, live, live,
 				{ ...run, failure: undefined, opaque: false, files }, async () => []);
 		},
@@ -702,14 +717,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		persistToolSnapshots: async (before, after, changed, review, run) => {
 			const scope = [...new Set([...changed, ...review.map(f => f.path)])].sort();
 			if (!scope.length && before.manifestId === after.manifestId && await store.isObservation(before.manifestId)) {
-				const empty = await captureSessionOnly();
+				const empty = await withCaptureRetry(captureSessionOnly, { phase: "settled", stats: run.captureStats });
 				return { before: empty, after: empty };
 			}
 			const reuse = controller?.listCheckpoints().at(-1)?.afterManifestId;
-			const left = await store.persistObservation(before, scope, { reuse });
+			const left = await store.persistObservation(before, scope, { reuse, captureStats: run.captureStats });
 			const allowDeferred = !run.failure && !review.length && changed.length === 1 && !run.unverified?.size &&
 				run.files.get(changed[0]!)?.before === null;
-			const right = before.manifestId === after.manifestId ? left : await store.persistObservation(after, scope, { base: left, allowDeferred });
+			const right = before.manifestId === after.manifestId ? left : await store.persistObservation(after, scope, { base: left, allowDeferred, captureStats: run.captureStats });
 			const files = run.failure ? run.handoffs : run.files;
 			for (const path of changed) {
 				const change = files?.get(path), edge = run.versions.get(path);
@@ -999,7 +1014,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			});
 		},
 		onSettlement: async (settlement: SettlementDiagnostic, writeProofNotice) => {
-			if (settlement.outcome === "failed" && progress?.pending() && !controller?.history().locked) {
+			if (settlement.outcome === "failed" && settlement.failureStage !== "settled.input" && progress?.pending() && !controller?.history().locked) {
 				context.ui.notify("本轮结算中断，已保存独立写入回执。排除存储故障后，请在下一条消息前运行 /undo 尝试恢复。", "warning");
 			} else if (settlement.outcome === "failed" && settlement.failureStage === "settled.writeProof") {
 				const detail = writeProofNotice ? `：${writeProofNotice}` : "";
@@ -1016,7 +1031,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销。子窗口正常退出后可用 /undo reclaim <相对目录> 收回。`, "info");
 			}
 			if (settlement.outcome === "ok" && settlement.fastPath !== "session_only") maintenance.schedule();
-			if (settlement.outcome === "ok" && !settlement.failureCode && settlement.durationMs < 1_000 && settlement.fastPath === undefined) return;
+			const recovered = Object.values(settlement.captureStats ?? {}).some(s => s.firstFailures > 0);
+			if (!recovered && settlement.outcome === "ok" && !settlement.failureCode && settlement.durationMs < 1_000 && settlement.fastPath === undefined) return;
 			await writeJsonAtomic(join(privateRoot, "diagnostics", `${manager.getSessionId()}-settlement-diagnostic.json`), {
 				schemaVersion: 1, backend,
 				settlement,

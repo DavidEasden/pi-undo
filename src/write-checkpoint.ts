@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readLeafEntries, readScopedEntries } from "./diff-view.ts";
 import { checksum, coversPaths, standaloneRootChanges } from "./encoding.ts";
 import { FILES_IGNORE_POLICY, type CheckpointRecord, type ManifestId, type PathVersion, type RestorePath, type SnapshotManifest } from "./model.ts";
+import { allCompleted, withCaptureRetry } from "./operation-context.ts";
 import { sortedPathOverlaps } from "./path-safety.ts";
 import { ignoredWorkspacePaths, sameEntry } from "./restore-plan.ts";
 import type { RootTopology } from "./root-discovery.ts";
@@ -71,7 +72,7 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 	const excluded = [...new Set([...(run.manualExcludedRoots ?? []), ...(topologyChanges ?? [])])].sort();
 	if (run.opaque) {
 		// shell、自定义工具、子进程没有路径回执。允许纯查询或有嵌套内置工具回执的调用，绝不认领不明差异。
-		const unexplained = (await diff()).filter((p) => !paths.some((path) => path === p || path.startsWith(p + "/")) &&
+		const unexplained = (await withCaptureRetry(diff, { phase: "compare", stats: run.captureStats })).filter((p) => !paths.some((path) => path === p || path.startsWith(p + "/")) &&
 			!sortedPathOverlaps(excluded, p));
 		if (unexplained.length) throw new WriteProofError("unattributed_paths", unexplained);
 	}
@@ -89,7 +90,8 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 		}
 		const files = before.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY;
 		const scope = new Set(changedPaths);
-		const [left, right] = await Promise.all([readLeafEntries(store, before, scope), readLeafEntries(store, after, scope)]);
+		const [left, right] = await withCaptureRetry(() => allCompleted([readLeafEntries(store, before, scope), readLeafEntries(store, after, scope)]),
+			{ phase: "compare", stats: run.captureStats });
 		for (const path of changedPaths) {
 			const write = run.files.get(path)!;
 			if (!left.has(path) && !right.has(path)) throw new WriteProofError("path_not_visible", [path]);
@@ -102,8 +104,10 @@ export async function settleToolWrites(store: SnapshotStore, ownership: Workspac
 		await ownership.claim();
 	}
 	return {
-		before: beforeFix.size ? await store.patchFileImages(topology, topologyChanged ? after : before, beforeFix) : before,
-		after: afterFix.size ? await store.patchFileImages(topology, after, afterFix) : after,
+		before: beforeFix.size ? await withCaptureRetry(() => store.patchFileImages(topology, topologyChanged ? after : before, beforeFix),
+			{ phase: "publish", stats: run.captureStats }) : before,
+		after: afterFix.size ? await withCaptureRetry(() => store.patchFileImages(topology, after, afterFix),
+			{ phase: "publish", stats: run.captureStats }) : after,
 		changedPaths, skippedNestedPaths: paths.length - owned.length,
 	};
 }

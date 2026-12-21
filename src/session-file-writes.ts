@@ -15,7 +15,7 @@ import { SiblingWrites, type SiblingHistory, type SiblingMerge, type SiblingWind
 import { FRAGMENT_BYTES } from "./text-fragments.ts";
 import { changesNeedFullCapture } from "./settlement-scope.ts";
 import { WriteProofError } from "./write-proof-error.ts";
-import { allCompleted, configuredTimeout, isUnconfirmedExit, operationFailure, rethrowOperationFailure, withCaptureRetry } from "./operation-context.ts";
+import { allCompleted, configuredTimeout, isUnconfirmedExit, operationFailure, rethrowOperationFailure, withCaptureRetry, type CaptureStats } from "./operation-context.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLockError } from "./workspace-lock.ts";
 import type { ToolFence, ToolScope, WorkspaceOwnership } from "./workspace-ownership.ts";
 
@@ -34,6 +34,7 @@ export interface OpaqueWitness {
 	readonly tail?: ToolWrite;
 }
 export interface RunWrites {
+	readonly captureStats?: CaptureStats;
 	/** 只记工具栅栏内观察到的不明差异；null 表示无法安全保留补记候选。 */
 	witnesses?: Map<string, OpaqueWitness> | null;
 	/** 栅栏内曾增删的独立子根（排序）。整轮不认领与其重叠的路径，但仍使已有版本头失效。 */
@@ -179,15 +180,15 @@ export class SessionFileWrites {
 			observedDelegation: observedDelegation && (previous?.observedDelegation ?? true),
 		});
 		// 同批工具共用一次预检。失败不阻止工具执行，但保留原始拒绝，结算时不能用新现场补采 before。
-		this.opaqueBefore ??= withCaptureRetry(() => this.snapshot(paths), { signal });
+		this.opaqueBefore ??= withCaptureRetry(() => this.snapshot(paths), { signal, phase: "before", stats: run.captureStats });
 		await this.opaqueBefore.catch(() => {});
 	}
 
 	enable(): void { this.enabled = true; }
-	begin(): void {
+	begin(captureStats?: CaptureStats): void {
 		if (!this.enabled) return;
 		this.failedBatch = undefined;
-		this.run = { files: new Map(), versions: new Map(), opaque: false };
+		this.run = { files: new Map(), versions: new Map(), opaque: false, captureStats };
 		this.sibling = undefined;
 		this.siblingProbe = undefined;
 		const run = this.run;
@@ -203,14 +204,18 @@ export class SessionFileWrites {
 
 	private async observe(path: string, call: Call, retained = this.retained, result = false): Promise<FileImage | null> {
 		const cwd = call.sibling?.binding.root ?? this.ownership.workspace;
-		const leaf = await readWorkspaceLeaf(cwd, path, false, BYTE_LIMIT - retained).catch(async (error) => {
-			if (error.code !== "ENOENT") throw error;
-			await assertNoSymlinkEscape(cwd, path);
-			return undefined;
-		});
+		const leaf = await withCaptureRetry(async () => {
+			try { return await readWorkspaceLeaf(cwd, path, false, BYTE_LIMIT - retained); }
+			catch (error) {
+				// 新文件的写前缺失是有效观察，不能记为采集失败。
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				await assertNoSymlinkEscape(cwd, path);
+				return undefined;
+			}
+		}, { phase: "verify", stats: call.run.captureStats });
 		if (leaf === undefined) return null;
 		if (call.sibling || call.optimistic || (result && leaf.stat.nlink === 1n)) {
-			call.stamp = await fileStamp(cwd, path, true, leaf.stat);
+			call.stamp = await withCaptureRetry(() => fileStamp(cwd, path, true, leaf.stat), { phase: "verify", stats: call.run.captureStats });
 			if (!call.stamp) throw new WriteProofError("file_replaced", [path]);
 		}
 		const binding = `${leaf.stat.dev}:${leaf.stat.ino}:${leaf.stat.birthtimeNs}`;
@@ -592,11 +597,12 @@ export class SessionFileWrites {
 				try {
 					const before = await baseline;
 					stage = "after";
-					const after = await withCaptureRetry(() => this.snapshot(before.scopePaths));
+					const after = await withCaptureRetry(() => this.snapshot(before.scopePaths), { phase: "after", stats: run?.captureStats });
 					stage = "compare";
 					// 局部工具取证失败也不能使并行窗口的目标失效或进入本窗口的补记列表。
 					const scope = (await lease)?.localPaths;
-					const delta = (await this.changed(before, after)).filter((p) => !scope || scope.includes(p));
+					const delta = (await withCaptureRetry(() => this.changed(before, after), { phase: "compare", stats: run?.captureStats }))
+						.filter((p) => !scope || scope.includes(p));
 					observation = { before: before.manifestId, after: after.manifestId };
 					const explained = new Set(batch.map((b) => b.path));
 					for (const path of delta) if (!explained.has(path) && !batch.some((b) => b.path.startsWith(path + "/"))) unknown.add(path);
@@ -710,7 +716,11 @@ export class SessionFileWrites {
 						if (previous.tail || previous.interrupted || previous.head !== head.previous) { interrupted.add(path); continue; }
 						const group = gaps.get(previous.after) ?? []; group.push(path); gaps.set(previous.after, group);
 					}
-					for (const [id, paths] of gaps) for (const path of await this.compareGap(id, observation.before, paths, owner.manualExcludedRoots ?? [])) interrupted.add(path);
+					for (const [id, paths] of gaps) {
+						const conflicts = await withCaptureRetry(() => this.compareGap(id, observation!.before, paths, owner.manualExcludedRoots ?? []),
+							{ phase: "compare", stats: owner.captureStats });
+						for (const path of conflicts) interrupted.add(path);
+					}
 					// 父目录可能被整体删除，无法留下版本头；这时补记列表并不代表全部不明差异。
 					if (heads.size !== candidates.size) owner.incompleteWitnesses = true;
 					for (const [path, head] of heads) {
@@ -800,8 +810,10 @@ export class SessionFileWrites {
 			const write = run.files.get(path);
 			if (!write || run.witnesses?.has(path)) { run.handoffs.delete(path); continue; }
 			// 最终输出被外部同字节替换时，内容摘要不足以证明归属。已交给下一版本的前驱不比对现场。
-			if (write.stamp && fileIdentity(await fileStamp(this.ownership.workspace, path, true)) !== fileIdentity(write.stamp) &&
-				await this.ownership.versions.head(path) === run.versions.get(path)?.after) {
+			const replaced = write.stamp && await withCaptureRetry(async () =>
+				fileIdentity(await fileStamp(this.ownership.workspace, path, true)) !== fileIdentity(write.stamp) &&
+				await this.ownership.versions.head(path) === run.versions.get(path)?.after, { phase: "verify", stats: run.captureStats });
+			if (replaced) {
 				const live = await this.observe(path, { run }, BYTE_LIMIT - write.after.bytes.length).catch(() => undefined);
 				if (live && sameImage(live, write.after)) {
 					(run.unverified ??= new Set()).add(path);

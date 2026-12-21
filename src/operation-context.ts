@@ -232,30 +232,88 @@ export function rethrowOperationFailure(error: unknown): void {
 	if (isUnconfirmedExit(error) || operationFailure(error) !== undefined) throw error;
 }
 
-/** 只重试同一观察窗口内的快照读取，不重放工具、差异比较或版本发布。 */
+export type CapturePhase = "input" | "before" | "after" | "verify" | "compare" | "settled" | "review" | "receipt" | "publish";
+export type CaptureStats = Partial<Record<CapturePhase, {
+	total: number; firstFailures: number; retries: number; failed: number;
+}>>;
+
+// 工具仍持有写入栅栏，先短等；结算可以多等一轮，覆盖较长的后台写入突发。
+const observationDelays = [35, 90, 210, 450];
+const settlementDelays = [50, 150, 350, 750, 1_250];
+const transientIO = new Set(["EAGAIN", "EBUSY", "EINTR", "EMFILE", "ENFILE", "ESTALE", "ETXTBSY"]);
+
+export function retryableCapture(error: unknown, phase: CapturePhase, retries: number): boolean {
+	let retryable = false, resourceOnly = phase === "publish" || phase === "compare" || phase === "verify";
+	for (const { name, code, retryable: allowed } of errorChain(error)) {
+		if (allowed === false || name === "AbortError" || name === "TimeoutError") return false;
+		if (typeof code !== "string") continue;
+		if (transientIO.has(code)) retryable = true;
+		else if (code === "git_spawn_failed") {
+			// 不凭启动失败猜测资源不足，必须由底层错误码确认。
+			resourceOnly = true;
+			retryable = false;
+		} else if (name === "SnapshotStoreError" && code === "capture_failed") retryable ||= !resourceOnly;
+		else if (name === "WorkspaceLockError" && code === "lock_timeout") {
+			// 取锁本身已有轮询和独立超时，不把一次长等待放大为多次。
+			if (retries || resourceOnly) return false;
+			retryable = true;
+		} else if (code !== "discovery_failed" && code !== "git_failed" && code !== "ENOENT" && code !== "ENOTDIR") {
+			// 拒绝权限、空间、完整性、失锁和其他未知错误，即使外层包装成 capture_failed。
+			return false;
+		}
+	}
+	return retryable;
+}
+
+/** 只重试当前窗口的采集或相同内容的私有投影；不重放工具、版本发布或会话追加。 */
 export async function withCaptureRetry<T>(capture: () => Promise<T>, options: {
+	readonly phase?: CapturePhase;
+	readonly stats?: CaptureStats;
 	readonly signal?: AbortSignal;
 	readonly canRetry?: () => boolean;
 	readonly onRetryDelay?: (durationMs: number) => void;
 } = {}): Promise<T> {
+	const phase = options.phase ?? "input";
+	const settlement = phase === "settled" || phase === "review" || phase === "receipt" || phase === "publish";
+	const delays = settlement ? settlementDelays : observationDelays;
+	const counts = options.stats && (options.stats[phase] ??= { total: 0, firstFailures: 0, retries: 0, failed: 0 });
+	if (counts) counts.total++;
+	let retryUntil = 0;
 	try {
-		return await capture();
+		for (let attempt = 0; ; attempt++) {
+			try {
+				checkOperation();
+				if (options.signal?.aborted) throw operationErrorFromAbortReason(options.signal.reason);
+				if (attempt && counts) counts.retries++;
+				return await capture();
+			} catch (error) {
+				if (!attempt && counts) counts.firstFailures++;
+				rethrowOperationFailure(error);
+				checkOperation();
+				if (options.signal?.aborted) throw operationErrorFromAbortReason(options.signal.reason);
+				const wait = delays[attempt];
+				if (wait === undefined || options.canRetry?.() === false || !retryableCapture(error, phase, attempt)) throw error;
+				const context = currentOperationContext();
+				const started = performance.now();
+				// 从首次失败计时，慢速重采本身也消耗预算；不重置上层操作的截止时间。
+				if (!attempt) retryUntil = started + (settlement ? 6_000 : 2_500);
+				const ms = wait + Math.floor(Math.random() * wait / 5);
+				if (started + ms >= retryUntil || (context && Date.now() + ms >= context.deadline)) throw error;
+				const signal = context && options.signal ? AbortSignal.any([context.signal, options.signal]) : options.signal ?? context?.signal;
+				try { await delay(ms, undefined, { signal }); }
+				catch (cause) {
+					checkOperation();
+					if (signal?.aborted) throw operationErrorFromAbortReason(signal.reason);
+					throw cause;
+				}
+				try { options.onRetryDelay?.(performance.now() - started); } catch { /* 诊断不改变采集结果。 */ }
+				checkOperation();
+				if (performance.now() >= retryUntil || options.canRetry?.() === false) throw error;
+			}
+		}
 	} catch (error) {
-		rethrowOperationFailure(error);
-		if (options.signal?.aborted || options.canRetry?.() === false) throw error;
-		// 存储和锁通过固定的 name/code 标识，避免控制器依赖具体后端。
-		const chain = errorChain(error);
-		const { name, code } = chain[0] ?? {};
-		const transient = (name === "SnapshotStoreError" && code === "capture_failed") ||
-			(name === "WorkspaceLockError" && code === "lock_timeout");
-		if (!transient || chain.some((cause) => cause.code === "lock_compromised" || cause.code === "EACCES" ||
-			cause.code === "EPERM" || cause.code === "EROFS" || cause.code === "ENOSPC" || cause.code === "EDQUOT")) throw error;
-		checkOperation();
-		const started = performance.now();
-		await delay(250, undefined, { signal: options.signal });
-		options.onRetryDelay?.(performance.now() - started);
-		checkOperation();
-		return capture();
+		if (counts) counts.failed++;
+		throw error;
 	}
 }
 

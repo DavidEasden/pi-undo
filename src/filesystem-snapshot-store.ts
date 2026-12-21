@@ -121,7 +121,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	private async directory(topology: RootTopology | SnapshotManifest, create: boolean): Promise<string> {
 		const base = await realpath(this.privateRoot);
 		const local = relative(resolve(this.privateRoot), this.storeDirectory(topology)).split(sep).join("/");
-		if (isWithin(topology.workspaceIdentity, base)) throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内");
+		if (isWithin(topology.workspaceIdentity, base)) throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内", { retryable: false });
 		const directory = join(base, local);
 		// 私有目录的子项不可被重定向到工作区；只允许 sessionDir 自身使用规范路径别名。
 		const names = ["blobs", "trees", "manifests", "pins"];
@@ -157,8 +157,10 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		const flush = () => {
 			if (draining || !buffered.size) return draining ?? Promise.resolve();
 			const batch = new Map(buffered);
-			buffered.clear(); size = 0;
-			draining = Promise.resolve(directory).then((dir) => this.publishBuffered(dir, batch)).finally(() => { draining = undefined; });
+			// 只有整批成功才能释放原字节；放行后的重试不能跳过先前未落盘的对象。
+			draining = Promise.resolve(directory).then((dir) => this.publishBuffered(dir, batch)).then(() => {
+				buffered.clear(); size = 0;
+			}).finally(() => { draining = undefined; });
 			for (const id of batch.keys()) published.set(id, draining);
 			return draining;
 		};
@@ -191,7 +193,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		if (actual.workspaceIdentity !== topology.workspaceIdentity || actual.fingerprint !== topology.fingerprint ||
 			topology.fingerprint !== topologyFingerprint(topology.workspaceIdentity, topology.roots) ||
 			topology.roots.length !== 1 || topology.roots[0]?.gitBacked !== false) {
-			throw new SnapshotStoreError("capture_failed", "文件快照工作区身份不匹配");
+			throw new SnapshotStoreError("capture_failed", "文件快照工作区身份不匹配", { retryable: false });
 		}
 	}
 
@@ -218,7 +220,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				const scan = await scanFileWorkspace(cwd, selection, excluded, true);
 				const leaves = await captureWorkspaceLeaves(cwd, scan.visible, FILE_IO, async ({ path, symlink }, { bytes, stat }): Promise<FileLeaf> => {
 					if (!symlink && this.exactFileModes && (stat.mode & 0o7000n) !== 0n) {
-						throw new SnapshotStoreError("capture_failed", `文件具有不受支持的特殊权限位：${path}`);
+						throw new SnapshotStoreError("capture_failed", `文件具有不受支持的特殊权限位：${path}`, { retryable: false });
 					}
 					const blobId = checksum(bytes);
 					await writer.add(blobId, bytes);
@@ -240,6 +242,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			const treeId = checksum(tree);
 			// 扫描、绑定复核和全部现场读取都已结束。后续落盘只消费独立 Buffer，不再读取工作区。
 			options.onWorkspaceObserved?.();
+			const retry = options.onWorkspaceObserved ? options : undefined;
 			const persistObjects = async () => {
 				const persistBlobs = async () => {
 					await writer.flush();
@@ -264,12 +267,12 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				const disk = await this.loadManifest(baseline.manifestId, { immutable: true });
 				if (disk.topologyFingerprint === topology.fingerprint && disk.roots[0]?.treeId === treeId &&
 					disk.coverage === coverage && disk.roots[0].ignoreClosure === root.ignoreClosure) {
-					await allCompleted([persistObjects(), this.touchStore(directory)]);
+					await this.commitManifest(directory, retry, persistObjects);
 					return disk;
 				}
 			}
 			checkOperation();
-			return this.publishManifest(topology, [root], coverage, persistObjects, true, options.recordScope ? scope : undefined);
+			return this.publishManifest(topology, [root], coverage, persistObjects, true, options.recordScope ? scope : undefined, retry);
 		});
 	}
 

@@ -57,6 +57,26 @@ async function fixture() {
 	return { open, close, write, path, workspace, sessionDir, locate, fresh: () => new SnapshotStore({ storeRoot }) };
 }
 
+it("临时库首次创建失败后，同轮重新初始化且不丢后续观察", async () => {
+	const t = await fixture(), store = t.fresh();
+	const discovery = new RootDiscovery();
+	try {
+		await writeFile(t.path, "原始");
+		const topology = await discovery.discover(t.workspace);
+		// 让系统临时目录指向不存在的路径，模拟临时卷在首批观察时短暂不可用。
+		for (const key of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(key, join(t.workspace, "未挂载"));
+		const results = await Promise.allSettled([store.observe(topology, undefined, {}), store.observe(topology, undefined, {})]);
+		expect(results.map(r => r.status)).toEqual(["rejected", "rejected"]);
+		vi.unstubAllEnvs();
+		const first = await store.observe(topology, undefined, {});
+		await writeFile(t.path, "新版本");
+		const second = await store.observe(topology, undefined, {});
+		expect(first.manifestId).not.toBe(second.manifestId);
+		expect(await store.isObservation(first.manifestId)).toBe(true);
+		expect(await store.isObservation(second.manifestId)).toBe(true);
+	} finally { vi.unstubAllEnvs(); await store.discardObservations(); await discovery.dispose(); }
+});
+
 it("连续修改只持久化一份基线，重启后可跨轮撤销、重做，拒绝损坏的补丁", async () => {
 	const t = await fixture();
 	const body = randomBytes(3072).toString("hex") + "\n";

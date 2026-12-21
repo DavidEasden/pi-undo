@@ -5,7 +5,7 @@ import { canonicalJson, checksum } from "./encoding.ts";
 import {
 	allCompleted, checkOperation, createOperationScope, currentOperationContext, runWithOperationContext, operationFailure, isUnconfirmedExit,
 	configuredTimeout, operationHasUnconfirmedExit, rethrowOperationFailure, withCaptureRetry, withRecoveryBudget,
-	type OperationScope, type ProcessDiagnostic,
+	type CaptureStats, type OperationScope, type ProcessDiagnostic,
 } from "./operation-context.ts";
 import type {
 	CheckpointRecord,
@@ -49,7 +49,7 @@ export interface ControllerDependencies {
 	readonly acquireCommandLock?: (paths: readonly string[]) => Promise<{ release(): Promise<void> }>;
 	/** 排除独立子工作区、其中的路径以及能替换子根的祖先目录。 */
 	readonly ownedPaths?: (paths: readonly string[]) => Promise<readonly string[]>;
-	readonly beginToolWrites?: () => void;
+	readonly beginToolWrites?: (stats: CaptureStats) => void;
 	readonly takeToolWrites?: () => Promise<RunWrites | undefined>;
 	readonly prepareToolResume?: (run: RunWrites) => Promise<boolean>;
 	readonly resumeToolCheckpoint?: () => Promise<readonly CheckpointRecord[] | undefined>;
@@ -65,6 +65,7 @@ export interface ControllerDependencies {
 	readonly archivedCheckpoints?: () => readonly CheckpointRecord[];
 	readonly reviewOpaque?: (before: SnapshotManifest, run: RunWrites) => Promise<{
 		readonly after: SnapshotManifest; readonly versions?: readonly PathVersion[]; readonly draft?: ManualDraft;
+		readonly receiptBefore?: SnapshotManifest;
 	}>;
 	readonly admitManual?: (before: SnapshotManifest, after: SnapshotManifest, files: readonly ManualFile[], claimBudgetMs?: number, availableOnly?: boolean) => Promise<PathVersion[]>;
 	readonly settleToolWrites?: (before: SnapshotManifest, after: SnapshotManifest, writes: RunWrites) => Promise<{
@@ -101,7 +102,7 @@ export interface ControllerDependencies {
 	/** 写入凭据模式下，尚未调用可写工具的轮次只需一份持久的空作用域清单。 */
 	readonly captureSessionOnly?: () => Promise<SnapshotManifest>;
 	/** 能证明不再读取工作区的后端，可在私有快照落盘期间让模型开始输出。 */
-	readonly captureObservedInput?: (baseline: SnapshotManifest | undefined, observed: () => void, paths?: readonly string[]) => Promise<SnapshotManifest>;
+	readonly captureObservedInput?: (baseline: SnapshotManifest | undefined, observed: () => void, paths?: readonly string[], stats?: CaptureStats) => Promise<SnapshotManifest>;
 	readonly expandInput?: (before: SnapshotManifest, paths?: readonly string[]) => Promise<SnapshotManifest>;
 	readonly captureBaseline?: (
 		baseline: SnapshotManifest,
@@ -227,6 +228,8 @@ export interface SettlementDiagnostic {
 	readonly failureCode?: string;
 	readonly toolSnapshot?: { readonly stage: NonNullable<WriteProofError["snapshotStage"]>; readonly failureCode?: string };
 	readonly captures?: readonly CaptureDiagnostic[];
+	readonly captureStats?: CaptureStats;
+	readonly unverifiedCount?: number;
 	/** 结算走了无需全量捕获的快速路径；用于诊断和基准核验。 */
 	readonly fastPath?: "no_changes" | "pending_delta" | "session_only";
 }
@@ -716,6 +719,7 @@ export class UndoControllerImpl implements UndoController {
 		if (this.locked || this.disposed || this.staged === undefined) {
 			if (!this.locked && !this.disposed && this.runCompletion !== undefined && this.lastCaptureFailed) {
 				await this.pauseHistory("input_capture_failed");
+				this.reportInputFailure(this.runCompletion);
 			}
 			this.inputRun.finish(this.runCompletion);
 			return;
@@ -774,12 +778,13 @@ export class UndoControllerImpl implements UndoController {
 		const warmUpManifest = this.warmUpManifest;
 		this.warmUpManifest = undefined;
 		if (this.warmUpInFlight === warmUp) this.warmUpInFlight = undefined;
+		const run = this.runCompletion;
 		let observed = false;
 		const capture = (): Promise<SnapshotManifest> => {
 			if (onObserved && this.dependencies.captureObservedInput) {
 				return this.withCaptureLock(() => this.dependencies.captureObservedInput!(warmUpManifest, () => {
 					observed = true; onObserved();
-				}, paths));
+				}, paths, run?.captureStats));
 			}
 			return warmUpManifest !== undefined && this.dependencies.captureBaseline !== undefined
 				? this.captureBaselineWithWorkspaceLock(warmUpManifest) : this.captureWithWorkspaceLock();
@@ -790,14 +795,18 @@ export class UndoControllerImpl implements UndoController {
 		const completed = (manifest: SnapshotManifest): { manifest: SnapshotManifest; changeCursor?: SettledChangeCursor } =>
 			({ manifest, ...(changeCursor === undefined ? {} : { changeCursor }) });
 		// 观察完成后工具可能已经写入；私有落盘失败绝不能再用新现场重采一个 before。
-		return completed(await withCaptureRetry(capture, { canRetry: () => !observed }));
+		return completed(await withCaptureRetry(capture, {
+			stats: run?.captureStats, canRetry: () => !observed && !this.disposed && this.runCompletion === run,
+		}));
 	}
 
 	private async captureInputForToken(text: string, token: symbol, onObserved?: () => void,
 		paths?: readonly string[], previous?: SnapshotManifest): Promise<void> {
 		try {
 			if (previous) {
-				const before = await withCaptureRetry(() => this.withCaptureLock(() => this.dependencies.expandInput!(previous, paths)));
+				const before = await withCaptureRetry(() => this.withCaptureLock(() => this.dependencies.expandInput!(previous, paths)), {
+					stats: this.runCompletion?.captureStats, canRetry: () => this.pendingInputCapture?.token === token && !this.disposed,
+				});
 				if (this.pendingInputCapture?.token === token && this.staged?.before === previous) this.staged = { ...this.staged, before };
 				return;
 			}
@@ -853,10 +862,22 @@ export class UndoControllerImpl implements UndoController {
 		if (this.settling !== undefined) return this.settling;
 		const run = this.runCompletion;
 		const settled = this.runBackground(async () => {
+			const startedAt = performance.now();
 			let writes: RunWrites | undefined;
 			try {
-				writes = await this.dependencies.takeToolWrites?.();
-				await this.settleRun(run, writes);
+				try { writes = await this.dependencies.takeToolWrites?.(); }
+				catch (error) {
+					// 收取工具回执可能已释放栅栏或发布版本，不能重跑，也不能退化为无工具的整树快照。
+					this.recordUnsafeExit(error);
+					await this.pendingInputCapture?.promise;
+					if (this.disposed || !run || run !== this.runCompletion) return;
+					this.staged = undefined;
+					await this.pauseHistory("tool_writes_unavailable");
+					this.reportSettlement(run, { outcome: "failed", failureStage: "settled.writeProof",
+						failureCode: "tool_writes_unavailable", durationMs: Math.round(performance.now() - startedAt), timings: [] });
+					return;
+				}
+				await this.settleRun(run, writes, startedAt);
 			} finally {
 				try { await writes?.versionsReady; }
 				finally { await this.dependencies.discardObservations?.().catch(rethrowOperationFailure); }
@@ -870,7 +891,7 @@ export class UndoControllerImpl implements UndoController {
 		return this.settling;
 	}
 
-	private async settleRun(run?: RunCompletion, toolWrites?: RunWrites): Promise<void> {
+	private async settleRun(run: RunCompletion | undefined, toolWrites: RunWrites | undefined, startedAt: number): Promise<void> {
 		let recovered: Awaited<ReturnType<NonNullable<ControllerDependencies["receiptSnapshots"]>>> | undefined;
 		if (run?.inputBoundary !== undefined) {
 			if (run.deferredInput !== undefined) {
@@ -879,7 +900,8 @@ export class UndoControllerImpl implements UndoController {
 						throw new Error("缺少无文件写入的工具凭据");
 					}
 					await this.materializePendingBeforeCapture();
-					const empty = await this.withCaptureLock(() => this.dependencies.captureSessionOnly!());
+					const empty = await withCaptureRetry(() => this.withCaptureLock(() => this.dependencies.captureSessionOnly!()),
+						{ phase: "settled", stats: run.captureStats });
 					if (!this.disposed && this.runCompletion === run) this.stageInput(run.deferredInput, empty);
 				} catch (error) { this.recordCaptureFailure(error); }
 			} else await this.pendingInputCapture?.promise;
@@ -895,6 +917,7 @@ export class UndoControllerImpl implements UndoController {
 			if (this.staged === undefined) {
 				// 输入已落盘但没有可靠基线，不能跳过本轮去撤回上一轮。
 				await this.pauseHistory("input_capture_failed", run.receiptInput !== undefined ? toolWrites : undefined);
+				this.reportInputFailure(run, startedAt);
 				return;
 			}
 			this.staged = { ...this.staged, ...run.inputBoundary };
@@ -923,14 +946,13 @@ export class UndoControllerImpl implements UndoController {
 		const recordCaptureTiming = (phase: string, durationMs: number) => {
 			try { phaseTimings.push({ phase, durationMs: Math.round(durationMs) }); } catch { /* diagnostics cannot affect capture */ }
 		};
-		const startedAt = performance.now();
 		let failureStage = "settled.capture";
 		let writeProofNotice: string | undefined;
 		let toolSnapshot: SettlementDiagnostic["toolSnapshot"];
 		let draft: ManualDraft | undefined;
 		let failureName: string | undefined;
 		let failureCode: string | undefined;
-		let changedFiles: number | undefined;
+		let changedFiles: number | undefined, unverifiedCount = 0;
 		let skippedNestedPaths = 0;
 		let fastPath: SettlementDiagnostic["fastPath"];
 		let outcome: SettlementDiagnostic["outcome"] = "failed";
@@ -945,7 +967,6 @@ export class UndoControllerImpl implements UndoController {
 		};
 		try {
 			// settled 复用 run 开始时的 before；helper 在缺少 captureBaseline 时回退完整 capture。
-			// 撕裂捕获（并发写撞上断言窗口）是暂态的：短暂退避后重试一次，成功则不清空历史。
 			// racy-clean 窗口（2s）内文件 ctime 未稳定，isBaselineFresh 必然失败且会多跑一轮
 			// collectVisibleLeaves；只有超过 2s 后才能从 target manifest 受益。
 			const appliedTargetInRacyWindow = appliedTargetManifest !== undefined &&
@@ -998,7 +1019,10 @@ export class UndoControllerImpl implements UndoController {
 							changedPaths = review.versions.map((v) => v.path);
 							draft = review.draft;
 							// 其他脚本输出仍按现场复核；交接的版本可能已被后继覆盖，需按独立回执修正两侧快照。
-							if (toolWrites.handoffs?.size) {
+							if (review.receiptBefore) {
+								checkpointBefore = review.receiptBefore;
+								failureCode = "settled_capture_failed";
+							} else if (toolWrites.handoffs?.size) {
 								const proven = await this.dependencies.settleToolWrites!(staged.before, after,
 									{ ...toolWrites, files: toolWrites.handoffs, failure: undefined, opaque: false });
 								checkpointBefore = proven.before; after = proven.after;
@@ -1036,10 +1060,12 @@ export class UndoControllerImpl implements UndoController {
 						// 探测只会白跑一轮，直接进入 fullCapture。
 						// 事件可能已经改回原内容；直接完整捕获仍正确，只省去一次可能失配的复核。
 						{ skipBaselineProbe: appliedTargetInRacyWindow || hasTrustedChanges || (toolWrites?.files.size ?? 0) > 0 },
+						run?.captureStats,
 					)).catch(async error => {
 						rethrowOperationFailure(error);
 						if (!toolWrites || !this.dependencies.receiptSnapshots || error instanceof WorkspaceLockError || this.locked) throw error;
 						await toolWrites.versionsReady;
+						failureStage = "settled.receipt";
 						const result = await this.withCaptureLock(() => this.dependencies.receiptSnapshots!(toolWrites));
 						checkpointBefore = result.before;
 						changedPaths = result.changedPaths;
@@ -1054,7 +1080,8 @@ export class UndoControllerImpl implements UndoController {
 					checkpointBefore = proven.before; after = proven.after;
 					changedPaths = proven.changedPaths; skippedNestedPaths = proven.skippedNestedPaths;
 				} else if (!toolWrites) {
-					changedPaths = await measure("settled.changedPaths", () => this.dependencies.changedPaths(staged.before, after!));
+					changedPaths = await measure("settled.changedPaths", () => withCaptureRetry(
+						() => this.dependencies.changedPaths(staged.before, after!), { phase: "compare", stats: run?.captureStats }));
 					if (changedPaths.length > 0 && this.dependencies.ownedPaths !== undefined) {
 						const owned = await this.dependencies.ownedPaths(changedPaths);
 						skippedNestedPaths = changedPaths.length - owned.length;
@@ -1077,7 +1104,7 @@ export class UndoControllerImpl implements UndoController {
 			changedFiles = changedPaths.length;
 			const endLeafId = this.dependencies.getLogicalLeafId() ?? staged.startEntryId;
 			const unverified = new Set(toolWrites?.unverified);
-			if (toolWrites?.witnesses && after.manifestId !== checkpointBefore.manifestId) {
+			if (toolWrites?.witnesses && (failureCode !== undefined || after.manifestId !== checkpointBefore.manifestId)) {
 				const known = new Set([...changedPaths, ...(draft?.files.map((f) => f.path) ?? [])]);
 				for (const path of toolWrites.witnesses.keys()) if (!known.has(path)) unverified.add(path);
 			}
@@ -1085,12 +1112,14 @@ export class UndoControllerImpl implements UndoController {
 				throw new Error("临时观察缺少写入凭据");
 			}
 			if (toolWrites && this.dependencies.persistToolSnapshots) {
+				failureStage = "settled.publish";
 				const stored = await this.dependencies.persistToolSnapshots(checkpointBefore, after, changedPaths, draft?.files ?? [], toolWrites);
 				checkpointBefore = stored.before;
 				after = stored.after;
 			}
+			unverifiedCount = unverified.size + (toolWrites?.uncaptured ?? 0);
 			const checkpoint = createCheckpoint(this.dependencies.sessionIdentity, { ...staged, before: checkpointBefore }, after, changedPaths, userEntryId,
-				endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)), draft, unverified.size + (toolWrites?.uncaptured ?? 0));
+				endLeafId, reconciledVersions ?? (toolWrites && changedPaths.map((p) => toolWrites.versions.get(p)!)), draft, unverifiedCount);
 			failureStage = "settled.checkpoint";
 			const checkpointEntryId = await measure("settled.checkpoint", () =>
 				this.dependencies.appendControl("pi-undo:checkpoint", checkpoint));
@@ -1140,19 +1169,30 @@ export class UndoControllerImpl implements UndoController {
 				...(outcome === "failed" ? { failureStage, failureName } : {}),
 				...(failureCode === undefined ? {} : { failureCode }),
 				...(toolSnapshot === undefined ? {} : { toolSnapshot }),
+				...(unverifiedCount ? { unverifiedCount } : {}),
 				...(captureDiagnostics.length === 0 ? {} : { captures: captureDiagnostics }),
 			};
-			if (run !== undefined) run.settlement = diagnostic;
-			this.lastSettlementDiagnostic = diagnostic;
-			try {
-				const report = this.dependencies.onSettlement?.(diagnostic, writeProofNotice);
-				if (report !== undefined) {
-					const task = Promise.resolve(report).catch(() => {});
-					this.backgroundTasks.add(task);
-					void task.finally(() => this.backgroundTasks.delete(task));
-				}
-			} catch { /* 诊断写入失败不能改变检查点结果 */ }
+			this.reportSettlement(run, diagnostic, writeProofNotice);
 		}
+	}
+
+	private reportInputFailure(run: RunCompletion, startedAt = performance.now()): void {
+		this.reportSettlement(run, { outcome: "failed", durationMs: Math.round(performance.now() - startedAt), timings: [],
+			failureStage: "settled.input", failureCode: "input_capture_failed" });
+	}
+
+	private reportSettlement(run: RunCompletion | undefined, result: SettlementDiagnostic, writeProofNotice?: string): void {
+		const diagnostic = run ? { ...result, captureStats: run.captureStats } : result;
+		if (run !== undefined) run.settlement = diagnostic;
+		this.lastSettlementDiagnostic = diagnostic;
+		try {
+			const report = this.dependencies.onSettlement?.(diagnostic, writeProofNotice);
+			if (report !== undefined) {
+				const task = Promise.resolve(report).catch(() => {});
+				this.backgroundTasks.add(task);
+				void task.finally(() => this.backgroundTasks.delete(task));
+			}
+		} catch { /* 诊断写入失败不能改变检查点结果 */ }
 	}
 
 	manualPreview(): ManualPreview | undefined {
@@ -2122,20 +2162,17 @@ export class UndoControllerImpl implements UndoController {
 		}
 	}
 
-	/**
-	 * settled capture 对暂态失败重试一次：async subagent 等并发写入者可能撞上撕裂断言
-	 * （捕获期间叶子变化）或短暂持有 workspace lock。settled 失败会清空整个 undo 历史，
-	 * 不能因一次暂态冲突就放弃；持续失败仍由调用方走原有 historyPaused 路径。
-	 */
+	/** 每次重采重新取得工作区锁，退避期间不占用它；绝不重放检查点追加。 */
 	private async captureSettledBaselineWithRetry(
 		baseline: SnapshotManifest,
 		onDiagnostics?: (diagnostic: CaptureDiagnostic) => void,
 		onTiming?: (phase: string, durationMs: number) => void,
 		options: CaptureBaselineOptions = {},
+		stats?: CaptureStats,
 	): Promise<SnapshotManifest> {
 		return withCaptureRetry(
 			() => this.captureBaselineWithWorkspaceLock(baseline, onDiagnostics, onTiming, options),
-			{ onRetryDelay: (durationMs) => onTiming?.("settled.captureRetryDelay", durationMs) },
+			{ phase: "settled", stats, onRetryDelay: (durationMs) => onTiming?.("settled.captureRetryDelay", durationMs) },
 		);
 	}
 

@@ -341,6 +341,21 @@ describe("UndoController", () => {
 		expect(navigate.mock.calls[0]?.[1].rawPrompt).toBe("事件尚未到达的新一轮");
 	});
 
+	it("回执收取失败只暂停本轮，不重复收取或退回整树差异", async () => {
+		const takeToolWrites = vi.fn(async () => { throw Object.assign(new Error("回执不可用"), { code: "EBUSY" }); });
+		const report = vi.fn();
+		const deps = dependencies({ takeToolWrites, onSettlement: report });
+		const controller = new UndoControllerImpl(deps, { undoStack: [restoredCheckpoint()] });
+		await controller.prepareInput("本轮", { streaming: false });
+		await controller.beforeAgentStart();
+		await controller.agentSettled();
+		expect(takeToolWrites).toHaveBeenCalledOnce();
+		expect(report.mock.calls[0]?.[0]).toMatchObject({ outcome: "failed", failureStage: "settled.writeProof", failureCode: "tool_writes_unavailable" });
+		expect(deps.calls).not.toContain("entry:pi-undo:checkpoint");
+		expect(await controller.undo()).toMatchObject({ code: "history_paused" });
+		expect(deps.calls).not.toContain("navigate");
+	});
+
 	it("settled 捕获失败后等待中的 undo 返回 history_paused", async () => {
 		let enter!: () => void;
 		let release!: () => void;
@@ -1329,7 +1344,33 @@ describe("UndoController", () => {
 		expect(await controller.undo()).toMatchObject({ code: "ok" });
 	});
 
-	it("settled capture 持续暂态失败时重试一次后仍走 historyPaused", async () => {
+	it("整轮捕获连续四次失败、差异计算连续两次失败后只追加一个检查点", async () => {
+		let captures = 0, comparisons = 0;
+		const report = vi.fn();
+		const deps = dependencies({
+			onSettlement: report,
+			captureBaseline: async () => {
+				if (++captures <= 4) throw Object.assign(new Error("并发修改"), { name: "SnapshotStoreError", code: "capture_failed" });
+				return manifest("c");
+			},
+			changedPaths: async () => {
+				if (++comparisons <= 2) throw Object.assign(new Error("描述符不足"), { code: "EMFILE" });
+				return ["file.txt"];
+			},
+		});
+		const controller = new UndoControllerImpl(deps);
+		await controller.prepareInput("并发写", { streaming: false });
+		await controller.beforeAgentStart();
+		await controller.agentSettled();
+		expect(report.mock.calls[0]?.[0]).toMatchObject({ outcome: "ok", captureStats: {
+			settled: { total: 1, firstFailures: 1, retries: 4, failed: 0 },
+			compare: { total: 1, firstFailures: 1, retries: 2, failed: 0 },
+		} });
+		expect(deps.calls.filter(x => x === "entry:pi-undo:checkpoint")).toHaveLength(1);
+		expect(await controller.undo()).toMatchObject({ code: "ok" });
+	});
+
+	it("settled capture 连续取锁超时时重试一次后仍走 historyPaused", async () => {
 		let captures = 0;
 		const deps = dependencies({
 			capture: async () => {

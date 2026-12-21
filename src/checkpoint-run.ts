@@ -3,9 +3,11 @@ import type { ControllerDependencies, ControllerRedoEntry, SettledChangeCursor, 
 import { canonicalJson, checksum } from "./encoding.ts";
 import { projectedFrontier } from "./history-projection.ts";
 import type { ManualDraft } from "./manual-checkpoint.ts";
+import type { CaptureStats } from "./operation-context.ts";
 import type { CheckpointRecord, CursorState, ManifestId, OperationDescriptor, PathVersion, SessionFileIdentity, SnapshotManifest } from "./model.ts";
 
 export interface RunCompletion {
+	readonly captureStats: CaptureStats;
 	started: boolean;
 	/** 有工具回执时先固定对话边界；第一项可能写入的工具才消费此输入并取得文件基线。 */
 	deferredInput?: string;
@@ -37,11 +39,12 @@ export class InputRun {
 	get active() { return this.current; }
 
 	begin(): RunCompletion {
-		this.dependencies.beginToolWrites?.();
+		const captureStats: CaptureStats = {};
+		this.dependencies.beginToolWrites?.(captureStats);
 		this.finish(this.current);
 		let resolve!: () => void;
 		const promise = new Promise<void>((done) => { resolve = done; });
-		const run = { started: false, promise, resolve };
+		const run = { started: false, promise, resolve, captureStats };
 		this.current = run;
 		return run;
 	}

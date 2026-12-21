@@ -51,8 +51,8 @@ export class GitRunError extends Error {
 	readonly code: GitRunErrorCode;
 	readonly result?: GitRunResult;
 
-	constructor(code: GitRunErrorCode, message: string, result?: GitRunResult) {
-		super(message);
+	constructor(code: GitRunErrorCode, message: string, result?: GitRunResult, options?: ErrorOptions) {
+		super(message, options);
 		this.name = "GitRunError";
 		this.code = code;
 		this.result = result;
@@ -151,7 +151,7 @@ export class GitRunner {
 					stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 				});
 			} catch (error) {
-				reject(new GitRunError("git_spawn_failed", errorMessage(error)));
+				reject(new GitRunError("git_spawn_failed", errorMessage(error), undefined, { cause: error }));
 				return;
 			}
 			trackProcessGroup(child);
@@ -292,7 +292,7 @@ export class GitRunner {
 					return;
 				}
 				cleanUp();
-				reject(new GitRunError("git_spawn_failed", error.message));
+				reject(new GitRunError("git_spawn_failed", error.message, undefined, { cause: error }));
 			});
 
 			child.once("close", (code, signalValue) => {
