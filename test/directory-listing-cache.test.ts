@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -58,6 +58,26 @@ describe("DirectoryListingCache", () => {
 		const first = await cache.list(root);
 		const second = await cache.list(root);
 		expect(second).not.toBe(first);
+	});
+
+	it("卷日志只复用同卷同游标的目录项，游标变化、缺失或元数据漂移都重扫", async () => {
+		const root = await temporaryRoot();
+		await writeFile(join(root, "a"), "a");
+		const cache = new DirectoryListingCache();
+		const device = (await lstat(root, { bigint: true })).dev;
+		const first = { device, token: "卷一:日志一:序号一" };
+		const recent = await cache.list(root, first);
+		expect(recent?.settled).toBe(false);
+		expect(await cache.list(root, first)).toBe(recent);
+		for (const journal of [undefined, { device: device + 1n, token: first.token },
+			{ device, token: "卷一:日志二:序号一" }, { device, token: "卷一:日志一:序号二" }]) {
+			const baseline = await cache.list(root, first);
+			expect(await cache.list(root, journal)).not.toBe(baseline);
+		}
+		await cache.list(root, first);
+		await writeFile(join(root, "b"), "b");
+		await age(root);
+		expect((await cache.list(root, first))?.entries.map(e => e.name).sort()).toEqual(["a", "b"]);
 	});
 
 	it("目录替换为同名新目录时重新枚举", async () => {

@@ -5,7 +5,7 @@
 - `extensions/pi-undo.ts` 处理 Pi 事件及扩展命令，`src/pi-runtime.ts` 连接会话、工作区和存储。
 - `src/controller.ts` 协调撤销与重做，`src/checkpoint-run.ts` 管理输入轮次、检查点和游标，`src/session-history.ts` 重建会话历史并按 ID 筛选分支。每次重建或导航使用当前条目，候选仍需通过会话身份、分支和校验和核验。
 - `src/restore-plan.ts` 根据已校验的清单生成恢复计划，`src/restore-engine.ts` 负责应用、核验和补偿。
-- `src/snapshot-store.ts` 与 `src/filesystem-snapshot-store.ts` 分别处理 Git 和文件快照。`src/git-object-compactor.ts` 负责私有 Git 对象打包，`src/storage-maintenance.ts` 负责空间统计与清理，`src/native-object-dedup.ts` 和 `native/pi-undo-fs/src/dedup.rs` 在快照库锁内核验并共享 APFS 对象。
+- `src/snapshot-store.ts` 与 `src/filesystem-snapshot-store.ts` 分别处理 Git 和文件快照。`src/git-object-compactor.ts` 负责私有 Git 对象打包，`src/storage-maintenance.ts` 负责空间统计与清理，`src/native-object-dedup.ts` 在快照库锁内安排去重。`native/pi-undo-fs/src/dedup.rs` 沿用 APFS 专用克隆；`src/object-pool.ts` 处理其他支持卷的共享和释放。
 - `src/journal.ts`、`src/mutation-journal.ts`、`src/durable-pack.ts` 和 `src/recovery.ts` 负责事务阶段、逐文件日志、持久恢复包和崩溃恢复。
 
 ## 工作原理
@@ -72,6 +72,10 @@ INTENT → SOURCE_QUARANTINED → SOURCE_VERIFIED → TARGET_INSTALLED → TARGE
 | Windows | x64 | `pi-undo-fs-win32-x64.exe` |
 
 扩展先选择匹配平台的助手，再探测协议和目标卷能力。操作日志、文本和二进制增量不依赖特定文件系统。设置 `PI_UNDO_DISABLE_NATIVE=1` 可验证通用路径。
+
+- `src/volume-capabilities.ts` 对会话目录的真实路径核对卷类型和设备号。Linux 用 `statfs` 和最深匹配的挂载点区分 ext4，不将 ext2/3 或 overlay 当作 ext4。Windows 助手按目录句柄查询本地固定卷、硬链接和块克隆标志，使用系统实际返回值决定能否发布。跨卷、未知、权限不足时不共享。
+- 同一配置下，Git 松散对象和文件后端的 blob 按不同长度的对象名分片。先持有目标快照库锁，再获取分片锁，不同时锁住两个会话库。硬链接模式由文件系统维护引用计数；块克隆模式只登记来源及近期副本身份。两者都不改变清单和读取路径。详见[跨库对象去重](operations.md#存储管理)。
+- Linux inotify 仅在整批可确定为文件项变化时，允许按目录句柄复核未涉及的近期兄弟目录，不保证覆盖文件内容。溢出、意外失去监听等情况丢弃快路径。Windows 上次扫描至少 64 个目录时，尝试查询已有 USN 日志；卷、日志实例、游标和目录元数据一致时，才可复用近期的拓扑目录项。无法查询时沿用原有复核，绝不以日志代替文件内容核验。
 
 - `src/platform-fs.ts` 统一系统路径与清单路径转换、文件身份、权限、复制及短暂共享冲突重试。只在系统边界转换分隔符；清单仍必须是规范相对路径。文件身份按大整数设备号和文件编号核对，不能通过全局转小写推断身份。
 - Windows 使用 TypeScript 逐文件事务，不调用无法复核硬链接身份的旧原生恢复接口。文件刷盘必须成功；Node.js 在 Windows 上不提供目录刷盘，不承诺与支持目录同步的平台具有相同的断电保证。工作区与存储需要支持硬链接及稳定的文件编号，无法核验时停止。

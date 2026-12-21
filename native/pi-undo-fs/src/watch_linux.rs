@@ -204,6 +204,11 @@ impl Inner {
             // 已移除 watch 的残留事件：父目录事件已覆盖对应变化。
             return;
         };
+        // 只有整批都是普通文件的目录项事件，才允许按句柄复核未涉及的近期兄弟目录。
+        // 目录移动、属性变化和仓库标记仍按原来的子树扫描处理。
+        if name.is_empty() || name.eq_ignore_ascii_case(b".git") || mask & libc::IN_ISDIR != 0 {
+            self.pending.file_entries_only = false;
+        }
         if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
             if directory.is_empty() {
                 self.degraded = true;
@@ -273,7 +278,7 @@ impl Watch {
                 changed_dirs: HashSet::new(),
                 git_structure_changed: false,
                 uncertain: false,
-                file_entries_only: false,
+                file_entries_only: true,
                 coverage_trusted: false,
             },
         };
@@ -311,7 +316,8 @@ impl Watch {
             changed_dirs,
             git_structure_changed: false,
             uncertain,
-            file_entries_only: false,
+            file_entries_only: std::mem::replace(&mut inner.pending.file_entries_only, true) && !uncertain,
+            // inotify 不覆盖所有 mmap 写入或树外硬链接写入，不能据此省略文件内容核验。
             coverage_trusted: false,
         }
     }
@@ -332,7 +338,7 @@ impl Watch {
             changed_dirs: inner.pending.changed_dirs.clone(),
             git_structure_changed: inner.pending.git_structure_changed,
             uncertain: inner.pending.uncertain,
-            file_entries_only: false,
+            file_entries_only: inner.pending.file_entries_only && !inner.pending.uncertain,
             coverage_trusted: false,
         }
     }
@@ -399,6 +405,24 @@ mod tests {
         let batch = watch.drain(true);
         assert!(!batch.uncertain);
         assert!(batch.changed_paths.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_only_batches_do_not_claim_content_coverage() {
+        let root = temp_root("file-only");
+        let watch = Watch::create(&root).unwrap();
+        std::fs::write(root.join("a"), "a").unwrap();
+        let files = watch.drain(true);
+        assert!(files.file_entries_only && files.changed_paths.contains(""));
+        assert!(!files.coverage_trusted && !watch.change_tracking_supported());
+        std::fs::write(root.join(".GIT"), "marker").unwrap();
+        assert!(!watch.drain(true).file_entries_only);
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("b"), "b").unwrap();
+        assert!(!watch.drain(true).file_entries_only);
+        std::fs::remove_file(root.join("a")).unwrap();
+        assert!(watch.drain(true).file_entries_only);
         std::fs::remove_dir_all(root).unwrap();
     }
 

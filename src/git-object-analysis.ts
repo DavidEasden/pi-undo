@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { inflateSync } from "node:zlib";
 
 import { checkOperation } from "./operation-context.ts";
+import { managedSlot } from "./object-pool.ts";
 import { directoryNames, regularFile } from "./storage-maintenance.ts";
 
 export const MiB = 1024 ** 2;
@@ -120,6 +121,7 @@ export async function inventory(objects: string, trees: Set<string>, git: RunGit
 	const limit = Math.min(300_000, memory * 320);
 	const sources: Source[] = [];
 	const ids = new Set<string>();
+	let shared = 0, sharedBytes = 0;
 	const shards = await directoryNames(objects);
 	if (!shards.includes("pack")) throw new Error("Git 包目录缺失");
 	for (const shard of shards) {
@@ -146,7 +148,13 @@ export async function inventory(objects: string, trees: Set<string>, git: RunGit
 					if (!raw.equals(Buffer.from("tree 0\0"))) throw new Error();
 				} catch { throw new Error("松散空树校验失败"); }
 			}
-			sources.push({ kind: "loose", hash, ids: [hash], stamps: [stamp(s)], bytes: Number(s.size), offsets: [] });
+			// 共享对象仍参与可达性和内容验证，但不能按独占文件计算重打包收益。
+			if (s.nlink !== 1n && await managedSlot(loosePath(objects, hash), s)) {
+				shared++;
+				sharedBytes += Number(s.size);
+			} else {
+				sources.push({ kind: "loose", hash, ids: [hash], stamps: [stamp(s)], bytes: Number(s.size), offsets: [] });
+			}
 			ids.add(hash);
 		}
 	}
@@ -214,5 +222,5 @@ export async function inventory(objects: string, trees: Set<string>, git: RunGit
 		}
 		checkTree?.(tree, entries, subtrees);
 	}
-	return { sources, info };
+	return { sources, info, shared, sharedBytes };
 }

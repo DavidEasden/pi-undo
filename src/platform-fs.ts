@@ -7,6 +7,19 @@ export function isApfs(type: number, platform = process.platform): boolean {
 	return platform === "darwin" && type === 0x1a;
 }
 
+/** Linux 的 ext2/3/4 共用魔数，只有结合挂载表才能断定为 ext4。 */
+export function unixVolumeName(type: number, platform = process.platform) {
+	if (isApfs(type, platform)) return "apfs";
+	if (platform === "linux") {
+		switch (type >>> 0) {
+			case 0xef53: return "ext";
+			case 0x58465342: return "xfs";
+			case 0x9123683e: return "btrfs";
+		}
+	}
+	return "unknown";
+}
+
 /** 按实际目录查询，不把一次探测的结果复用于别的挂载点。回收前不能把查询失败当成非 APFS。 */
 export async function onApfs(directory: string): Promise<boolean> {
 	return process.platform === "darwin" && isApfs((await statfs(directory)).type);

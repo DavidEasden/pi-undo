@@ -302,6 +302,9 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			const trees = join(directory, "trees");
 			return this.publishManifest(topology, [{ ...root, treeId, objectClosure: treeId }], baseline.coverage, async () => {
 				await allCompleted([writer.flush().then(() => fsyncDirectory(blobs)), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
+				for (const leaf of sorted) if (leaf.size >= IDLE_MIN_BYTES) {
+					this.dedup.remember(join(basename(directory), "blobs"), leaf.blobId);
+				}
 			}, true, baseline.scopePaths);
 		});
 	}

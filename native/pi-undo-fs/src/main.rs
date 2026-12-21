@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod volume;
 #[cfg(unix)]
 mod directory;
 #[cfg(unix)]
@@ -156,9 +158,27 @@ fn run() -> Result<(), String> {
             "{}",
             r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","restore-files-v2","restore-files-v3"]}"#
         );
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        println!("{}", r#"{"ok":true,"capabilities":["volume-v1","replace-stage-v1","clone-extents-v1","journal-v1"]}"#);
+        #[cfg(not(any(unix, windows)))]
         println!("{}", r#"{"ok":true,"capabilities":[]}"#);
         return Ok(());
+    }
+    #[cfg(windows)]
+    if matches!(first.as_str(), "--replace-stage-v1" | "--clone-extents-v1") {
+        let mut args = std::env::args_os().skip(2);
+        let from = args.next().ok_or("缺少来源路径")?;
+        let to = args.next().ok_or("缺少目标路径")?;
+        let action = if first == "--replace-stage-v1" { volume::replace } else { volume::clone_extents };
+        action(Path::new(&from), Path::new(&to)).map_err(|e| e.to_string())?;
+        println!("ok");
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if matches!(first.as_str(), "--volume-v1" | "--journal-v1") {
+        let path = std::env::args_os().nth(2).ok_or("缺少卷路径")?;
+        let action = if first == "--volume-v1" { volume::describe } else { volume::journal };
+        return action(Path::new(&path)).map_err(|e| e.to_string());
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if matches!(

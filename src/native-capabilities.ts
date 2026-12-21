@@ -2,7 +2,7 @@ import { statfs } from "node:fs/promises";
 
 import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { checkOperation, OperationError, operationProcessOptions, rethrowOperationFailure } from "./operation-context.ts";
-import { isApfs } from "./platform-fs.ts";
+import { unixVolumeName } from "./platform-fs.ts";
 
 /** 旧 Windows 助手虽报告 restore-v1，但安装后不能核验硬链接身份，必须在写入前走逐项日志。 */
 export function allowsNativeRestore(platform = process.platform): boolean {
@@ -25,8 +25,8 @@ export async function allowsNativeMountFastPaths(directory: string): Promise<boo
 export async function allowsNativeLeafCache(directory: string): Promise<boolean> {
 	try {
 		const { type } = await statfs(directory);
-		return isApfs(type) ||
-			(process.platform === "linux" && type === 0xef53);
+		const volume = unixVolumeName(type);
+		return volume === "apfs" || volume === "ext";
 	} catch {
 		return false;
 	}

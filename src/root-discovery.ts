@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { DirectoryListingCache } from "./directory-listing-cache.ts";
+import { DirectoryListingCache, type DirectoryJournal } from "./directory-listing-cache.ts";
 import { checksum, topologyFingerprint } from "./encoding.ts";
 import { GitRunError, GitRunner } from "./git-runner.ts";
 import { MAX_MANUAL_PATHS, type DiscoveryRoot } from "./model.ts";
@@ -15,6 +15,7 @@ import {
 } from "./native-directory-scan.ts";
 import { allCompleted, checkOperation, OperationError, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { pathSetsOverlap } from "./path-safety.ts";
+import { directoryJournal } from "./volume-capabilities.ts";
 
 const DIRECTORY_SCAN_CONCURRENCY = 16;
 const REPOSITORY_READ_CONCURRENCY = 4;
@@ -276,13 +277,16 @@ export class RootDiscovery {
 			reportOperationProgress(`scan_directories:${native.directories}`);
 			return;
 		}
+		// 小目录树不额外启动进程。一个游标只对应本次扫描的工作区卷。
+		const journal = process.platform === "win32" && (this.lastDirectoryCount ?? 0) >= NATIVE_SCAN_MIN_DIRECTORIES
+			? await directoryJournal(workspaceIdentity) : undefined;
 		while (level.length > 0) {
 			checkOperation();
 			const next: Array<{ readonly path: string; readonly inspect: true }> = [];
 			for (let index = 0; index < level.length; index += DIRECTORY_SCAN_CONCURRENCY) {
 				checkOperation();
 				const children = await allCompleted(level.slice(index, index + DIRECTORY_SCAN_CONCURRENCY).map(
-					(candidate) => this.scanDirectoryNode(workspaceIdentity, candidate, activeRoots),
+					(candidate) => this.scanDirectoryNode(workspaceIdentity, candidate, activeRoots, journal),
 				));
 				for (const group of children) next.push(...group);
 				scanned += children.length;
@@ -297,10 +301,11 @@ export class RootDiscovery {
 		workspaceIdentity: string,
 		candidate: { readonly path: string; readonly inspect: boolean },
 		activeRoots: Map<string, DiscoveredRoot>,
+		journal?: DirectoryJournal,
 	): Promise<Array<{ readonly path: string; readonly inspect: true }>> {
 		checkOperation();
 		// 缓存层每次都 lstat，并在 dev/ino/mtime/ctime 不变时复用目录项；真实路径边界每次仍复核。
-		const listing = await this.listingCache.list(candidate.path);
+		const listing = await this.listingCache.list(candidate.path, journal);
 		if (listing === undefined ||
 			!isWithin(workspaceIdentity, await realpath(candidate.path).catch(() => ""))) return [];
 		const entries = listing.entries;

@@ -17,6 +17,8 @@ import { isolatedGit } from "../src/git-repack.ts";
 import { maintainSessions } from "../src/global-history-dedup.ts";
 import { JournalStore } from "../src/journal.ts";
 import { gitHelper } from "../src/native-git-delta.ts";
+import { managedSlot, shareObjects } from "../src/object-pool.ts";
+import { volumeCapabilities } from "../src/volume-capabilities.ts";
 import { projectTree, treeObjectClosure } from "../src/path-snapshot.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
@@ -418,6 +420,31 @@ it("无损重打包：无配对检查点也保留全部对象、非空索引和�
 	expect(execFileSync("git", [...privateGit(t.git), "cat-file", "blob", orphan], { maxBuffer: 2 * MiB })
 		.equals(Buffer.concat([t.bytes, Buffer.from("独有版本")]))).toBe(true);
 	expect((await readdir(t.root)).some(n => n.startsWith(".file-history-"))).toBe(false);
+});
+
+it.skipIf(process.platform === "darwin")("共享基线切换中断后可回滚，正式收尾才释放最后的池引用", async ctx => {
+	const t = await legacy();
+	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "0");
+	if ((await volumeCapabilities(t.sessions)).sharing !== "link") return ctx.skip();
+	await shareObjects(t.sessions, new Map([[t.objects, new Set([t.id])]]));
+	const blob = loosePath(t.objects, t.id);
+	const slot = await managedSlot(blob, await lstat(blob, { bigint: true }));
+	expect(slot).toBeDefined();
+	// 强制三次改名的日志路径，在旧库移出、替换库尚未发布时中断。
+	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1");
+	const name = basename(t.base), run = (action: Request["action"], confirm?: string) => migrate(t, action, confirm, name);
+	const preview = await run("preview");
+	faults.switchTarget = join(t.root, ".file-history-" + preview.code, "switching");
+	await expect(run("apply", preview.code)).rejects.toThrow("模拟目录切换中断");
+	await run("rollback", preview.code);
+	expect((await lstat(slot!)).nlink).toBe(2);
+	await t.store.assertComplete(t.cp.beforeManifestId);
+	const { code } = await run("preview");
+	await run("apply", code);
+	expect((await lstat(slot!)).nlink).toBe(2);
+	await run("finalize", code);
+	await expect(lstat(slot!)).rejects.toMatchObject({ code: "ENOENT" });
+	await new SnapshotStore({ storeRoot: t.root }).assertComplete(t.cp.beforeManifestId);
 });
 
 it("无损重打包：物化索引绑定确认码，拒绝覆盖切换后的新写入", async ctx => {

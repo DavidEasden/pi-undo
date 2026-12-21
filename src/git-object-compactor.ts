@@ -1,8 +1,8 @@
-import { readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { repackPending } from "./git-repack-transaction.ts";
 import type { GitRunOptions } from "./git-runner.ts";
-import { rethrowOperationFailure } from "./operation-context.ts";
+import { checkOperation, rethrowOperationFailure } from "./operation-context.ts";
 
 // 私有 ODB 的 loose object 达到阈值后合并为 pack；阈值取得足够大，避免把高频 capture
 // 变成高频 repack，同时让大改动后的 cat-file 查询尽快走 pack 索引。
@@ -126,7 +126,10 @@ export class GitObjectCompactor {
 			for (const file of files) {
 				// 兼容 SHA-1（40 字符）与 SHA-256（64 字符）对象目录。
 				if (/^[0-9a-f]{38}$/.test(file) || /^[0-9a-f]{62}$/.test(file)) {
-					result.push(`${directory}${file}`);
+					// 已共享的基线不能重新展开进每个会话的独立 pack。
+					checkOperation();
+					const stat = await lstat(join(objectsDirectory, directory, file));
+					if (stat.isFile() && stat.nlink === 1) result.push(`${directory}${file}`);
 				}
 			}
 		}

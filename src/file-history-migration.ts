@@ -7,6 +7,7 @@ import { logicalPath, unlinkPrivate as unlink } from "./platform-fs.ts";
 import { fsyncDirectory, writeBytesExclusive } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { isolatedGit } from "./git-repack.ts";
+import { releaseSlots, type ManagedSlots } from "./object-pool.ts";
 import { activeStores, historyInventory } from "./orphaned-history.ts";
 import { isWithin, SnapshotStore } from "./snapshot-store.ts";
 import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
@@ -33,13 +34,15 @@ async function idle(root: string, registry: string, refs: FileReferences, lossle
 
 /** 只删除经清单、对象、身份戳复核的隔离库；外层有未知内容时保留，不做递归删除。 */
 async function retire(directory: string, expected: string, lossless: boolean) {
-	if ((await historyInventory(directory, true, [], true, lossless ? [] : undefined)).digest !== expected) throw new Error("隔离目录内容已变化，禁止清理");
+	const slots: ManagedSlots = new Map();
+	if ((await historyInventory(directory, true, [], true, lossless ? [] : undefined, slots)).digest !== expected) throw new Error("隔离目录内容已变化，禁止清理");
 	const stores = dirname(directory), stage = dirname(stores);
 	await rm(directory, { recursive: true });
 	await rmdir(stores);
 	await unlink(join(stage, "receipt.json"));
 	await rmdir(stage);
 	await fsyncDirectory(dirname(stage));
+	await releaseSlots(slots);
 }
 
 async function migrate(root: string, request: Request, refs: FileReferences, lock: WorkspaceLock, registry: string, automatic: boolean) {

@@ -80,9 +80,9 @@ Review the report and run the exact `/undo-compact --confirm <code>` it prints. 
 
 Requires Git and space for temporary stores, not Python. On macOS and Linux, the helper can swap directories atomically when supported. Otherwise, including on Windows, the switch uses a recovery journal and three renames under lock. If interrupted, keep both copies and the journal and follow [Operations](docs/operations.md#存储管理) before reopening the project. Use `/undo cancel` to request cancellation.
 
-Operation logs do not require APFS. Copies can use copy-on-write where available; APFS-specific deduplication and lossless repacking require the matching helper. Logical savings may differ from disk space freed. Windows uses per-file TypeScript recovery; native Windows end-to-end validation is still pending.
+Operation logs work without APFS. For duplicate private objects, pi-undo checks the **session storage volume**: ext4 and NTFS can share immutable objects through hard links, while APFS, Btrfs, reflink-enabled XFS and ReFS can use copy-on-write. It never hard-links workspace files. APFS and Windows acceleration require a matching helper. If sharing is unavailable, snapshots remain independent. Windows recovery uses TypeScript; native Windows end-to-end testing is still pending.
 
-History has no size cap. Both backends can read old manifests. Idle maintenance can share duplicate objects and remove stale Git temporary files. Storage reports and individual maintenance tasks are optional `/undo-compact` flags, not required migration steps.
+History has no size cap. Idle maintenance tries to share recent large objects and remove stale Git temporary files. To preview duplicate objects in existing standard stores, run `/undo-compact --dedup --all --dry-run`. Logical bytes shared are not a measure of free space gained. Do not edit private objects in place, including those in `sessions/.pi-undo-cas-v1/`: one change to a hard-linked object affects every linked copy.
 
 ## Configuration
 

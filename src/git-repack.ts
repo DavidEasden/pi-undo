@@ -281,8 +281,12 @@ export async function repackGit(objects: string, trees: Set<string>, action: "us
 		else if (pending) throw new SkipRepack("上次维护尚未收尾");
 		if (action === "resume") return;
 		reportOperationProgress("核对私有 Git 对象与历史根树");
-		const { sources, info } = await inventory(objects, trees, git, memory, checkTree);
+		const { sources, info, shared, sharedBytes } = await inventory(objects, trees, git, memory, checkTree);
 		stats.databases++;
+		stats.loose += shared;
+		stats.looseBytes += sharedBytes;
+		stats.shared += shared;
+		stats.sharedBytes += sharedBytes;
 		for (const source of sources) {
 			if (source.kind === "pack") { stats.packs++; stats.packedBytes += source.bytes; }
 			else { stats.loose++; stats.looseBytes += source.bytes; }

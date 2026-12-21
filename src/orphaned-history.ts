@@ -6,6 +6,7 @@ import { fsyncDirectory } from "./atomic-fs.ts";
 import { sanitizeDisplayText } from "./diff-view.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { checkOperation, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
+import { managedDigest, releaseSlots, type ManagedSlots } from "./object-pool.ts";
 import { RootDiscovery } from "./root-discovery.ts";
 import { SlimReferences } from "./slim-references.ts";
 import { isWithin, SnapshotStore } from "./snapshot-store.ts";
@@ -78,7 +79,7 @@ function knownFile(path: string) {
 }
 
 export async function historyInventory(directory: string, allowCompactionMarker = false, carry?: string[], preservePins = false,
-	losslessFiles?: string[]) {
+	losslessFiles?: string[], slots?: ManagedSlots) {
 	const base = await stat(directory);
 	if (!base?.isDirectory() || !base.ino) throw new Error("快照库身份无效");
 	const hash = createHash("sha256");
@@ -89,7 +90,9 @@ export async function historyInventory(directory: string, allowCompactionMarker 
 			checkOperation();
 			const file = join(dir, name), path = prefix + name, s = await stat(file);
 			if (!s || s.dev !== base.dev || !s.ino) throw new Error("快照库目录已变化");
-			hash.update(JSON.stringify([path, s.dev, s.ino, s.size, s.ctimeNs, s.mode].map(String)));
+			// 增删其他会话的名字会改变共享 inode 的 ctime；换库回执改为绑定内容。
+			const shared = s.isFile() && s.nlink > 1n ? await managedDigest(file, s, slots) : undefined;
+			hash.update(JSON.stringify([path, s.dev, s.ino, s.size, shared ?? s.ctimeNs, s.mode].map(String)));
 			if (s.isDirectory()) {
 				const capture = carry && (/^transactions\/capture-[a-zA-Z0-9]{6}$/.test(path) ||
 					losslessFiles && /^transactions\/baseline-[a-zA-Z0-9]{6}$/.test(path));
@@ -109,7 +112,7 @@ export async function historyInventory(directory: string, allowCompactionMarker 
 						(losslessFiles && /^transactions\/baseline-[a-zA-Z0-9]{6}\/(?:[a-f0-9]{64}\.index|native-inspect-\d+-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json)$/.test(path)) ||
 						(!(s.mode & 0o222n) && /^roots\/[a-f0-9]{64}\/git\/objects\/pack\/tmp_pack_[a-zA-Z0-9]{6}$/.test(path)))) {
 					carry.push(path);
-				} else if (!s.isFile() || s.nlink !== 1n || !(marker || knownFile(path))) throw new Error("快照库包含未知文件、链接或活动写入");
+				} else if (!s.isFile() || (s.nlink !== 1n && !shared) || !(marker || knownFile(path))) throw new Error("快照库包含未知文件、链接或活动写入");
 				losslessFiles?.push(path);
 				size += Number(s.size);
 			}
@@ -189,10 +192,11 @@ export async function orphanedHistory(sessionsRoot: string, execute: boolean, co
 			checkOperation();
 			// 同文件系统改名隔离，复核原目录及所有子项后才删除；失败不覆盖后续生成的新库。
 			const stage = join(stores, ".retired-" + name + "-" + randomUUID());
+			const slots: ManagedSlots = new Map();
 			await rename(path, stage);
 			try {
 				await fsyncDirectory(stores);
-				if ((await historyInventory(stage)).digest !== candidate.digest || !await missing(workspace, sessions)) throw new Error("隔离复核失败");
+				if ((await historyInventory(stage, false, undefined, false, undefined, slots)).digest !== candidate.digest || !await missing(workspace, sessions)) throw new Error("隔离复核失败");
 			} catch (error) {
 				if (!await stat(path)) {
 					await rename(stage, path);
@@ -202,6 +206,7 @@ export async function orphanedHistory(sessionsRoot: string, execute: boolean, co
 			}
 			await rm(stage, { recursive: true });
 			await fsyncDirectory(stores);
+			await releaseSlots(slots);
 			return candidate;
 		}, { deadlineMs, label: "快照存储锁" }), { deadlineMs, label: "工作区事务锁" }, true);
 	};

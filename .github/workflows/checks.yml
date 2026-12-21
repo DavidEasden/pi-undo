@@ -36,6 +36,7 @@ jobs:
       - run: npm run test:${{ matrix.suite }} -- --maxWorkers=1
         env:
           PI_UNDO_RUN_RESIDENT_LIVE: "1"
+          PI_UNDO_VOLUME_BENCH: "1"
       - name: 重复验证双窗口交接
         if: matrix.suite == 'functional'
         run: |
@@ -60,6 +61,10 @@ jobs:
           cargo build --release --locked --manifest-path native/pi-undo-fs/Cargo.toml
           cp native/pi-undo-fs/target/release/pi-undo-fs.exe native/bin/pi-undo-fs-win32-x64.exe
       - run: npm run typecheck
+      - name: 验证 NTFS 卷探测、并发基线去重和中断恢复
+        run: npx vitest run test/volume-capabilities.test.ts test/object-pool.test.ts test/object-pool-benchmark.test.ts --maxWorkers=1 --reporter=verbose
+        env:
+          PI_UNDO_VOLUME_BENCH: ntfs
       - name: 功能测试（Windows）
         # Windows 兼容性尚未全部打通（EPERM fsync、路径大小写、目录身份等），
         # 先不阻塞合并：build 与 typecheck 仍会照常校验，功能测试结果仅作参考。

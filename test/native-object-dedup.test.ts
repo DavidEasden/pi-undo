@@ -16,6 +16,7 @@ import { nativeExecutable } from "../src/native-restore.ts";
 import { withRecoveryBudget } from "../src/operation-context.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
+import { volumeCapabilities } from "../src/volume-capabilities.ts";
 import { WorkspaceLock } from "../src/workspace-lock.ts";
 import { closeHarness, createHarness, createTempRoot, readValue, setUpRun } from "./pi-sdk.fixture.ts";
 
@@ -134,7 +135,8 @@ it("逐库跳过繁忙、待恢复、损坏、空库和重定向；健康库仍�
 			expect(share.mock.calls.map(([root]) => root)).toEqual([valid.stores]);
 			if (run === optimizeSessions) {
 				expect(report).toContain("减少 0 B");
-				expect(report).toContain("APFS 已共享 1 个对象，逻辑大小 1.0 KiB");
+				expect(report).toContain("已共享 1 个对象，逻辑大小 1.0 KiB");
+				expect(report.includes("APFS 已共享")).toBe(process.platform === "darwin");
 			}
 		}
 		expect((await journal.load("pending")).state.phase).toBe("PREPARED");
@@ -419,6 +421,51 @@ describe.skipIf(process.platform !== "darwin")("APFS 私有对象共享", () => 
 			outcome: "timeout", code: null, stopped: false, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0),
 		});
 		await expect(dedup.run(stores, new Map([[db, undefined]]), true)).rejects.toMatchObject({ code: "git_termination_failed" });
+	});
+});
+
+describe.skipIf(process.platform === "darwin" || process.env.PI_UNDO_DISABLE_NATIVE === "1")("本地卷跨会话共享", () => {
+	it.for(["git", "files"])("%s 并发空闲维护只共享历史，重新打开和删除对端不影响读取", async (backend, ctx) => {
+		const { sessionDir } = await createTempRoot();
+		const volume = await volumeCapabilities(sessionDir);
+		if (volume.sharing !== "link") return ctx.skip();
+		const data = randomBytes(1024 * 1024);
+		const group = await Promise.all(["A", "B", "C"].map(name => fixture(sessionDir, backend, name, data, name === "C")));
+		const [a, b, c] = group;
+		const metadata = () => Promise.all(group.map(item => lstat(item.path, { bigint: true })));
+		try {
+			await Promise.all(group.map(item => item.store.maintain(item.topology, async () => false)));
+			expect(new Set((await metadata()).map(s => s.ino)).size).toBe(3);
+			await Promise.all(group.map(item => item.store.maintain(item.topology, async () => true)));
+			const shared = await metadata();
+			expect(new Set(shared.map(s => s.ino)).size).toBe(1);
+			expect(shared[0]!.nlink).toBe(4n);
+			await writeFile(join(c!.topology.workspaceIdentity, "资源"), "外部改写");
+			if (backend === "git") {
+				const compact = new SnapshotStore({ storeRoot: a!.root, compactMinLooseObjects: 1, compactMinAgeMs: 0 });
+				await compact.maintain(a!.topology, async () => true);
+				expect((await metadata())[0]!.nlink).toBe(4n);
+			}
+			await Promise.all(group.map(item => item.verify()));
+			await rm(a!.root, { recursive: true });
+			await rm(b!.root, { recursive: true });
+			await c!.verify();
+		} finally { await Promise.all(group.map(item => item.discovery.dispose())); }
+	});
+
+	it.for(["git", "files"])("%s 全局预演不登记，旧对象执行后不重复计数", async (backend, ctx) => {
+		const { sessionDir } = await createTempRoot();
+		if ((await volumeCapabilities(sessionDir)).sharing !== "link") return ctx.skip();
+		const data = randomBytes(64 * 1024);
+		const a = await fixture(sessionDir, backend, "A", data), b = await fixture(sessionDir, backend, "B", data);
+		try {
+			expect(await deduplicateSessions(sessionDir, false, () => true)).toContain("预计可共享 1 个对象");
+			await expect(lstat(join(sessionDir, ".pi-undo-cas-v1"))).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await deduplicateSessions(sessionDir, true, () => true)).toContain("已共享 1 个对象");
+			expect(await optimizeSessions(sessionDir, true, () => true)).toContain("已共享 0 个对象");
+			expect((await lstat(a.path, { bigint: true })).ino).toBe((await lstat(b.path, { bigint: true })).ino);
+			await a.verify(); await b.verify();
+		} finally { await Promise.all([a.discovery.dispose(), b.discovery.dispose()]); }
 	});
 });
 

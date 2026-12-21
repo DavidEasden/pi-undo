@@ -143,6 +143,7 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 	const delta = mode === "delta-all";
 	const slim = mode === "slim-all" || baseline || delta, usage = mode === "usage-all", repack = mode === "repack-all" || mode === "deep-all";
 	const git = repackStats();
+	const preview = !execute && process.platform !== "darwin" ? new Map<string, string>() : undefined;
 	const packPool = mode === "deep-all" && process.platform === "darwin" ? new Map<string, string>() : undefined;
 	let usageBytes = 0;
 	if (basename(sessionsRoot) !== "sessions") throw new Error("会话根目录无效");
@@ -224,7 +225,7 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 			const result = await store.maintainHistoryStore(name, mode, execute, async workspace =>
 				(!(baseline || delta || physical) || (!isWithin(sessions, workspace) && !isWithin(workspace, sessions))) &&
 				await readyToMigrate(),
-				memory, report, packPool, history, physical);
+				memory, report, packPool, history, physical, preview);
 			if (typeof result === "string") {
 				skipped[result]++;
 				if (details) lines.push(label + "：" + ({ pending: "待恢复", empty: "空库", unsupported: "不支持", excluded: "已排除" })[result]);
@@ -314,7 +315,7 @@ async function scanSessions(mode: GlobalStorageMode, sessionsRoot: string, execu
 			(execute ? "，减少 " : "，预计减少 ") + bytes(reduction),
 		optimize && checked && (execute ? "已压缩 " : "预计可压缩 ") + manifests + " 份清单，节省 " + bytes(saved),
 		optimize && checked && (execute ? "已清理 " : "预计可清理 ") + "Git 临时文件 " + temporary + " 项，" + bytes(removed),
-		(optimize || mode === "dedup-all") && checked > noSharing && (optimize ? "APFS " : "") + dedupReport(total, execute),
+		(optimize || mode === "dedup-all") && checked > noSharing && (optimize && process.platform === "darwin" ? "APFS " : "") + dedupReport(total, execute),
 		noSharing > 0 && dedupReport(undefined, execute) + "（" + noSharing + " 个库）",
 		!physical && !checked && skipped.unsupported && dedupReport(undefined, execute),
 		reasons.length && (optimize && skipped.failed ? "未完成 " : "跳过 ") + (targets.length - checked) + " 个库（" + reasons.join("，") + "）",

@@ -20,8 +20,10 @@ export interface DirectoryListing {
 	readonly settled: boolean;
 }
 
+export interface DirectoryJournal { readonly device: bigint; readonly token: string }
+
 interface CachedListing extends DirectoryListing {
-	readonly listedAtNs: bigint;
+	readonly journal?: string;
 }
 
 /**
@@ -33,7 +35,7 @@ const MAX_CACHED_DIRECTORIES = 200_000;
 
 /**
  * 复用同一进程内已读取的目录项列表。每次读取都重新 lstat；dev/ino/mtime/ctime 任一变化，
- * 或缓存时目录仍处于 racy 窗口，就重新 readdir。调用方的前后身份与边界复核保持不变。
+ * 或处于 racy 窗口又无法确认卷日志未推进，就重新 readdir。调用方的前后身份与边界复核保持不变。
  */
 export class DirectoryListingCache {
 	private readonly listings = new Map<string, CachedListing>();
@@ -44,18 +46,20 @@ export class DirectoryListingCache {
 	}
 
 	/** 目录不存在、不是目录或是 symlink 时返回 undefined。 */
-	async list(path: string): Promise<DirectoryListing | undefined> {
+	async list(path: string, journal?: DirectoryJournal): Promise<DirectoryListing | undefined> {
 		const before = await lstat(path, { bigint: true }).catch(() => undefined);
 		if (before === undefined || before.isSymbolicLink() || !before.isDirectory()) {
 			this.listings.delete(path);
 			return undefined;
 		}
 		const cached = this.listings.get(path);
+		const token = journal?.device === before.dev && before.ino ? journal.token : undefined;
 		if (
 			cached !== undefined && cached.dev === before.dev && cached.ino === before.ino &&
 			cached.mtimeNs === before.mtimeNs && cached.ctimeNs === before.ctimeNs &&
 			// 目录项增删必然更新 mtime；ctime 还会被 chmod/utimes 刷新，只用于相等比较，不参与窗口判断。
-			cached.listedAtNs - RACY_WINDOW_NS > cached.mtimeNs
+			// 目录项提示只供拓扑发现，不能把近期列表标成可用的文件类型证明。
+			(cached.settled || (token !== undefined && token === cached.journal))
 		) {
 			return cached;
 		}
@@ -84,7 +88,7 @@ export class DirectoryListingCache {
 			ctimeNs: after.ctimeNs,
 			stable,
 			settled: listedAtNs - RACY_WINDOW_NS > after.mtimeNs,
-			listedAtNs,
+			journal: token,
 		};
 		// 枚举期间内容变化的结果只交给本次调用，不缓存。
 		if (!stable) return listing;

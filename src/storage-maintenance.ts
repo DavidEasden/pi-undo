@@ -3,6 +3,7 @@ import { lstat, readdir, realpath, unlink } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { fsyncDirectory } from "./atomic-fs.ts";
 import { checkOperation } from "./operation-context.ts";
+import { dropManaged, managedSlot } from "./object-pool.ts";
 
 export type StorageAction = "usage" | "preview" | "collect";
 export type StorageMode = "objects" | "compact" | "temp" | "dedup";
@@ -17,6 +18,7 @@ type Category = keyof typeof categories;
 interface Item {
 	readonly path: string;
 	readonly stat: BigIntStats;
+	readonly slot?: string;
 }
 
 function category(path: string): Category {
@@ -102,8 +104,9 @@ export class StorageSweep {
 	async consider(path: string) {
 		checkOperation();
 		const stat = await regularFile(path);
-		if (stat.nlink !== 1n) return;
-		this.candidates.push({ path, stat });
+		const slot = stat.nlink === 1n ? undefined : await managedSlot(path, stat);
+		if (stat.nlink !== 1n && !slot) return;
+		this.candidates.push({ path, stat, slot });
 		this.size += Number(stat.size);
 	}
 
@@ -135,17 +138,21 @@ export class StorageSweep {
 	async finish(execute: boolean) {
 		const changed = new Set<string>();
 		if (execute) {
-			for (const { path, stat } of this.candidates) {
+			for (const { path, stat, slot } of this.candidates) {
 				checkOperation();
 				const dir = dirname(path);
-				await recheckFile(path, stat);
-				checkOperation();
-				await unlink(path);
+				if (slot) await dropManaged(path, stat, slot);
+				else {
+					await recheckFile(path, stat);
+					checkOperation();
+					await unlink(path);
+				}
 				changed.add(dir);
 			}
 			for (const dir of changed) await fsyncDirectory(dir);
 		}
 		const detail = this.temporary ? "（其中 Git 临时文件 " + this.temporary + " 项，" + bytes(this.temporaryBytes) + "）" : "";
-		return (execute ? "已清理 " : "预计可清理 ") + this.candidates.length + " 项，共 " + bytes(this.size) + detail;
+		const label = this.candidates.some(item => item.slot) ? " 项，逻辑大小 " : " 项，共 ";
+		return (execute ? "已清理 " : "预计可清理 ") + this.candidates.length + label + bytes(this.size) + detail;
 	}
 }

@@ -1930,7 +1930,7 @@ export class SnapshotStore {
 
 	/** 首份清单只用来选锁。锁内重读清单；仅显式基线比对和增量迁移会只读打开原项目文件。 */
 	async maintainHistoryStore(name: string, mode: GlobalStorageMode | "resume", execute: boolean, ready: (workspace: string) => Promise<boolean>, memory = 512,
-		report?: RootReport, packPool?: Map<string, string>, slim?: SlimHistory, physical?: PhysicalHistory) {
+		report?: RootReport, packPool?: Map<string, string>, slim?: SlimHistory, physical?: PhysicalHistory, preview?: Map<string, string>) {
 		if (!/^[a-f0-9]{64}$/.test(name)) throw new Error("快照库名无效");
 		const directory = join(this.storesRoot, name);
 		const manifests = join(directory, "manifests");
@@ -2001,7 +2001,7 @@ export class SnapshotStore {
 				targets.set(db, undefined);
 			}
 			if (mode === "dedup-all") {
-				const shared = await this.dedup.share(this.storesRoot, targets, execute);
+				const shared = await this.dedup.share(this.storesRoot, targets, execute, undefined, preview);
 				return shared ? { shared } : "unsupported";
 			}
 			const before = plan ? (await measureStorage(directory)).total : 0;
@@ -2054,7 +2054,7 @@ export class SnapshotStore {
 				reportOperationProgress("清理 Git 临时文件");
 				await plan.sweep.finish(true);
 			}
-			const shared = await this.dedup.share(this.storesRoot, targets, execute);
+			const shared = await this.dedup.share(this.storesRoot, targets, execute, undefined, preview);
 			return { shared, git, optimization: { before, compact, temporary } };
 		}, { deadlineMs, label: "快照存储锁" }), { deadlineMs, label: "工作区事务锁" }, true);
 	}

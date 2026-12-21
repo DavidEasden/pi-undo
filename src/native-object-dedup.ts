@@ -6,6 +6,7 @@ import { repackPending } from "./git-repack-transaction.ts";
 import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { probeNativeCapability } from "./native-capabilities.ts";
 import { nativeExecutable } from "./native-restore.ts";
+import { isSessionFork, shareObjects } from "./object-pool.ts";
 import { checkOperation, OperationError, operationProcessOptions, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { allowsApfsAcceleration } from "./platform-fs.ts";
 import { bytes, checkDirectory, directoryNames } from "./storage-maintenance.ts";
@@ -13,7 +14,7 @@ import { bytes, checkDirectory, directoryNames } from "./storage-maintenance.ts"
 const CAPABILITY = "dedup-objects-v1";
 const PACK_CAPABILITY = "dedup-packs-v1";
 const POOL_CAPABILITY = "dedup-pool-v1";
-const SKIPPED = "已跳过去重：需要启用支持写时复制的原生助手和本地 APFS";
+const SKIPPED = "已跳过去重：当前会话位置、卷或原生助手不支持安全共享";
 const MAX_IDLE_OBJECTS = 128;
 export const IDLE_MIN_BYTES = 128 * 1024;
 
@@ -24,16 +25,13 @@ function privateRoot(stores: string) {
 	return basename(base) === "files-v1" ? dirname(base) : base;
 }
 
-export function isSessionFork(parts: string[]) {
-	return parts.length === 2 && parts[1] === "forks" &&
-		/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(parts[0]!);
-}
+export { isSessionFork };
 
 export function dedupReport(result: DedupResult | undefined, execute: boolean) {
 	return result ? (execute ? "已共享 " : "预计可共享 ") + result.count + " 个对象，逻辑大小 " + bytes(result.size) : SKIPPED;
 }
 
-/** 只保留近期捕获的库内对象名。不保存全局索引、其他会话路径或引用计数。 */
+/** 只排队近期捕获的库内对象名；空闲时才查询卷、共享索引和物理对象。 */
 export class NativeObjectDedup {
 	private supported?: boolean;
 	private poolSupported?: boolean;
@@ -49,7 +47,7 @@ export class NativeObjectDedup {
 	get hasPending() { return this.queued > 0; }
 
 	remember(directory: string, id: string) {
-		if (process.platform !== "darwin" || !this.executable || this.supported === false ||
+		if ((process.platform === "darwin" ? !this.executable || this.supported === false : !this.sessionsRoot) ||
 			process.env.PI_UNDO_DISABLE_NATIVE === "1" || this.queued >= MAX_IDLE_OBJECTS) return;
 		const key = join(directory, id);
 		if (this.recent.has(key)) return;
@@ -69,6 +67,11 @@ export class NativeObjectDedup {
 		this.pending.clear();
 		this.queued = 0;
 		if (!targets.size) return;
+		if (process.platform !== "darwin") {
+			try { await this.share(stores, targets, true); }
+			catch (error) { rethrowOperationFailure(error); }
+			return;
+		}
 		await this.run(stores, targets, true);
 		// 子会话仍持有独立对象。只对新发布的大文件尝试从本项目主库写时复制，不建立跨库读取依赖。
 		if (this.sessionsRoot && basename(dirname(stores)) === ".pi-undo") {
@@ -122,8 +125,13 @@ export class NativeObjectDedup {
 
 	async available(stores: string) {
 		checkOperation();
+		if (basename(privateRoot(stores)) !== ".pi-undo" || process.env.PI_UNDO_DISABLE_NATIVE === "1") return false;
+		if (process.platform !== "darwin") {
+			if (!this.sessionsRoot || this.physical) return false;
+			const sessions = await realpath(this.sessionsRoot).catch(() => undefined);
+			return !!sessions && basename(sessions) === "sessions" && privateRoot(stores).startsWith(sessions + sep + "--");
+		}
 		if (!this.executable || !await allowsApfsAcceleration(stores)) return false;
-		if (basename(privateRoot(stores)) !== ".pi-undo") return false;
 		await checkDirectory(stores);
 		return this.supported ??= await probeNativeCapability(this.executable, CAPABILITY, stores);
 	}
@@ -153,14 +161,25 @@ export class NativeObjectDedup {
 	}
 
 	async poolHelper(stores: string) {
-		if (!this.executable || !this.sessionsRoot || !await this.available(stores)) return;
+		if (process.platform !== "darwin" || !this.executable || !this.sessionsRoot || !await this.available(stores)) return;
 		this.poolSupported ??= await probeNativeCapability(this.executable, this.poolCapability, stores);
 		if (this.poolSupported) return this.executable;
 	}
 
 	async share(stores: string, targets: ReadonlyMap<string, ReadonlySet<string> | undefined>, execute: boolean,
-		peer?: string | { directory: string; kind: "loose" | "pack" }): Promise<DedupResult | undefined> {
-		if (!await this.available(stores) || !this.executable) return;
+		peer?: string | { directory: string; kind: "loose" | "pack" }, preview?: Map<string, string>): Promise<DedupResult | undefined> {
+		if (!await this.available(stores)) return;
+		if (process.platform !== "darwin") {
+			if (peer || !this.sessionsRoot) return;
+			const selected = new Map<string, ReadonlySet<string> | undefined>();
+			for (const [dir, ids] of targets) {
+				if (!dir.startsWith(stores + sep)) throw new Error("对象库不在当前快照目录");
+				if (basename(dir) === "objects" && await repackPending(dir)) continue;
+				selected.set(dir, ids);
+			}
+			return shareObjects(this.sessionsRoot, selected, execute ? {} : { preview: preview ?? new Map() });
+		}
+		if (!this.executable) return;
 		const root = privateRoot(stores);
 		const pool = typeof peer === "object" ? peer : undefined;
 		const siblings = this.sessionsRoot && dirname(dirname(root)) === await realpath(this.sessionsRoot).catch(() => undefined);
