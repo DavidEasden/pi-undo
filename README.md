@@ -107,4 +107,4 @@ Set these before starting Pi. See [Operations](docs/operations.md) for the compl
 
 ## License
 
-[MIT](LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)

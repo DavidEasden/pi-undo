@@ -107,4 +107,4 @@ Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的�
 
 ## 许可证
 
-[MIT](LICENSE)
+[MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)

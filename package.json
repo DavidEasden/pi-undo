@@ -2,7 +2,7 @@
 	"name": "@davideasden/pi-undo",
 	"version": "0.9.5",
 	"description": "Persistent workspace undo and redo for Pi",
-	"license": "MIT",
+	"license": "SEE LICENSE IN LICENSE",
 	"type": "module",
 	"keywords": [
 		"pi-package",
