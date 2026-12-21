@@ -4,7 +4,7 @@ import { performance } from "node:perf_hooks";
 import { canonicalJson, checksum } from "./encoding.ts";
 import {
 	allCompleted, checkOperation, createOperationScope, currentOperationContext, runWithOperationContext, operationFailure, isUnconfirmedExit,
-	configuredTimeout, operationHasUnconfirmedExit, rethrowOperationFailure, withCaptureRetry, withRecoveryBudget,
+	configuredTimeout, operationHasUnconfirmedExit, rethrowOperationFailure, retryableCapture, withCaptureRetry, withRecoveryBudget,
 	type CaptureStats, type OperationScope, type ProcessDiagnostic,
 } from "./operation-context.ts";
 import type {
@@ -54,7 +54,7 @@ export interface ControllerDependencies {
 	readonly prepareToolResume?: (run: RunWrites) => Promise<boolean>;
 	readonly resumeToolCheckpoint?: () => Promise<readonly CheckpointRecord[] | undefined>;
 	/** 现场只用来核对当前拓扑和可见范围；恢复的两端必须来自同一条已发布的写入链。 */
-	readonly receiptSnapshots?: (run: RunWrites) => Promise<{ before: SnapshotManifest; after: SnapshotManifest; changedPaths: readonly string[] }>;
+	readonly receiptSnapshots?: (run: RunWrites, baseline?: SnapshotManifest) => Promise<{ before: SnapshotManifest; after: SnapshotManifest; changedPaths: readonly string[] }>;
 	readonly persistToolSnapshots?: (before: SnapshotManifest, after: SnapshotManifest, paths: readonly string[],
 		review: readonly ManualFile[], run: RunWrites) => Promise<{ before: SnapshotManifest; after: SnapshotManifest }>;
 	readonly isObservation?: (id: ManifestId) => Promise<boolean>;
@@ -1068,7 +1068,8 @@ export class UndoControllerImpl implements UndoController {
 						if (!toolWrites || !this.dependencies.receiptSnapshots || error instanceof WorkspaceLockError || this.locked) throw error;
 						await toolWrites.versionsReady;
 						failureStage = "settled.receipt";
-						const result = await this.withCaptureLock(() => this.dependencies.receiptSnapshots!(toolWrites));
+						const baseline = retryableCapture(error, "settled", 1) ? staged.before : undefined;
+						const result = await this.withCaptureLock(() => this.dependencies.receiptSnapshots!(toolWrites, baseline));
 						checkpointBefore = result.before;
 						changedPaths = result.changedPaths;
 						reconciledVersions = changedPaths.map(p => toolWrites.versions.get(p)!);

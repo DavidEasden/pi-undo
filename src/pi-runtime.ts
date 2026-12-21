@@ -12,7 +12,7 @@ import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { fileTopology, FilesystemDiscovery } from "./filesystem-workspace.ts";
 import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot, sessionlessPrivateRoot } from "./snapshot-backend.ts";
-import { changesNeedFullCapture, prepareSettlementScope } from "./settlement-scope.ts";
+import { changesNeedFullCapture, prepareSettlementScope, reviewScope } from "./settlement-scope.ts";
 import { assertStoreReady } from "./platform-fs.ts";
 import { writeJsonAtomic } from "./atomic-fs.ts";
 
@@ -175,7 +175,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const useFileScope = () => backend === "git" && proofEnabled && process.env.PI_UNDO_FULL_CAPTURE !== "1";
 	const temporary = (topology: RootTopology) => useFileScope() &&
 		topology.roots.every(root => root.state !== "broken");
-	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing: boolean | "backup" = false, captureStats?: CaptureStats) => {
+	const discoverCapture = async (scopePaths: readonly string[] | undefined, observing: boolean) => {
 		await ownership.checkIdentity();
 		const actual = await discovery.discover(context.cwd);
 		const topology = rememberTopology(useFileScope() && (observing || scopePaths?.length)
@@ -183,6 +183,10 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
+		return topology;
+	};
+	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing: boolean | "backup" = false, captureStats?: CaptureStats) => {
+		const topology = await discoverCapture(scopePaths, !!observing);
 		const captureOptions = {
 			onWorkspaceObserved, captureStats, topologyAlreadyValidated: true, recordScope: true,
 			// 此处刚完成 discover；工具链结算另按实际写入凭据核对范围，
@@ -194,6 +198,22 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		toolTopologies.set(manifest, topology);
 		return manifest;
 	};
+	/** 只核对原窗口留下的凭据，不为变化后的现场补签文件戳或版本。 */
+	const verifyFrozenFiles = (baseline: SnapshotManifest, paths: readonly string[],
+		proofs: ReadonlyMap<string, { stamp?: string; head: string }>, stats?: CaptureStats) => withCaptureRetry(async () => {
+		const current = await discoverCapture(paths, true);
+		if (current.fingerprint !== baseline.topologyFingerprint) return;
+		const visible = await store.listVisibleLeafPaths(current, { includePaths: paths, topologyAlreadyValidated: true });
+		if (visible.length !== paths.length || !visible.every((p, i) => p === paths[i])) return;
+		await assertNoSymlinkParents(ownership.workspace, paths);
+		const heads: PathVersion[] = [];
+		for (const path of paths) {
+			const proof = proofs.get(path);
+			if (!proof?.stamp || proof.stamp !== await fileStamp(ownership.workspace, path, true)) return;
+			heads.push({ path, before: proof.head, after: proof.head });
+		}
+		if (!(await ownership.versions.conflicts(heads)).length) return current;
+	}, { phase: "receipt", stats });
 	let sessionOnlyId: ManifestId | undefined;
 	const captureSessionOnly = async () => {
 		await ownership.checkIdentity();
@@ -625,21 +645,34 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return boundary < 0 ? [] : sessionStateFor(session, branch[boundary]!.id as string).getCheckpoints(sessionIdentity);
 		},
 		reviewOpaque: async (before, run) => {
+			const scope = await reviewScope(ownership, before, run);
 			let after: SnapshotManifest;
 			try {
-				after = await withCaptureRetry(() => capture(before.scopePaths, undefined, true), { phase: "review", stats: run.captureStats });
+				after = await withCaptureRetry(() => capture(scope ?? before.scopePaths, undefined, true), { phase: "review", stats: run.captureStats });
 			} catch (error) {
 				// 只有复核的首次取景可以缩小范围。后续认领、版本登记等步骤可能已生效，不能重放。
 				rethrowOperationFailure(error);
-				if (!retryableCapture(error, "review", 1) || !run.witnesses?.size || run.incompleteWitnesses ||
-					(!run.files.size && !run.handoffs?.size)) throw error;
-				const receipts = await dependencies.receiptSnapshots!(run);
+				if (!retryableCapture(error, "review", 1) || !run.witnesses?.size || run.incompleteWitnesses) throw error;
+				if (!run.files.size && !run.handoffs?.size) {
+					// 纯脚本没有独立字节回执。只保留同一次工具观察中的候选，撤销前仍须确认并比对现场。
+					const witnesses = [...run.witnesses.values()], id = witnesses[0]!.after;
+					if (!scope || witnesses.some(w => w.after !== id || w.interrupted || w.tail) || !await manualSessionBound()) throw error;
+					const frozen = await store.loadManifest(id, { immutable: true });
+					if (!coversPaths(frozen, scope) || frozen.topologyFingerprint !== before.topologyFingerprint ||
+						!await verifyFrozenFiles(before, scope, run.witnesses, run.captureStats)) throw error;
+					const draft = await freezeManualDraft(store, ownership, restore, before, frozen, run);
+					if (!draft) throw error;
+					return { after: frozen, versions: [], draft };
+				}
+				const receipts = await dependencies.receiptSnapshots!(run, before);
 				if (!receipts.changedPaths.length) throw error;
 				return { after: receipts.after, receiptBefore: receipts.before, versions: receipts.changedPaths.map(p => run.versions.get(p)!) };
 			}
-			if (before.coverage !== after.coverage || (!before.scopePaths && before.coverage !== "complete") ||
-				before.topologyFingerprint !== after.topologyFingerprint) return { after };
-			const delta = await withCaptureRetry(() => dependencies.changedPaths(before, after), { phase: "compare", stats: run.captureStats });
+			if (before.topologyFingerprint !== after.topologyFingerprint || (!before.scopePaths && before.coverage !== "complete") ||
+				(scope ? !coversPaths(after, scope) : before.coverage !== after.coverage)) return { after };
+			// 局部清单以外的文件没有参加复核，不能在整树差分里当作删除。
+			const delta = await withCaptureRetry(() => scope ? restore.manifestConflicts(before, after, scope)
+				: dependencies.changedPaths(before, after), { phase: "compare", stats: run.captureStats });
 			// 轮后无须恢复文件，保留对话和历史，不复活已失效的文件版本头。
 			if (!delta.length) return { after, versions: [] };
 			if (!await manualSessionBound()) return { after };
@@ -665,7 +698,12 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			for (let attempt = 0; outputs.length && attempt < 2; attempt++) {
 				try {
 					const live = await withCaptureRetry(() => capture(outputs.map((f) => f.path), undefined, true),
-						{ phase: "review", stats: run.captureStats });
+						{ phase: "review", stats: run.captureStats }).catch(error => {
+							rethrowOperationFailure(error);
+							if (!retryableCapture(error, "review", 1)) throw error;
+						});
+					// 自动认领前的最后一次读回失败，保留冻结候选供用户确认，不重放后续版本登记。
+					if (!live) break;
 					proven.push(...await admitManualFiles(store, ownership, restore, before, after, live, outputs, bases));
 					proven.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 					break;
@@ -691,17 +729,29 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const topology = toolTopologies.get(current)!;
 			return overlayVersions(store, topology, current, new Map(before.scopePaths!.map((p) => [p, before.manifestId])), true);
 		},
-		receiptSnapshots: async (run) => {
+		receiptSnapshots: async (run, baseline) => {
 			if ((run.failure && run.failure.code !== "unattributed_paths") || run.witnesses === null || !await manualSessionBound()) {
 				throw run.failure ?? new Error("写入凭据未绑定会话");
 			}
 			const files = new Map([...run.files, ...(run.handoffs ?? [])].filter(([p]) =>
 				run.versions.has(p) && !run.witnesses?.has(p) && !run.unverified?.has(p)));
 			if (!files.size) throw new Error("缺少可独立恢复的文件回执");
-			const live = await withCaptureRetry(() => capture([...files.keys()].sort(), undefined, true),
-				{ phase: "receipt", stats: run.captureStats });
-			return settleToolWrites(store, ownership, toolTopologies.get(live)!, live, live,
-				{ ...run, failure: undefined, opaque: false, files }, async () => []);
+			const paths = [...files.keys()].sort();
+			const proven = { ...run, failure: undefined, opaque: false, files };
+			// 结算重采失败时只用工具实际读回的字节，不能把局部回执拼成整树快照。
+			if (baseline && coversPaths(baseline, paths) && !changesNeedFullCapture(paths) && !run.manualExcludedRoots?.length &&
+				baseline.roots.every(root => root.state === "active") && process.env.PI_UNDO_FULL_CAPTURE !== "1") {
+				const proofs = new Map([...files].map(([path, file]) => [path, { stamp: file.stamp, head: run.versions.get(path)!.after }]));
+				const topology = await verifyFrozenFiles(baseline, paths, proofs, run.captureStats);
+				if (topology) {
+					const images = new Map([...files].map(([path, file]) => [path, file.after]));
+					const after = await withCaptureRetry(() => store.patchFileImages(topology, baseline, images, "receipts"),
+						{ phase: "publish", stats: run.captureStats });
+					return settleToolWrites(store, ownership, topology, baseline, after, proven, async () => []);
+				}
+			}
+			const live = await withCaptureRetry(() => capture(paths, undefined, true), { phase: "receipt", stats: run.captureStats });
+			return settleToolWrites(store, ownership, toolTopologies.get(live)!, live, live, proven, async () => []);
 		},
 		settleToolWrites: async (before, after, run) => {
 			const topology = captureTopologies.get(after.topologyFingerprint);

@@ -20,7 +20,7 @@ import { probeNativeCapability } from "../src/native-capabilities.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { SessionFileWrites } from "../src/session-file-writes.ts";
-import { SnapshotStoreError } from "../src/snapshot-store.ts";
+import { SnapshotStore, SnapshotStoreError } from "../src/snapshot-store.ts";
 import { WorkspaceLock } from "../src/workspace-lock.ts";
 import { WorkspaceOwnership } from "../src/workspace-ownership.ts";
 import { createGitRepo } from "./fixtures.ts";
@@ -929,6 +929,102 @@ it.each([
 	} finally { await t.dispose(); }
 });
 
+function interceptSnapshots(backend: string, check: (scope?: readonly string[]) => Promise<void>) {
+	if (backend === "git") {
+		const observe = SnapshotStore.prototype.observe;
+		vi.spyOn(SnapshotStore.prototype, "observe").mockImplementation(async function (this: SnapshotStore, ...args) {
+			await check(args[1]); return observe.apply(this, args);
+		});
+	} else {
+		const store = FilesystemSnapshotStore.prototype, capture = store.capture, baseline = store.captureBaseline;
+		vi.spyOn(store, "capture").mockImplementation(async function (this: FilesystemSnapshotStore, ...args) {
+			await check(args[1]); return capture.apply(this, args);
+		});
+		vi.spyOn(store, "captureBaseline").mockImplementation(async function (this: FilesystemSnapshotStore, ...args) {
+			await check(args[2]); return baseline.apply(this, args);
+		});
+	}
+}
+
+it.each(["files", "git"].flatMap(backend => ["bash", "codemode"].map(tool => ({ backend, tool }))))(
+	"$backend $tool 工具写后和轮末快照都持续失败，仍从原始回执发布一次可重做的检查点", async ({ backend, tool }) => {
+	const t = await setup(backend);
+	try {
+		let h = await t.open(t.workspace, undefined, undefined, ["codemode"]);
+		let failures = 0;
+		interceptSnapshots(backend, async () => {
+			if (await t.disk("A") !== "0") {
+				failures++;
+				throw new SnapshotStoreError("capture_failed", "写后读取持续受干扰");
+			}
+		});
+		await call(h, tool, tool === "bash" ? { command: "printf X >> A" }
+			: { code: 'return await tools.bash({ command: "printf X >> A" })' });
+		vi.restoreAllMocks();
+		expect(failures).toBeGreaterThan(0);
+		expect(await t.disk("A")).toBe("0X");
+		expect(h.runtime().controller.isHistoryPaused!(), JSON.stringify(h.notices)).toBe(false);
+		expect(paths(h)).toEqual(["A"]);
+		await expectSettlement(t.sessionDir, h, { outcome: "ok", changedFiles: 1, toolSnapshot: { stage: "after" },
+			captureStats: { after: { failed: 1 }, settled: { failed: 1 }, receipt: { failed: 0 } } });
+		const cp = h.runtime().controller.listCheckpoints().at(-1)!;
+		expect((await h.runtime().diffSource!.loadManifest(cp.afterManifestId)).scopePaths).toEqual(["A"]);
+		const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+		expect(h.runtime().controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
+		await h.session.prompt("/undo"); expect(await t.disk("A")).toBe("0");
+		await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("0X");
+	} finally { await t.dispose(); }
+});
+
+it.each(["files", "git"].flatMap(backend => [false, true].map(local => ({ backend, local }))))(
+	"$backend 只有脚本候选时保留工具观察供确认，局部复核也失败=$local", async ({ backend, local }) => {
+	const t = await setup(backend);
+	try {
+		const seen: (readonly string[] | undefined)[] = [];
+		let h = await t.open(t.workspace, undefined, pi => pi.on("tool_result", async e => {
+			if (e.toolName !== "bash") return;
+			await writeFile(join(t.workspace, "B"), "外部变化");
+			interceptSnapshots(backend, async scope => {
+				seen.push(scope);
+				if (local || !scope) throw new SnapshotStoreError("capture_failed", "现场重复读取失败");
+			});
+		}));
+		await call(h, "bash", { command: "printf XX | tr X Q >> A" });
+		vi.restoreAllMocks();
+		expect(seen.length).toBeGreaterThan(0);
+		for (const scope of seen) expect(scope).toEqual(["A"]);
+		expect(h.runtime().controller.isHistoryPaused!(), JSON.stringify(h.notices)).toBe(false);
+		expect(paths(h)).toEqual([]);
+		const file = h.session.sessionFile!; await t.close(h); h = await t.open(t.workspace, file);
+		const preview = h.runtime().controller.manualPreview!();
+		expect(preview?.files).toEqual([{ path: "A", status: "修改" }]);
+		await h.session.prompt(`/undo ${preview!.id} all`);
+		expect(await Promise.all([t.disk("A"), t.disk("B")])).toEqual(["0", "外部变化"]);
+		await h.session.prompt("/redo"); expect(await t.disk("A")).toBe("0QQ");
+	} finally { await t.dispose(); }
+});
+
+it.each(["替换", "隐藏"])("写后连续采集失败时，%s的文件不能凭旧回执直接发布", async kind => {
+	const t = await setup("files");
+	try {
+		const h = await t.open(t.workspace, undefined, pi => pi.on("tool_result", async e => {
+			if (e.toolName !== "write") return;
+			if (kind === "替换") {
+				await writeFile(join(t.root, "替身"), "本轮");
+				await rename(join(t.root, "替身"), join(t.workspace, "A"));
+			} else await writeFile(join(t.workspace, ".gitignore"), "A\n");
+			vi.spyOn(FilesystemSnapshotStore.prototype, "captureBaseline").mockRejectedValue(new SnapshotStoreError("capture_failed", "繁忙"));
+			vi.spyOn(FilesystemSnapshotStore.prototype, "capture").mockRejectedValue(new Error("无法读取"));
+		}));
+		const patch = vi.spyOn(FilesystemSnapshotStore.prototype, "patchFileImages");
+		await write(h, "A", "本轮");
+		expect(patch).not.toHaveBeenCalled();
+		expect(h.runtime().controller.isHistoryPaused!()).toBe(true);
+		expect(paths(h)).toBeUndefined();
+		expect(await t.disk("A")).toBe("本轮");
+	} finally { await t.dispose(); }
+});
+
 it("混合轮次复核反复遇到扫描竞争，自动保留独立写入，不认领脚本产物", async () => {
 	const t = await setup("files");
 	try {
@@ -937,9 +1033,9 @@ it("混合轮次复核反复遇到扫描竞争，自动保留独立写入，不�
 		let h = await t.open(t.workspace, undefined, pi => pi.on("tool_result", e => {
 			if (e.toolName !== "bash") return;
 			vi.spyOn(FilesystemSnapshotStore.prototype, "capture").mockImplementation(async function (this: FilesystemSnapshotStore, topology, scope, options) {
-				if (!scope) {
+				if (!scope || scope.includes("B")) {
 					failures++;
-					throw new SnapshotStoreError("capture_failed", "模拟无关目录持续变动");
+					throw new SnapshotStoreError("capture_failed", "模拟脚本候选持续变动");
 				}
 				return original.call(this, topology, scope, options);
 			});

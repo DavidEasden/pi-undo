@@ -277,14 +277,15 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	}
 
 	override async patchFileImages(topology: RootTopology, baseline: SnapshotManifest,
-		images: ReadonlyMap<string, SnapshotImage>): Promise<SnapshotManifest> {
+		images: ReadonlyMap<string, SnapshotImage>, mode?: "receipts"): Promise<SnapshotManifest> {
 		if (images.size === 0) return baseline;
 		SnapshotStore.validateManifest(this, baseline);
 		if (!coversPaths(baseline, images.keys()) || baseline.workspaceIdentity !== topology.workspaceIdentity ||
 			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据超出快照范围");
 		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
 			const { root, directory, leaves } = await this.tree(baseline.manifestId);
-			const result = new Map(leaves.map((e) => [e.relativePath, e]));
+			const paths = mode === "receipts" ? FilesystemSnapshotStore.receiptScope(baseline, images) : undefined;
+			const result = new Map((paths ? [] : leaves).map((e) => [e.relativePath, e]));
 			const blobs = join(directory, "blobs");
 			const writer = this.blobWriter(blobs);
 			for (const [path, image] of images) {
@@ -303,12 +304,14 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			const sorted = validateLeaves([...result.values()].sort((a, b) => a.relativePath < b.relativePath ? -1 : 1), topology.workspaceIdentity);
 			const tree = Buffer.from(canonicalJson(sorted)), treeId = checksum(tree);
 			const trees = join(directory, "trees");
-			return this.publishManifest(topology, [{ ...root, treeId, objectClosure: treeId }], baseline.coverage, async () => {
+			const proof = paths ? { ...root, coverage: captureCoverage(topology.workspaceIdentity, paths), ignoredPresentPaths: [] } : root;
+			const projected = { ...proof, ignoreClosure: ignoredPresentClosure(proof), treeId, objectClosure: treeId };
+			return this.publishManifest(topology, [projected], proof.coverage, async () => {
 				await allCompleted([writer.flush().then(() => fsyncDirectory(blobs)), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
 				for (const leaf of sorted) if (leaf.size >= IDLE_MIN_BYTES) {
 					this.dedup.remember(join(basename(directory), "blobs"), leaf.blobId);
 				}
-			}, true, baseline.scopePaths);
+			}, true, paths ?? baseline.scopePaths);
 		});
 	}
 

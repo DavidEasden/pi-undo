@@ -6,7 +6,9 @@ import type { SnapshotManifest } from "./model.ts";
 import { checkOperation } from "./operation-context.ts";
 import { relativeSafePath } from "./path-safety.ts";
 import type { RootTopology } from "./root-discovery.ts";
+import type { RunWrites } from "./session-file-writes.ts";
 import type { SnapshotStore } from "./snapshot-store.ts";
+import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 
 const MAX_PATHS = 2_048;
 
@@ -14,6 +16,16 @@ const MAX_PATHS = 2_048;
 export function changesNeedFullCapture(paths: readonly string[]): boolean {
 	return paths.some((path) => path === "." || path.split("/").some((part) =>
 		[".git", ".gitignore", ".gitmodules", ".gitattributes"].includes(part.toLowerCase())));
+}
+
+/** 复核只能从工具窗口里的候选和回执取路径，不能把工具结束后的外部改动加入候选。 */
+export async function reviewScope(ownership: WorkspaceOwnership, before: SnapshotManifest, run: RunWrites) {
+	if (before.coverage !== "complete" || process.env.PI_UNDO_FULL_CAPTURE === "1" || !run.witnesses?.size ||
+		run.incompleteWitnesses || run.manualExcludedRoots?.length) return;
+	const paths = [...new Set([...run.witnesses.keys(), ...run.files.keys(), ...(run.handoffs?.keys() ?? [])])].sort();
+	if (paths.length > MAX_PATHS || changesNeedFullCapture(paths)) return;
+	const local = await ownership.localTargets(paths, ownership.workspace, true);
+	return local?.every((path, i) => path === paths[i]) ? paths : undefined;
 }
 
 const atOrBelow = (scope: string, path: string) => path === scope || path.startsWith(`${scope}/`);

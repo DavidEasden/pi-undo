@@ -667,29 +667,40 @@ export class SnapshotStore {
 		});
 	}
 
-	/** 仅在工具执行时的文件版本与整轮快照不同时使用。只重建私有树，不读写用户 index 或工作树。 */
+	/** 回执投影只包含已逐项复核的普通文件，禁止保留范围外的旧叶子或把它们标成缺失。 */
+	protected static receiptScope(baseline: SnapshotManifest, images: ReadonlyMap<string, SnapshotImage>) {
+		const paths = captureExclusions(baseline.workspaceIdentity, [...images.keys()]);
+		if ([...images.values()].some(image => !image || !("bytes" in image)) || baseline.roots.some(root =>
+			root.state !== "active" || paths.includes(root.relativeRoot) || root.ignoredPresentPaths.some(path =>
+				sortedPathOverlaps(paths, workspacePath(root.relativeRoot, path))))) throw new Error("回执范围与原快照不相容");
+		return paths;
+	}
+
+	/** 默认保留基线的其他文件；仅凭回执生成写后快照时，必须同时收窄树和清单的覆盖范围。 */
 	async patchFileImages(topology: RootTopology, baseline: SnapshotManifest,
-		images: ReadonlyMap<string, SnapshotImage>): Promise<SnapshotManifest> {
+		images: ReadonlyMap<string, SnapshotImage>, mode?: "receipts"): Promise<SnapshotManifest> {
 		if (images.size === 0) return baseline;
 		SnapshotStore.validateManifest(this, baseline);
 		const scratch = await this.observation;
 		// 扩展范围时，首个版本的 blob 已在同一临时库中；合成树仍须核验所有引用。
-		if (scratch?.manifestLocations.has(baseline.manifestId)) return scratch.patchFileImages(topology, baseline, images);
+		if (scratch?.manifestLocations.has(baseline.manifestId)) return scratch.patchFileImages(topology, baseline, images, mode);
 		if (!coversPaths(baseline, images.keys()) || baseline.workspaceIdentity !== topology.workspaceIdentity ||
 			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据超出快照范围");
 		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
 			const checked = await this.loadManifest(baseline.manifestId, { immutable: true });
+			const paths = mode === "receipts" ? SnapshotStore.receiptScope(checked, images) : undefined;
+			const targets = paths ?? captureExclusions(topology.workspaceIdentity, [...images.keys()]);
 			const directory = this.storeDirectory(topology);
 			const temp = await mkdtemp(join(directory, "transactions", "proof-"));
 			try {
 				const roots = await mapConcurrentOrdered(checked.roots, ROOT_CAPTURE_CONCURRENCY, async (root) => {
-					const patches = ownedArtifactExclusions(topology.roots, root.relativeRoot, captureExclusions(topology.workspaceIdentity, [...images.keys()]));
-					if (patches.size === 0 && (!this.isOperation(checked) || !root.treeId)) return root;
+					const patches = ownedArtifactExclusions(topology.roots, root.relativeRoot, targets);
+					if (!paths && patches.size === 0 && (!this.isOperation(checked) || !root.treeId)) return root;
 					if (root.treeId === null) throw new Error("不能修正未初始化的根");
 					const git = this.rootGitDirectory(directory, root);
 					await this.assertNoAlternates(git);
 					const env = privateGitEnvironment(git, temp, join(temp, rootStoreId(root) + ".index"));
-					const entries = new Map((await this.versionEntries(git, root)).map((e) => [e.relativePath, e]));
+					const entries = new Map((paths ? [] : await this.versionEntries(git, root)).map((e) => [e.relativePath, e]));
 					// 合成目标是独立的事务快照，未被覆盖的增量也必须有可读的实体对象。
 					for (const [path, entry] of entries) {
 						if (patches.has(path) || !this.needsReplay(checked, workspacePath(root.relativeRoot, path))) continue;
@@ -716,9 +727,11 @@ export class SnapshotStore {
 					const objectClosure = treeObjectClosure(treeId, leaves);
 					if (treeObjectClosure(treeId, actual) !== objectClosure) throw new Error("私有写入凭据树不匹配");
 					await this.checkStoredObjects(git, treeId, actual);
-					return { ...root, treeId, objectClosure };
+					const coverage = paths ? rootCaptureCoverage(root.relativeRoot, paths, topology.roots) : root.coverage;
+					return { ...root, treeId, objectClosure, coverage, ...(paths && ignoredPresentProof(coverage, [])) };
 				});
-				return await this.publishManifest(topology, roots, checked.coverage, undefined, true, checked.scopePaths);
+				const coverage = paths ? captureCoverage(checked.workspaceIdentity, paths) : checked.coverage;
+				return await this.publishManifest(topology, roots, coverage, undefined, true, paths ?? checked.scopePaths);
 			} finally { await rm(temp, { recursive: true, force: true }); }
 		});
 	}
