@@ -148,7 +148,8 @@ describe("pi-undo extension", () => {
 		extension(pi);
 
 		expect([...commandDescriptions.keys()].sort()).toEqual(["diff", "redo", "undo", "undo-compact", "undo-recover"]);
-		expect(commandDescriptions.get("undo-compact")).toContain("预演");
+		for (const description of commandDescriptions.values()) expect(description).toMatch(/^[\x20-\x7e]+$/);
+		expect(commandDescriptions.get("undo-compact")).toContain("Preview");
 		expect(commandDescriptions.get("undo")).toContain("last completed Agent run");
 		expect(commandDescriptions.get("diff")).toContain("Review files changed");
 		expect(commandDescriptions.get("undo-recover")).toContain("Re-run pi-undo recovery");
