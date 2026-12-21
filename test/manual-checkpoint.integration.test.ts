@@ -418,6 +418,72 @@ it.each(["同一命令提交合并并删除", "先提交后合并再清理"])("�
 	} finally { await t.dispose(); }
 });
 
+it("旁置工作树并行编辑有一项匹配不唯一，重试成功后可整轮撤销并重启重做 17 个文件", async () => {
+	const t = await setup("git"), paths = Array.from({ length: 17 }, (_, i) => "file-" + i).sort();
+	try {
+		await createGitRepo(t.workspace);
+		const original = "第一行\n原文 原文 原文\n";
+		await Promise.all(paths.map(path => writeFile(join(t.workspace, path), original)));
+		await runGit(t.workspace, ["add", "--", ...paths]); await runGit(t.workspace, ["commit", "-m", "原版本"]);
+		let h = await t.open(undefined, t.workspace, { tools: ["bash", "edit", "codemode"] });
+		const script = (code: string) => fauxAssistantMessage(fauxToolCall("codemode", { code }), { stopReason: "toolUse" });
+		const edit = (path: string, oldText: string) => ({ path: "../side/" + path, edits: [{ oldText, newText: "新内容" }] });
+		const batch = paths.map((p, i) => edit(p, i === 1 ? "原文" : original));
+		h.faux.setResponses([
+			script('await tools.bash({ command: "git worktree add -b feature ../side" })'),
+			script(`const results = await Promise.allSettled(${JSON.stringify(batch)}.map(input => tools.edit(input)));
+				return results.filter(r => r.status === "rejected").map(r => String(r.reason))`),
+			script(`await tools.edit(${JSON.stringify(edit(paths[1]!, original))})`),
+			script('await tools.bash({ command: "git -C ../side commit -am feature && git merge --ff-only feature && git worktree remove ../side" })'),
+			fauxAssistantMessage("完成"),
+		]);
+		await h.session.prompt("修正匹配范围后快进合并");
+		expect(JSON.stringify(h.session.messages)).toContain("Found 3 occurrences");
+		expect(await Promise.all(paths.map(t.disk))).toEqual(paths.map(() => "新内容"));
+		const cp = h.runtime().controller.listCheckpoints().at(-1);
+		expect(cp?.changedPaths, JSON.stringify({ review: cp?.review?.length, notices: h.notices })).toEqual(paths);
+		expect(h.runtime().controller.manualPreview!()).toBeUndefined();
+		await h.session.prompt("/undo"); expect(h.notices.at(-1)?.text).toContain("ok files:17");
+		expect(await Promise.all(paths.map(t.disk))).toEqual(paths.map(() => original));
+		h = await t.reopen(h); await h.session.prompt("/redo");
+		expect(h.notices.at(-1)).toMatchObject({ type: "info", text: expect.stringContaining("ok files:17") });
+		expect(await Promise.all(paths.map(t.disk))).toEqual(paths.map(() => "新内容"));
+	} finally { await t.dispose(); }
+});
+
+it.each(["未变", "原地改写", "同字节替换", "回执缺失"])("旁置编辑未命中后重试，只有能证明未写入才保留来源：%s", async (kind) => {
+	const t = await setup("git"), target = join(t.root, "side", "README.md");
+	try {
+		await createGitRepo(t.workspace);
+		const h = await t.open(undefined, t.workspace, { tools: ["bash", "edit"] });
+		const observer = h.runtime().toolWrites!, result = observer.result;
+		let failed = false;
+		vi.spyOn(observer, "result").mockImplementation(async event => {
+			if (!failed && event.toolName === "edit" && event.isError) {
+				failed = true;
+				if (kind === "回执缺失") return observer.end(event.toolCallId);
+				if (kind === "原地改写") {
+					await writeFile(target, "fixture\n");
+					await utimes(target, new Date(), new Date(Date.now() + 5000));
+				} else if (kind === "同字节替换") {
+					await writeFile(join(t.root, "替身"), "fixture\n");
+					await rename(join(t.root, "替身"), target);
+				}
+			}
+			return result(event);
+		});
+		const edit = (oldText: string) => fauxToolCall("edit", { path: "../side/README.md", edits: [{ oldText, newText: "新稿" }] });
+		const calls = [fauxToolCall("bash", { command: "git worktree add -b feature ../side" }), edit("不存在"), edit("fixture"),
+			fauxToolCall("bash", { command: "git -C ../side commit -am feature && git merge --ff-only feature && git worktree remove ../side" })];
+		h.faux.setResponses(calls.map(c => fauxAssistantMessage(c, { stopReason: "toolUse" })).concat(fauxAssistantMessage("完成")));
+		await h.session.prompt("修正未命中的编辑");
+		expect(failed).toBe(true); expect(await t.disk("README.md")).toBe("新稿\n");
+		await h.session.prompt("/undo");
+		expect(h.notices.at(-1)?.text).toContain(kind === "未变" ? "ok files:1" : "review_required");
+		expect(await t.disk("README.md")).toBe(kind === "未变" ? "fixture\n" : "新稿\n");
+	} finally { await t.dispose(); }
+});
+
 it("旁置工作树经脚本就地格式化后在同一命令连续提交，快进结果可整轮撤销与重做", async () => {
 	const t = await setup("git");
 	try {
@@ -516,6 +582,7 @@ it("合并、脚本删除和独立输出按文件确认，无关路径或同字�
 		expect(await t.disk("过时")).toBe("要还原");
 		for (const p of ["B", "C"]) await expect(t.disk(p)).rejects.toMatchObject({ code: "ENOENT" });
 		await again.session.prompt("/redo");
+		expect(again.notices.at(-1)).toMatchObject({ type: "info", text: expect.stringMatching(/ok files:3.*上次未撤回的 2 项仍保留/) });
 		expect(await t.disk("B")).toBe("乙"); expect(await t.disk("C")).toBe("丙");
 		await expect(t.disk("过时")).rejects.toMatchObject({ code: "ENOENT" });
 	} finally { await t.dispose(); }
@@ -807,7 +874,10 @@ describe.each(["files", "git"])("Bash 默认静默结算 / %s", (backend) => {
 			await next.session.prompt("/undo");
 			expect(next.notices.at(-1)?.text).toContain("review_required");
 			await next.session.prompt(`/undo ${next.runtime().controller.manualPreview!()!.id} none`);
-			expect(next.notices.at(-1)?.text).toMatch(/partial files:0.*仅切换对话.*2 项.*保留/);
+			expect(next.notices.at(-1)).toMatchObject({ type: "warning", text: expect.stringMatching(/partial files:0.*仅切换对话.*2 项.*保留/) });
+			const again = await t.reopen(next);
+			await again.session.prompt("/redo");
+			expect(again.notices.at(-1)).toMatchObject({ type: "info", text: expect.stringMatching(/ok files:0.*仅切换对话.*上次未撤回的 2 项仍保留/) });
 			expect(await Promise.all(["旧", "笔记"].map(t.disk))).toEqual(["手改", "新增"]);
 		} finally { await t.dispose(); }
 	});

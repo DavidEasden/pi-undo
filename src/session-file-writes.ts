@@ -406,6 +406,8 @@ export class SessionFileWrites {
 			if (call.sibling && this.retained + bytes > BYTE_LIMIT) throw new Error("写入凭据超出预算");
 			this.retained += bytes;
 		} catch {
+			// 匹配失败发生在预演阶段。已读到原文件时先让 SDK 报错，等实际回执核对是否确实没写。
+			if (call.sibling && event.toolName === "edit" && call.before && call.beforeStamp && !call.expected) return;
 			if (call.sibling) call.sibling.invalid = true;
 			if (independent) {
 				// 未匹配的 edit 由 SDK 报原错误；连输入都无法核验时则不能无凭据执行。
@@ -489,6 +491,10 @@ export class SessionFileWrites {
 			// 逐文件恢复日志必须绑定工具实际读回的 inode，不能等结算时再签发文件戳。
 			const live = await this.observe(path, call, 0, true);
 			if (call.input !== checksum(canonicalJson(event.input))) throw new WriteProofError("input_changed", [path]);
+			// 预演未生成写入内容时，除字节和权限外还要求编辑确实失败、文件戳完全未变。
+			if (call.sibling && !call.expected && (!event.isError || event.toolName !== "edit" || !call.beforeStamp || call.stamp !== call.beforeStamp)) {
+				throw new WriteProofError("receipt_mismatch", [path]);
+			}
 			if (sameImage(live, before)) return;
 			if (live === null || !call.expected?.equals(live.bytes) || (before !== null && live.mode !== before.mode)) throw new WriteProofError("receipt_mismatch", [path]);
 			const after = { mode: live.mode, bytes: call.expected };
@@ -536,7 +542,8 @@ export class SessionFileWrites {
 		try {
 			await this.collectBash(call);
 			// 后续扩展拦截或 Pi 在执行前取消可能只有 end、没有 result。不能把未确认的落盘当成没执行。
-			if (call.path && call.before !== undefined && !sameImage(call.before, await this.observe(call.path, call, 0))) {
+			if ((call.sibling && !call.expected) ||
+				(call.path && call.before !== undefined && !sameImage(call.before, await this.observe(call.path, call, 0)))) {
 				throw new Error("工具缺少结果回执");
 			}
 		} catch {

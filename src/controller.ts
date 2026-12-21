@@ -239,6 +239,8 @@ export interface OperationResult {
 	readonly changedFiles: number;
 	readonly message?: string;
 	readonly retainedFiles?: number;
+	/** 重做已完成上次撤回的全部范围，保留项来自上次撤销，不是本次跳过。 */
+	readonly retainedFromUndo?: true;
 	/** 只切换了被后续版本遮盖的贡献，不是一次文件落盘或纯对话切换。 */
 	readonly versionOnly?: true;
 	readonly refillPrompt?: string;
@@ -1818,7 +1820,9 @@ export class UndoControllerImpl implements UndoController {
 		const retainedFiles = (checkpoint.review?.length ?? 0) + (checkpoint.unverifiedCount ?? 0) + (checkpoint.skippedConflicts ?? 0);
 		if (retainedFiles) {
 			const effect = result.message ?? (result.changedFiles ? "已处理可核验的改动" : "仅切换对话");
-			result = { ...result, retainedFiles, message: effect + `，另有 ${retainedFiles} 项${checkpoint.skippedConflicts ? "冲突或未确认" : "来源未确认"}，已保留` };
+			result = action === "redo"
+				? { ...result, retainedFiles, retainedFromUndo: true, message: effect + `，上次未撤回的 ${retainedFiles} 项仍保留` }
+				: { ...result, retainedFiles, message: effect + `，另有 ${retainedFiles} 项${checkpoint.skippedConflicts ? "冲突或未确认" : "来源未确认"}，已保留` };
 		} else if (!result.changedFiles && !result.message) result = { ...result, message: "仅切换对话，未修改文件" };
 		if (action === "undo") {
 			if (this.lastSafetyManifestId === null) return result;
