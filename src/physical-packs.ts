@@ -8,6 +8,7 @@ import { isolatedGit, verifier } from "./git-repack.ts";
 import { createStage, discardStage, publishPack, repackPending, transactionPath, type VerifyPack } from "./git-repack-transaction.ts";
 import { privateFiles } from "./native-git-delta.ts";
 import { checkOperation, operationHasUnconfirmedExit, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
+import { onApfs } from "./platform-fs.ts";
 import type { SlimPool } from "./slim-pool.ts";
 import { bytes, checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock } from "./workspace-lock.ts";
@@ -153,7 +154,7 @@ export class PhysicalPacks {
 					if (await packDirectoryStamp(objects) !== member.packDirectory) { stats.skipped++; return; }
 					const work = await mkdtemp(join(await realpath(tmpdir()), "pi-undo-physical-"));
 					try {
-						if ((await statfs(objects)).type !== 0x1a || (!execute && (await lstat(objects)).dev !== (await lstat(work)).dev)) {
+						if (!await onApfs(objects) || (!execute && (await lstat(objects)).dev !== (await lstat(work)).dev)) {
 							stats.skipped++;
 							return;
 						}

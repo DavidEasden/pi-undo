@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { isAbsolute, resolve } from "node:path";
 
+import { logicalPath } from "./platform-fs.ts";
 import { type OperationContext, configuredTimeout, currentOperationContext, isOperationTimeoutReason, markProcessExitUnconfirmed, reportProcessDiagnostic } from "./operation-context.ts";
 
 export const DEFAULT_STDERR_LIMIT = 64 * 1024;
@@ -57,6 +59,34 @@ export class GitRunError extends Error {
 	}
 }
 
+/** Git for Windows 在读取仓库配置前就限制显式 GIT_DIR 的长度。只重定位调用方指定的私有库，
+ * 不改源仓库的 -C、rev-parse --git-dir 或用户全局配置。 */
+export function windowsGitInvocation(args: readonly string[], options: GitRunOptions) {
+	const prefix = ["-c", "core.longpaths=true"];
+	// 私有裸库目录在调用前已经创建。避免 init 把长绝对路径写入 GIT_DIR。
+	const target = args.at(-1);
+	if (args[0] === "init" && args[1] === "--bare" && args[2] === "--quiet" && target && isAbsolute(target)) {
+		return { args: [...prefix, "-C", target, ...args.slice(0, -1), "."], options };
+	}
+	const explicit = args[0] === "--git-dir";
+	const directory = explicit ? args[1] : options.env?.GIT_DIR;
+	if (!directory || !isAbsolute(directory)) return { args: [...prefix, ...args], options };
+	prefix.push("-C", directory, "--git-dir", ".");
+	if (explicit) return { args: [...prefix, ...args.slice(2)], options };
+	options = { ...options, env: { ...options.env, GIT_DIR: "." } };
+	// hash-object 按进程当前目录而非 GIT_WORK_TREE 解析文件名。用标准输入传绝对路径，
+	// 避免每个文件都在命令行上重复工作区前缀。Windows 文件名不允许换行和双引号。
+	const end = args.indexOf("--");
+	if (args[0] === "hash-object" && end > 0 && args.slice(0, end).includes("--no-filters")) {
+		if (!options.cwd || options.stdin !== undefined) throw new Error("私有 Git 文件批次缺少独立工作目录或输入");
+		const cwd = options.cwd;
+		const paths = args.slice(end + 1).map(path => logicalPath(resolve(cwd, path)));
+		if (paths.some(path => /[\r\n"]/.test(path))) throw new Error("文件名无法安全传给 Git");
+		return { args: [...prefix, ...args.slice(0, end), "--stdin-paths"], options: { ...options, stdin: paths.join("\n") + "\n" } };
+	}
+	return { args: [...prefix, ...args], options };
+}
+
 export interface GitRunner {
 	run(args: readonly string[], options?: GitRunOptions): Promise<GitRunResult>;
 }
@@ -70,7 +100,8 @@ export class GitRunner {
 		let outcome = "failed";
 		let exitCode: number | null = null;
 		try {
-			const result = await this.runCommand(args, options, command);
+			const invocation = process.platform === "win32" ? windowsGitInvocation(args, options) : { args, options };
+			const result = await this.runCommand(invocation.args, invocation.options, command);
 			outcome = result.timedOut ? "timeout" : result.aborted ? "cancelled" : "exit";
 			exitCode = result.code;
 			return result;
@@ -163,7 +194,10 @@ export class GitRunner {
 				stderr.push(captured);
 				stderrBytes += captured.length;
 			});
+			let inputError: Error | undefined;
 			if (options.stdin !== undefined) {
+				// 大批文件名可能还未写完 Git 就已经退出。等待 close，优先保留 Git 本身的诊断。
+				child.stdin?.on("error", error => { inputError = error; });
 				child.stdin?.end(typeof options.stdin === "string" ? options.stdin : Buffer.from(options.stdin));
 			}
 
@@ -180,6 +214,10 @@ export class GitRunner {
 				killed = true;
 				timedOut = reason === "timeout";
 				aborted = reason === "abort";
+				if (process.platform === "win32") {
+					void forceTerminateProcessTree(child).then(finishTermination);
+					return;
+				}
 				signalProcessTree(child, "SIGTERM");
 				// 宽限期后升级为 SIGKILL，并确认进程组真的退出；只有确认后才结束 Promise，
 				// 否则上层无法安全释放 lease。
@@ -242,6 +280,10 @@ export class GitRunner {
 					));
 					return;
 				}
+				if (!killed && inputError) {
+					reject(new GitRunError("git_failed", inputError.message, result));
+					return;
+				}
 				resolve(result);
 			};
 
@@ -278,6 +320,8 @@ export class GitRunner {
 
 /** 终止共享子进程：先 SIGTERM，宽限期后 SIGKILL，并返回进程组是否已确认退出。 */
 async function terminateProcessTree(child: ChildProcess): Promise<boolean> {
+	// Windows 的 SIGTERM 只杀父进程，taskkill /T 将无法再通过它找到子进程。
+	if (process.platform === "win32") return forceTerminateProcessTree(child);
 	signalProcessTree(child, "SIGTERM");
 	if (await waitForProcessTreeExit(child, TERMINATION_GRACE_MS)) {
 		return true;
@@ -287,6 +331,7 @@ async function terminateProcessTree(child: ChildProcess): Promise<boolean> {
 
 async function forceTerminateProcessTree(child: ChildProcess): Promise<boolean> {
 	if (process.platform === "win32" && child.pid !== undefined) {
+		if (processTreeExitConfirmed(child)) return false;
 		const taskkilled = await runTaskkill(child.pid);
 		if (!taskkilled) {
 			try {
@@ -635,6 +680,10 @@ function resolveTimeoutBudget(
 
 function mergeEnvironment(overrides: Readonly<Record<string, string | undefined>> | undefined): NodeJS.ProcessEnv {
 	const environment: NodeJS.ProcessEnv = { ...process.env };
+	if (process.platform === "win32" && overrides) {
+		const replaced = new Set(Object.keys(overrides).map(key => key.toUpperCase()));
+		for (const key of Object.keys(environment)) if (replaced.has(key.toUpperCase())) delete environment[key];
+	}
 	for (const [key, value] of Object.entries(overrides ?? {})) {
 		if (value === undefined) {
 			delete environment[key];

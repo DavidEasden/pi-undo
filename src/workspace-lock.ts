@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { assertStoreReady, unlinkPrivate as unlink } from "./platform-fs.ts";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as waitRetry } from "node:timers/promises";
 
 import { checkOperation, currentOperationContext, operationHasUnconfirmedExit } from "./operation-context.ts";
@@ -120,6 +121,10 @@ export class WorkspaceLock {
 			const lease = exclusive ? await this.acquireGroup(workspaceIdentity, undefined, budget)
 				: await this.acquire(workspaceIdentity, budget);
 			try {
+				// 只能在取得同一库锁之后检查，防止排队中的写者在中断后重建空库。
+				if (workspaceIdentity.startsWith("snapshot-store:")) {
+					await assertStoreReady(dirname(workspaceIdentity.slice("snapshot-store:".length)));
+				}
 				return await fn();
 			} finally {
 				if (!operationHasUnconfirmedExit()) await lease.release();

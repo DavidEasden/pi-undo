@@ -1,4 +1,4 @@
-import { lstat, realpath, statfs, unlink } from "node:fs/promises";
+import { lstat, realpath, unlink } from "node:fs/promises";
 import { basename } from "node:path";
 
 import { stageObjectBytes } from "./atomic-fs.ts";
@@ -6,6 +6,7 @@ import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { probeNativeCapability } from "./native-capabilities.ts";
 import { nativeExecutable } from "./native-restore.ts";
 import { checkOperation, operationHasUnconfirmedExit, OperationError, operationProcessOptions } from "./operation-context.ts";
+import { allowsApfsAcceleration } from "./platform-fs.ts";
 import { mapConcurrentOrdered } from "./snapshot-store.ts";
 
 const CAPABILITY = "publish-small-blobs-v1";
@@ -16,9 +17,8 @@ export class NativeSmallObjectPublisher {
 	constructor(private readonly executable = nativeExecutable()) {}
 
 	async available(directory: string): Promise<boolean> {
-		if (process.platform !== "darwin" || process.env.PI_UNDO_DISABLE_NATIVE === "1" || !this.executable) return false;
-		// 先按 macOS 的 APFS 类型排除其他挂载；助手还须在绑定的目录 fd 上确认 MNT_LOCAL。
-		if (this.supported === false || (await statfs(directory).catch(() => undefined))?.type !== 0x1a) return false;
+		// 助手还须在绑定的目录 fd 上确认 MNT_LOCAL。
+		if (!this.executable || this.supported === false || !await allowsApfsAcceleration(directory)) return false;
 		return this.supported ??= await probeNativeCapability(this.executable, CAPABILITY, directory);
 	}
 

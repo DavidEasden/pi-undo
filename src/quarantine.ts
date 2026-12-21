@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { constants, realpathSync } from "node:fs";
+import { constants } from "node:fs";
 import { lstat, link, open, readlink, realpath, symlink, unlink } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { fsyncDirectory, writeBytesExclusive } from "./atomic-fs.ts";
+import { canonicalRoot, filePermissions, retrySharing, sameFileIdentity } from "./platform-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import type { MutationJournal } from "./mutation-journal.ts";
 import type { MutationRecord } from "./model.ts";
@@ -93,7 +94,7 @@ export class QuarantineManager {
 		readonly exactFileModes?: boolean;
 	}) {
 		this.requestedWorkspaceRoot = resolve(options.workspaceRoot);
-		this.workspaceRoot = realpathSync(this.requestedWorkspaceRoot);
+		this.workspaceRoot = canonicalRoot(this.requestedWorkspaceRoot);
 		this.journal = options.journal;
 		this.linkFile = options.linkFile ?? link;
 		this.nonce = options.nonce ?? (() => randomBytes(16).toString("hex"));
@@ -299,11 +300,7 @@ export class QuarantineManager {
 			const original = this.absolute(intent.path);
 			const source = this.absolute(intent.sourceArtifact);
 			await this.beforeSourceRemove?.();
-			await this.assertMutationPaths(intent.path, intent.sourceArtifact);
-			await this.assertFingerprint(source, intent.path, intent.sourceFingerprint);
-			await this.assertFingerprint(original, intent.path, intent.sourceFingerprint);
-			await this.assertSameFileIdentity(original, source, intent.path);
-			await unlink(original);
+			await this.removeCapturedSource(intent, original, source);
 			removedDirectories.add(dirname(original));
 		};
 		if (this.beforeSourceRemove === undefined) {
@@ -574,11 +571,7 @@ export class QuarantineManager {
 			} else {
 				await this.assertFingerprint(source, owned.path, owned.sourceFingerprint);
 				if (originalFingerprint === owned.sourceFingerprint) {
-					const [sourceMetadata, originalMetadata] = await Promise.all([lstat(source), lstat(original)]);
-					if (
-					sourceMetadata.isFile() &&
-					(sourceMetadata.dev !== originalMetadata.dev || sourceMetadata.ino !== originalMetadata.ino)
-					) {
+					if ((await lstat(source)).isFile() && !await sameFileIdentity(source, original)) {
 						throw new QuarantineError("external_concurrency", `INTENT source inode 冲突：${owned.path}`);
 					}
 					await unlink(original);
@@ -722,17 +715,20 @@ export class QuarantineManager {
 		}
 		await fsyncDirectory(dirname(original));
 		await this.beforeSourceRemove?.();
-		await this.assertMutationPaths(record.path, record.sourceArtifact);
+		await this.removeCapturedSource(record, original, source, linkText !== undefined);
 		await this.assertFingerprint(source, record.path, record.sourceFingerprint);
-		await this.assertFingerprint(original, record.path, record.sourceFingerprint);
-		if (linkText === undefined) {
-			const [sourceMetadata, originalMetadata] = await Promise.all([lstat(source), lstat(original)]);
-			if (sourceMetadata.dev !== originalMetadata.dev || sourceMetadata.ino !== originalMetadata.ino) {
+	}
+
+	private async removeCapturedSource(record: MutationRecord, original: string, source: string, symlink = false) {
+		await retrySharing(async () => {
+			await this.assertMutationPaths(record.path, record.sourceArtifact);
+			await this.assertFingerprint(source, record.path, record.sourceFingerprint);
+			await this.assertFingerprint(original, record.path, record.sourceFingerprint);
+			if (!symlink && !await sameFileIdentity(source, original)) {
 				throw new QuarantineError("external_concurrency", `source 隔离前原路径已变化：${record.path}`);
 			}
-		}
-		await unlink(original);
-		await this.assertFingerprint(source, record.path, record.sourceFingerprint);
+			await unlink(original);
+		});
 	}
 
 	private async cleanupRollbackTarget(record: MutationRecord): Promise<void> {
@@ -814,13 +810,7 @@ export class QuarantineManager {
 	}
 
 	private async assertSameFileIdentity(original: string, artifact: string, path: string): Promise<void> {
-		const [originalMetadata, artifactMetadata] = await Promise.all([lstat(original), lstat(artifact)]);
-		if (
-			!originalMetadata.isFile() ||
-			!artifactMetadata.isFile() ||
-			originalMetadata.dev !== artifactMetadata.dev ||
-			originalMetadata.ino !== artifactMetadata.ino
-		) {
+		if (!await sameFileIdentity(original, artifact)) {
 			throw new QuarantineError("external_concurrency", `target artifact ownership 已变化：${path}`);
 		}
 	}
@@ -854,7 +844,7 @@ export function fingerprintFileDigest(path: string, content: string, mode: numbe
 	return checksum(canonicalJson({
 		path,
 		kind: "file",
-		mode: exactFileModes ? mode & 0o7777 : (mode & 0o111) === 0 ? 0o644 : 0o755,
+		mode: filePermissions(mode, exactFileModes),
 		content,
 	}));
 }
@@ -882,7 +872,7 @@ export async function fingerprintFile(file: string, logicalPath: string, exactFi
 export function fingerprintSymlink(path: string, linkText: string): string;
 export function fingerprintSymlink(file: string, logicalPath: string): Promise<string>;
 export function fingerprintSymlink(fileOrPath: string, linkTextOrPath: string): string | Promise<string> {
-	if (!fileOrPath.startsWith("/")) {
+	if (!isAbsolute(fileOrPath)) {
 		return checksum(canonicalJson({ path: fileOrPath, kind: "symlink", linkText: linkTextOrPath }));
 	}
 	return readlink(fileOrPath).then((linkText) =>

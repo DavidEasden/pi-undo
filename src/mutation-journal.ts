@@ -291,12 +291,18 @@ export class MutationJournal {
 	private async append(records: readonly MutationRecord[], current: JournalRecords): Promise<void> {
 		const directory = dirname(this.path);
 		const lines = records.map((record) => `${canonicalJson(record)}\n`).join("");
+		// Windows 的追加句柄没有截断权限。只用已有文件的读写句柄修复残尾，不用它覆盖已提交的行。
+		if (current.hasNonDurableTail) {
+			const repair = await open(this.path, "r+");
+			try {
+				await repair.truncate(current.durableEnd);
+				await repair.sync();
+			} finally {
+				await repair.close();
+			}
+		}
 		const handle = await open(this.path, "a+", 0o600);
 		try {
-			if (current.hasNonDurableTail) {
-				await handle.truncate(current.durableEnd);
-				await handle.sync();
-			}
 			await handle.writeFile(lines);
 			await handle.sync();
 		} finally {

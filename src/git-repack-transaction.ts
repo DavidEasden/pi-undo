@@ -1,7 +1,7 @@
 import { link, lstat, mkdir, readFile, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { fsyncDirectory, fsyncFile, writeJsonAtomic } from "./atomic-fs.ts";
+import { fsyncDirectory, fsyncStagedGitFile, writeJsonAtomic } from "./atomic-fs.ts";
 import { checkPack, loosePath, MiB, OID, packBase, packIndex, stamp, type Source } from "./git-object-analysis.ts";
 import { checkOperation, operationHasUnconfirmedExit, reportOperationProgress } from "./operation-context.ts";
 import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
@@ -158,7 +158,7 @@ export async function publishPack(objects: string, hash: string, large: boolean,
 	const stage = transactionPath(objects);
 	const base = packBase(objects, hash), src = join(stage, "pack-" + hash);
 	if (await present(base + ".pack") || await present(base + ".idx")) throw new Error("Git 包已存在");
-	for (const ext of [".pack", ".idx"]) await fsyncFile(src + ext);
+	for (const ext of [".pack", ".idx"]) await fsyncStagedGitFile(src + ext);
 	await fsyncDirectory(stage);
 	await fsyncDirectory(dirname(stage));
 	const old = sources.map(({ kind, hash, stamps }) => ({ kind, hash, stamps }));

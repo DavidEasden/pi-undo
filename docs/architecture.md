@@ -71,7 +71,11 @@ INTENT → SOURCE_QUARANTINED → SOURCE_VERIFIED → TARGET_INSTALLED → TARGE
 | Windows | arm64 | `pi-undo-fs-win32-arm64.exe` |
 | Windows | x64 | `pi-undo-fs-win32-x64.exe` |
 
-扩展自动选择匹配当前平台的助手。没有可用的二进制文件时使用 TypeScript 实现。
+扩展先选择匹配平台的助手，再探测协议和目标卷能力。操作日志、文本和二进制增量不依赖特定文件系统。设置 `PI_UNDO_DISABLE_NATIVE=1` 可验证通用路径。
+
+- `src/platform-fs.ts` 统一系统路径与清单路径转换、文件身份、权限、复制及短暂共享冲突重试。只在系统边界转换分隔符；清单仍必须是规范相对路径。文件身份按大整数设备号和文件编号核对，不能通过全局转小写推断身份。
+- Windows 使用 TypeScript 逐文件事务，不调用无法复核硬链接身份的旧原生恢复接口。文件刷盘必须成功；Node.js 在 Windows 上不提供目录刷盘，不承诺与支持目录同步的平台具有相同的断电保证。工作区与存储需要支持硬链接及稳定的文件编号，无法核验时停止。
+- `src/history-switch.ts` 负责换库。macOS 和 Linux 可用原生交换；没有助手或明确不支持时使用可恢复的改名日志。系统操作结果不明时保留现场，不重复交换。详见[中断恢复](operations.md#压缩旧会话)。
 
 ### 从本地源码安装
 
@@ -129,6 +133,14 @@ npm run pack:dry-run
 ```
 
 常规 CI 对每个 PR 和 main 推送分别运行功能与性能测试，类型检查直接使用 TypeScript 的退出码。设置了环境开关的基准仍需显式启用，例如 `PI_UNDO_DIFF_BENCH=1 npm run test:performance`。原生发布工作流另行构建各平台产物并跑完整测试。
+
+#### Windows 回归基线
+
+[v0.10.0 功能测试](https://github.com/DavidEasden/pi-undo/actions/runs/50730859820) 在 Windows x64 上通过 551 项、失败 731 项、跳过 136 项。按失败用例所在套件归类：多窗口、SDK 与工具集成 281 项，采集和路径 196 项，恢复和持久化 167 项，历史维护 66 项，Git 子进程 21 项。此为改造前基线，不是新版通过率。
+
+按每个失败用例的首条错误归类（同一错误下的多个用例分别计数）：327 项被测试夹具误判为写入越界，58 项明确报告 Git 路径过长，38 项报告工作区根身份变化，14 项报告 `fsync` 失败，12 项涉及进程启动或终止。其余 240 项为断言失败、42 项为其他错误，仅凭日志不能判断有多少是前述问题的连带结果。
+
+复测时先区分夹具错误（路径越界、依赖 POSIX 可执行脚本）与运行时错误（Git 长路径、工作区身份、只读句柄刷盘）。先跑 `test/platform-fs.test.ts` 和 `test/slim-history.test.ts` 中的换库中断用例，再跑完整功能测试。非 Windows 上的参数模拟及 Windows 目标编译检查不能代替在 NTFS 上运行。
 
 ### 发布
 

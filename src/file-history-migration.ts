@@ -1,8 +1,8 @@
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
+import { interruptedExchange, switchHistory } from "./history-switch.ts";
+import { logicalPath, unlinkPrivate as unlink } from "./platform-fs.ts";
 
 import { fsyncDirectory, writeBytesExclusive } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
@@ -10,31 +10,12 @@ import { isolatedGit } from "./git-repack.ts";
 import { activeStores, historyInventory } from "./orphaned-history.ts";
 import { isWithin, SnapshotStore } from "./snapshot-store.ts";
 import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
-import { checkOperation, runWithOperationContext } from "./operation-context.ts";
+import { checkOperation, operationHasUnconfirmedExit, withRecoveryBudget } from "./operation-context.ts";
 import { COMMAND_LOCK_WAIT_MS, WorkspaceLock } from "./workspace-lock.ts";
 import { buildLossless, checkArtifacts, verifyLossless } from "./file-history-lossless.ts";
 import { FileReferences, optionalNames, planHistory, RepackOnly, type FilePlan } from "./file-history-plan.ts";
 import { recoveryBinding } from "./file-history-recovery.ts";
 import { buildHistory, preserveArtifacts, verifyHistory } from "./file-history-store.ts";
-
-// Node 的 rename 无法原子交换两个非空目录。只用系统原语；不支持时绝不退回两次改名。
-async function exchange(a: string, b: string) {
-	await promisify(execFile)("python3", ["-I", "-c", `
-import ctypes, os, sys
-lib = ctypes.CDLL(None, use_errno=True)
-a, b = map(os.fsencode, sys.argv[1:])
-if sys.platform == 'darwin':
-    result = lib.renamex_np(a, b, 2)
-elif sys.platform == 'linux':
-    result = lib.renameat2(-100, a, -100, b, 2)
-else:
-    raise SystemExit(1)
-if result:
-    raise OSError(ctypes.get_errno(), 'exchange')
-`, a, b]);
-	await fsyncDirectory(dirname(a));
-	await fsyncDirectory(dirname(b));
-}
 
 type Action = "preview" | "apply" | "rollback" | "finalize";
 export interface Request { project: string; action: Action; confirm?: string; store?: string; lossless?: boolean }
@@ -69,6 +50,11 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 		historyInventory(dir, true, carry, true, lossless ? files : undefined);
 	if (action !== "preview" && (typeof confirm !== "string" || !token.test(confirm))) throw new Error("需要核对预演确认码");
 	const stores = join(root, "stores");
+	if (action === "rollback") {
+		await interruptedExchange(root, confirm!, request.store, lossless, lock, async () => {
+			if ((await activeStores(registry)).has(checksum(root))) throw new Error("目标仍有窗口登记");
+		});
+	}
 	const names = (await directoryNames(stores)).filter(n => n !== ".DS_Store");
 	const selected = request.store !== undefined;
 	const name = request.store ?? names[0];
@@ -84,7 +70,16 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 		if (finishing ? stages.length !== 1 || stages[0] !== ".file-history-" + confirm : stages.length > 0) {
 			throw new Error("隔离目录状态与操作不符，请检查待确认的迁移");
 		}
-		const source = finishing ? join(root, stages[0]!) : root;
+		// 若在发布前中断，原库仍在线。rollback 仍须执行整套核验，且只能清理未发布的副本。
+		const pending = finishing ? join(root, stages[0]!) : undefined;
+		let unpublishedCopy = false;
+		if (action === "rollback" && pending) {
+			await checkDirectory(pending);
+			const receipt = join(pending, "receipt.json");
+			if ((await regularFile(receipt)).size > 1024n) throw new Error("切换回执无效");
+			unpublishedCopy = JSON.parse(await readFile(receipt, "utf8")).original === (await digest(live)).digest;
+		}
+		const source = pending && !unpublishedCopy ? pending : root;
 		await checkDirectory(source);
 		const original = join(source, "stores", name);
 		await checkDirectory(dirname(original));
@@ -117,7 +112,8 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 			const planned = plan && planCode(root, name, selected, before.digest, plan);
 			if (planned && action !== "preview" && planned !== confirm) throw new Error("确认码失效，原库或历史依赖已变化");
 			const stage = action === "preview" ? join(scratch, "preview") : join(root, ".file-history-" + confirm);
-			const archived = join(stage, "stores", name), replacement = finishing ? live : archived;
+			const archived = join(stage, "stores", name), replacement = finishing && !unpublishedCopy ? live : archived;
+			if (unpublishedCopy) await checkDirectory(dirname(archived));
 			const receipt = join(stage, "receipt.json");
 			if (!finishing) {
 				await mkdir(stage, { mode: 0o700 });
@@ -148,6 +144,7 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 			if (finishing) await checkReceipt();
 			else {
 				await writeBytesExclusive(receipt, proof, 0o600);
+				await fsyncDirectory(stage);
 				await fsyncDirectory(dirname(stage));
 			}
 			if (plan) await verifyHistory(replacement, plan, git, join(scratch, "objects"));
@@ -168,16 +165,17 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 			};
 			await checkDependencies();
 			if (action === "preview") return result;
-			if (action === "finalize") {
-				await retire(archived, before.digest, lossless);
+			if (action === "finalize" || unpublishedCopy) {
+				await retire(archived, unpublishedCopy ? after.digest : before.digest, lossless);
 				return result;
 			}
 			// 开始交换后不在两库之间响应取消；确认身份、日志和恢复依赖后才回收原库。
 			// 系统调用结果不明或复核失败时保留两份及回执，禁止 finally 删除原库。
 			checkOperation();
 			unpublished = undefined;
-			return await runWithOperationContext(undefined, async () => {
-				await exchange(live, archived);
+			return await withRecoveryBudget(async () => {
+				await switchHistory({ root, name, workspace, code, lossless, selected, action,
+					original: before.digest, replacement: after.digest });
 				const published = action === "apply" ? after.digest : before.digest;
 				const isolated = action === "apply" ? before.digest : after.digest;
 				if ((await digest(live)).digest !== published || (await digest(archived)).digest !== isolated) {
@@ -191,8 +189,10 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 				return result;
 			});
 		} finally {
-			if (unpublished && action === "apply") await rm(unpublished, { recursive: true, force: true });
-			await rm(scratch, { recursive: true, force: true });
+			if (!operationHasUnconfirmedExit()) {
+				if (unpublished && action === "apply") await rm(unpublished, { recursive: true, force: true });
+				await rm(scratch, { recursive: true, force: true });
+			}
 		}
 	}), undefined, true);
 }
@@ -209,7 +209,7 @@ export async function withFileHistory<T>(sessions: string, registry: string, aut
 		const refs = new FileReferences();
 		await refs.scan(sessions, registry);
 		return body([...refs.refs.roots], async request => {
-			const { project } = request, root = join(sessions, project, ".pi-undo");
+			const project = logicalPath(request.project), root = join(sessions, project, ".pi-undo");
 			if (!project || project.includes("\\") || project.split("/").some(s => !s || s === "." || s === "..") ||
 				!refs.refs.roots.includes(root) || !["preview", "apply", "rollback", "finalize"].includes(request.action) ||
 				(automatic && (!request.store || (request.action !== "preview" && request.action !== "apply")))) {

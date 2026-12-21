@@ -7,6 +7,7 @@ import { prepareBashOutputs, verifyBashOutput, type BashOutput } from "./bash-ou
 import { canonicalJson, checksum, standaloneRootChanges } from "./encoding.ts";
 import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
 import { MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
+import { filePermissions, logicalPath } from "./platform-fs.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import { fileStamp } from "./manual-checkpoint.ts";
 import { localWorktree, type RootDiscovery, type SiblingCheckout } from "./root-discovery.ts";
@@ -204,7 +205,7 @@ export class SessionFileWrites {
 		if (leaf.stat.nlink !== 1n) call.aliased = true;
 		const bits = Number(leaf.stat.mode & 0o7777n);
 		if ((bits & 0o7000) !== 0) throw new Error("不支持特殊权限位");
-		return { bytes: leaf.bytes, mode: 0o100000 | (this.exactModes ? bits : bits & 0o111 ? 0o755 : 0o644) };
+		return { bytes: leaf.bytes, mode: 0o100000 | filePermissions(bits, this.exactModes) };
 	}
 
 	private async predict(event: ToolCallEvent, call: Call) {
@@ -319,7 +320,7 @@ export class SessionFileWrites {
 				const covered = held.workspaceWide
 					? (observedDelegation && exclusiveObservation) || (builtin && (event.toolName === "bash" || (!held.finishObservation && (event.toolName === "write" || event.toolName === "edit") &&
 						typeof path === "string" && await this.ownership.localTargets([path]) !== undefined)))
-					: Array.isArray(scope) && typeof target === "string" && held.localPaths!.includes(target);
+					: Array.isArray(scope) && typeof target === "string" && held.localPaths!.includes(logicalPath(target));
 				if (!covered) {
 					await this.releaseCall(event.toolCallId);
 					return { block: true, reason: "pi-undo：批次的实际目标与预检范围不符，未执行工具。" };

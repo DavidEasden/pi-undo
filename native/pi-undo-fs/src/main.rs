@@ -5,6 +5,8 @@ mod file_batch;
 #[cfg(unix)]
 mod git_delta;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod history;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod scan_directories;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod serve;
@@ -144,9 +146,9 @@ fn run() -> Result<(), String> {
             // 增量变更探测目前只在 macOS 的 FSEvents 监听上提供；
             // Linux 继续使用 inotify 的目录缓存路径，避免把未验证语义当成完整覆盖。
             #[cfg(target_os = "macos")]
-            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3","publish-small-blobs-v1","dedup-objects-v1","dedup-packs-v1","dedup-pool-v1","dedup-pool-v2","sync-pack-targets-v1","sync-version-shards-v1","git-read-batch-v1","git-delta-v1","git-delta-many-v1"]}"#;
+            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","scan-serve-fresh-leaves-v1","scan-serve-changes-v1","restore-files-v2","restore-files-v3","publish-small-blobs-v1","dedup-objects-v1","dedup-packs-v1","dedup-pool-v1","dedup-pool-v2","sync-pack-targets-v1","sync-version-shards-v1","git-read-batch-v1","git-delta-v1","git-delta-many-v1","exchange-directories-v1","clone-directory-v1"]}"#;
             #[cfg(target_os = "linux")]
-            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","restore-files-v2","restore-files-v3","git-delta-v1","git-delta-many-v1"]}"#;
+            let capabilities = r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","scan-directories-v1","scan-directories-v2","scan-serve-v1","scan-serve-cache-v1","scan-serve-leaves-v1","scan-serve-leaf-digest-v1","restore-files-v2","restore-files-v3","git-delta-v1","git-delta-many-v1","exchange-directories-v1"]}"#;
             println!("{capabilities}");
         }
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
@@ -155,8 +157,15 @@ fn run() -> Result<(), String> {
             r#"{"ok":true,"capabilities":["restore-v1","inspect-v1","inspect-batches-v1","restore-files-v2","restore-files-v3"]}"#
         );
         #[cfg(not(unix))]
-        println!("{}", r#"{"ok":true,"capabilities":["restore-v1"]}"#);
+        println!("{}", r#"{"ok":true,"capabilities":[]}"#);
         return Ok(());
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if matches!(
+        first.as_str(),
+        "--exchange-directories-v1" | "--clone-directory-v1"
+    ) {
+        return history::run(&first, std::env::args_os().skip(2));
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if first == "--serve" {
@@ -204,6 +213,10 @@ fn run() -> Result<(), String> {
     if first == "--inspect" {
         let request_path = std::env::args().nth(2).ok_or("缺少 inspect request path")?;
         return run_inspect(Path::new(&request_path));
+    }
+    // 非 Unix 实现不能证明安装后的硬链接身份，拒绝旧调用方在核验前修改工作区。
+    if cfg!(not(unix)) {
+        return Err("当前平台应使用 TypeScript 逐项恢复".into());
     }
     run_restore(Path::new(&first))
 }

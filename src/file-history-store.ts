@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { constants, createReadStream } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rm, statfs, utimes } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, statfs, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { fsyncDirectory, fsyncFile, writeBytesExclusive } from "./atomic-fs.ts";
+import { fsyncDirectory, fsyncStagedGitFile, writeBytesExclusive } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { inventory, MiB, OID, type RunGit } from "./git-object-analysis.ts";
 import { verifier } from "./git-repack.ts";
 import { publishTrees, treeObjectClosure } from "./path-snapshot.ts";
+import { copyPrivateFile, logicalPath } from "./platform-fs.ts";
 import { rootStoreId, SnapshotStore } from "./snapshot-store.ts";
 import { directoryNames, recheckFile, regularFile } from "./storage-maintenance.ts";
 import type { FilePlan } from "./file-history-plan.ts";
@@ -32,9 +33,9 @@ export async function preserveArtifacts(original: string, replacement: string, p
 		}
 		if (create) {
 			if (!path.startsWith("roots/")) await mkdir(dirname(to), { recursive: true, mode: 0o700 });
-			await copyFile(from, to, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+			await copyPrivateFile(from, to);
 			await utimes(to, Number(stat.atimeMs) / 1000, Number(stat.mtimeMs) / 1000);
-			await fsyncFile(to);
+			await fsyncStagedGitFile(to);
 			await fsyncDirectory(dirname(to));
 			await fsyncDirectory(dirname(dirname(to)));
 		}
@@ -52,7 +53,7 @@ export async function packObjects(directory: string, objects: string, pack: stri
 	try {
 		await mkdir(join(borrowed, "info"));
 		await mkdir(join(borrowed, "pack"));
-		await writeBytesExclusive(join(borrowed, "info", "alternates"), Buffer.from(objects + "\n"), 0o600);
+		await writeBytesExclusive(join(borrowed, "info", "alternates"), Buffer.from(logicalPath(objects) + "\n"), 0o600);
 		return (await git(borrowed, ["pack-objects", "-q", "--delta-base-offset", join(pack, "pack")], ids.join("\n") + "\n")).trim();
 	} finally { await rm(borrowed, { recursive: true, force: true }); }
 }
@@ -76,7 +77,7 @@ export async function buildHistory(directory: string, plan: FilePlan, git: RunGi
 		if (ids.length) {
 			const hash = await packObjects(directory, db.objects, pack, ids, git);
 			if (!OID.test(hash)) throw new Error("未生成独立内容包");
-			for (const suffix of [".pack", ".idx"]) await fsyncFile(join(pack, "pack-" + hash + suffix));
+			for (const suffix of [".pack", ".idx"]) await fsyncStagedGitFile(join(pack, "pack-" + hash + suffix));
 			await fsyncDirectory(pack);
 		}
 		await publishTrees(objects, db);

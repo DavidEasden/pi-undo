@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, writeFile as writeFileToDisk } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const executeFile = promisify(execFile);
@@ -54,7 +54,8 @@ export async function createLocalSubmodule(
 
 export async function writeFile(root: string, relativePath: string, content: string | Uint8Array): Promise<void> {
 	const target = resolve(root, relativePath);
-	if (target !== root && !target.startsWith(`${root}/`)) {
+	const local = relative(root, target);
+	if (isAbsolute(local) || local === ".." || local.startsWith(`..${sep}`)) {
 		throw new Error("fixture 写入路径越界");
 	}
 	await mkdir(dirname(target), { recursive: true });
@@ -77,7 +78,14 @@ export async function readGitMetadata(root: string): Promise<GitMetadata> {
 	return { head, refs, index, config, stash, reflogs };
 }
 
+/** 直接用 Git 检查私有库时也要允许长路径，避免断言把 Git 无法打开仓库当成对象不存在。 */
+export function privateGit(directory: string): string[] {
+	return process.platform === "win32" ? ["-c", "core.longpaths=true", "-C", directory, "--git-dir", "."] : ["--git-dir", directory];
+}
+
 export async function runGit(root: string, args: readonly string[]): Promise<string> {
-	const result = await executeFile("git", [...args], { cwd: root, encoding: "utf8" });
+	const argv = args[0] === "--git-dir" ? [...privateGit(args[1]!), ...args.slice(2)] :
+		process.platform === "win32" ? ["-c", "core.longpaths=true", ...args] : [...args];
+	const result = await executeFile("git", argv, { cwd: root, encoding: "utf8" });
 	return result.stdout;
 }

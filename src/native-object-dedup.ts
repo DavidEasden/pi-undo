@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { lstat, realpath, statfs, unlink } from "node:fs/promises";
+import { lstat, realpath, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { checkPack, loosePath, OID, packBase } from "./git-object-analysis.ts";
 import { repackPending } from "./git-repack-transaction.ts";
@@ -7,6 +7,7 @@ import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { probeNativeCapability } from "./native-capabilities.ts";
 import { nativeExecutable } from "./native-restore.ts";
 import { checkOperation, OperationError, operationProcessOptions, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
+import { allowsApfsAcceleration } from "./platform-fs.ts";
 import { bytes, checkDirectory, directoryNames } from "./storage-maintenance.ts";
 
 const CAPABILITY = "dedup-objects-v1";
@@ -121,8 +122,7 @@ export class NativeObjectDedup {
 
 	async available(stores: string) {
 		checkOperation();
-		if (process.platform !== "darwin" || !this.executable || process.env.PI_UNDO_DISABLE_NATIVE === "1" ||
-			(await statfs(stores).catch(() => undefined))?.type !== 0x1a) return false;
+		if (!this.executable || !await allowsApfsAcceleration(stores)) return false;
 		if (basename(privateRoot(stores)) !== ".pi-undo") return false;
 		await checkDirectory(stores);
 		return this.supported ??= await probeNativeCapability(this.executable, CAPABILITY, stores);

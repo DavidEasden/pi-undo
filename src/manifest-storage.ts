@@ -1,4 +1,5 @@
-import { lstat, mkdir, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { renamePrivate as rename, unlinkPrivate as unlink } from "./platform-fs.ts";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { gzip, gunzip } from "node:zlib";

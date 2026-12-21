@@ -1,9 +1,10 @@
-import { lstat, realpath, statfs } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import type { DurablePack } from "./durable-pack.ts";
 import { probeNativeCapability } from "./native-capabilities.ts";
 import { nativeExecutable, runNative } from "./native-restore.ts";
 import { checkOperation, operationProcessOptions } from "./operation-context.ts";
+import { allowsApfsAcceleration } from "./platform-fs.ts";
 
 const SYNC_TIMEOUT_MS = 120_000;
 
@@ -13,7 +14,7 @@ export async function syncPackedTargets(workspace: string, pack: DurablePack, ex
 	const paths = pack.paths();
 	if (paths.length < 32 || paths.length > 128 || paths.some((path) => !pack.artifacts(path)?.target)) return false;
 	const executable = nativeExecutable(), isolated = dirname(pack.storagePath);
-	if (!executable || (await statfs(workspace).catch(() => undefined))?.type !== 0x1a ||
+	if (!executable || !await allowsApfsAcceleration(workspace) ||
 		(await lstat(pack.storagePath)).size > 8 * 1024 * 1024 ||
 		!await probeNativeCapability(executable, "sync-pack-targets-v1", isolated)) return false;
 	const binding = await lstat(workspace, { bigint: true });
@@ -26,9 +27,9 @@ export async function syncPackedTargets(workspace: string, pack: DurablePack, ex
 }
 
 export async function canSyncVersionShards(directory: string): Promise<boolean> {
-	if (process.platform !== "darwin" || process.env.PI_UNDO_DISABLE_NATIVE === "1" || basename(directory) !== "file-versions-v1") return false;
+	if (basename(directory) !== "file-versions-v1") return false;
 	const executable = nativeExecutable();
-	return executable !== undefined && (await statfs(directory).catch(() => undefined))?.type === 0x1a &&
+	return executable !== undefined && await allowsApfsAcceleration(directory) &&
 		await probeNativeCapability(executable, "sync-version-shards-v1", directory);
 }
 

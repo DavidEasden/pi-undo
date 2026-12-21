@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdtemp, open, realpath, rename, rm, statfs, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, mkdtemp, open, realpath, rename, rm, unlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -9,6 +9,7 @@ import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { probeNativeCapability } from "./native-capabilities.ts";
 import { nativeExecutable } from "./native-restore.ts";
 import { checkOperation, OperationError, operationHasUnconfirmedExit, operationProcessOptions } from "./operation-context.ts";
+import { onApfs } from "./platform-fs.ts";
 import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
 
 export async function gitHelper(work: string) {
@@ -39,7 +40,7 @@ export async function privateFiles(helper: string, objects: string, paths: strin
 }
 
 export async function unshared(helper: string | undefined, objects: string, sources: Source[]) {
-	if (process.platform !== "darwin" || (await statfs(objects)).type !== 0x1a) return sources;
+	if (!await onApfs(objects)) return sources;
 	if (!helper) return [];
 	const result: Source[] = [];
 	for (let i = 0; i < sources.length; i += 512) {

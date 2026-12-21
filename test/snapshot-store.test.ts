@@ -23,6 +23,7 @@ import {
 	createLocalSubmodule,
 	createNestedRepo,
 	readGitMetadata,
+	privateGit,
 	runGit,
 	writeFile as writeFixtureFile,
 } from "./fixtures.ts";
@@ -3575,7 +3576,7 @@ async function findPrivateGitDirectory(storeRoot: string): Promise<string> {
 }
 
 function readCountObjects(gitDirectory: string): { count: number; inPack: number } {
-	const output = execFileSync("git", ["--git-dir", gitDirectory, "count-objects", "-v"], { encoding: "utf8" });
+	const output = execFileSync("git", [...privateGit(gitDirectory), "count-objects", "-v"], { encoding: "utf8" });
 	const value = (field: string): number => Number(new RegExp(`^${field}: (\\d+)$`, "m").exec(output)?.[1] ?? "0");
 	return { count: value("count"), inPack: value("in-pack") };
 }

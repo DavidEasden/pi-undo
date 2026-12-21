@@ -78,7 +78,9 @@ History lives in `<sessionDir>/.pi-undo/`. With `--no-session`, pi-undo keeps a 
 
 Review the report and run the exact `/undo-compact --confirm <code>` it prints. The code binds the batch to the preview. If the stores or dependencies change, preview again. Each store is swapped separately and the original is removed after verification. Eligible pairs of full snapshots or per-file versions become operation logs. **Migration preserves checkpoint changes and recovery dependencies, but drops redundant copies of unchanged files.** For unpaired checkpoints and certain recovery records it only attempts lossless repacking that preserves every object. It never automatically deletes entire stores for missing workspaces.
 
-Requires Git, Python 3, macOS or Linux with atomic directory exchange, and free space for temporary stores. Logical savings may differ from disk space freed. Use `/undo cancel` to stop safely. If interrupted with a `.file-history-*` directory present, keep both copies and see [Operations](docs/operations.md#存储管理) before taking further action.
+Requires Git and space for temporary stores, not Python. On macOS and Linux, the helper can swap directories atomically when supported. Otherwise, including on Windows, the switch uses a recovery journal and three renames under lock. If interrupted, keep both copies and the journal and follow [Operations](docs/operations.md#存储管理) before reopening the project. Use `/undo cancel` to request cancellation.
+
+Operation logs do not require APFS. Copies can use copy-on-write where available; APFS-specific deduplication and lossless repacking require the matching helper. Logical savings may differ from disk space freed. Windows uses per-file TypeScript recovery; native Windows end-to-end validation is still pending.
 
 History has no size cap. Both backends can read old manifests. Idle maintenance can share duplicate objects and remove stale Git temporary files. Storage reports and individual maintenance tasks are optional `/undo-compact` flags, not required migration steps.
 

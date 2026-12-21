@@ -6,6 +6,7 @@ import { checkPack, loosePath, packBase, packIndex, stamp, type Source } from ".
 import { repackPending } from "./git-repack-transaction.ts";
 import { gitHelper, unshared } from "./native-git-delta.ts";
 import { checkOperation, reportOperationProgress } from "./operation-context.ts";
+import { allocatedBytes, isApfs } from "./platform-fs.ts";
 import type { RootPlan } from "./slim-root.ts";
 import { checkDirectory, directoryNames, regularFile } from "./storage-maintenance.ts";
 
@@ -72,13 +73,13 @@ async function confirm(objects: string, source: Source) {
 /** 只计入能核验的独占分配量。新树、清单和映射按文件另扣一块取整余量。 */
 export async function deltaAllocation(plan: RootPlan, added: number, files: number) {
 	const disk = await statfs(plan.objects);
-	const apfs = process.platform === "darwin" && disk.type === 0x1a;
+	const apfs = isApfs(disk.type);
 	const helper = apfs ? await gitHelper(plan.objects) : undefined;
 	if (apfs && !helper) return;
 	let blocks = 0;
 	for (const source of await unshared(helper, plan.objects, plan.remove)) {
 		checkOperation();
-		for (const path of await confirm(plan.objects, source)) blocks += Number((await regularFile(path)).blocks * 512n);
+		for (const path of await confirm(plan.objects, source)) blocks += allocatedBytes(await regularFile(path));
 	}
 	return blocks - added - files * (disk.bsize - 1);
 }
@@ -87,7 +88,7 @@ export async function deltaAllocation(plan: RootPlan, added: number, files: numb
 export async function hasPrivateGain(directory: string, plans: RootPlan[], bytes: number, files: number) {
 	if (process.platform !== "darwin") return true;
 	const disk = await statfs(directory);
-	if (disk.type !== 0x1a) return true;
+	if (!isApfs(disk.type)) return true;
 	const helper = await gitHelper(directory);
 	if (!helper) return true;
 	// 每个新文件至多再占一个块的取整开销，另留一块余量。
@@ -99,7 +100,7 @@ export async function hasPrivateGain(directory: string, plans: RootPlan[], bytes
 			for (const [index, path] of paths(objects, source).entries()) {
 				const stat = await regularFile(path);
 				if (stamp(stat) !== source.stamps[index]) throw new Error("精简来源已变化");
-				needed -= Number(stat.blocks * 512n);
+				needed -= allocatedBytes(stat);
 			}
 			if (needed <= 0) return true;
 		}

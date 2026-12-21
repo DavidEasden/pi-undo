@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import { realpathSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
+import { canonicalRoot } from "./platform-fs.ts";
 import { writeJsonAtomic } from "./atomic-fs.ts";
 import {
 	DURABLE_CACHE_BYTES, DURABLE_CACHE_INDEX_FILE, DURABLE_CACHE_LIMIT,
@@ -27,7 +27,7 @@ import {
 import { assertOperationId, canonicalJson, checksum } from "./encoding.ts";
 import { MutationJournal } from "./mutation-journal.ts";
 import { allCompleted, checkOperation, rethrowOperationFailure, isUnconfirmedExit, operationFailure, withRecoveryBudget } from "./operation-context.ts";
-import { allowsNativeMountFastPaths } from "./native-capabilities.ts";
+import { allowsNativeMountFastPaths, allowsNativeRestore } from "./native-capabilities.ts";
 import { createNativeFileBatch, nativeRestoreCapability } from "./native-restore.ts";
 import { recoverPackedMutations } from "./packed-recovery.ts";
 import type { ManifestId, SnapshotManifest } from "./model.ts";
@@ -214,7 +214,7 @@ export class RestoreEngine {
 
 	constructor(options: RestoreEngineOptions) {
 		this.requestedWorkspaceRoot = resolve(options.workspaceRoot);
-		this.workspaceRoot = realpathSync(this.requestedWorkspaceRoot);
+		this.workspaceRoot = canonicalRoot(this.requestedWorkspaceRoot);
 		this.store = options.store;
 		this.discovery = options.discovery ?? new RootDiscovery();
 		this.beforeMutation = options.beforeMutation;
@@ -1233,7 +1233,7 @@ export class RestoreEngine {
 		targetPaths: ReadonlyMap<string, OwnedPath>,
 	): Promise<boolean> {
 		if (plan.deletePaths.length + plan.writePaths.length === 0) return false;
-		if (process.platform === "win32" && plan.deletePaths.length > 0) return false;
+		if (!allowsNativeRestore()) return false;
 		if (!plan.deletePaths.every((path) =>
 			currentPaths.get(path)?.entry.kind === "file" && targetPaths.get(path) === undefined)) return false;
 		if (!plan.writePaths.every((path) =>
@@ -1246,7 +1246,6 @@ export class RestoreEngine {
 		// 原生 pack v1 只能表示 0644/0755；其他 rwx 组合交给逐项 WAL，绝不放宽权限。
 		if (this.store.exactFileModes && paths.some((path) => [currentPaths.get(path), targetPaths.get(path)].some((owned) =>
 			owned !== undefined && owned.entry.mode !== 0o100644 && owned.entry.mode !== 0o100755))) return false;
-		if (process.platform === "win32") return true;
 		if (paths.some((path) => strictPathAncestors(path).length > 128)) return false;
 		if (process.platform !== "linux") return true;
 		// 只有覆盖已有文件才用 renameat2。按实际父目录判断，以覆盖工作区内的嵌套挂载；

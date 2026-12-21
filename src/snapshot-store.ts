@@ -3173,6 +3173,7 @@ export class SnapshotStore {
 			if (hasErrorCode(error, "EEXIST")) return false;
 			throw error;
 		});
+		if (process.platform === "win32" && !getTemplate) await mkdir(gitDirectory, { recursive: true, mode: 0o700 });
 		const template = fresh ? [`--template=${await getTemplate!()}`] : [];
 		await this.runGit(["init", "--bare", "--quiet", ...template, gitDirectory], { env: cleanGitEnvironment() });
 		this.visibleLeafCache.delete(gitDirectory);

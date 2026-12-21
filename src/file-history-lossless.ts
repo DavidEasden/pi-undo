@@ -1,11 +1,10 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { copyFile, cp, mkdtemp, readFile, rm, statfs, unlink } from "node:fs/promises";
+import { mkdtemp, readFile, rm, statfs } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
-import { promisify } from "node:util";
+import { allocatedBytes, copyPrivateFile, logicalPath, onApfs, unlinkPrivate as unlink } from "./platform-fs.ts";
+import { cloneHistory } from "./history-copy.ts";
 
-import { fsyncDirectory, fsyncFile } from "./atomic-fs.ts";
+import { fsyncDirectory, fsyncStagedGitFile } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { inventory, LARGE_BLOB, loosePath, MiB, OID, packBase, stamp, type RunGit, type Source } from "./git-object-analysis.ts";
 import { verifier } from "./git-repack.ts";
@@ -104,24 +103,9 @@ async function batches(directory: string, workspace: string, git: RunGit, helper
 	return plans;
 }
 
-async function clone(original: string, target: string) {
-	if (process.platform === "darwin") {
-		// Node 的 COPYFILE_FICLONE 在部分 macOS 版本会静默退回完整复制。不能因此打散已有的 APFS 共享。
-		await promisify(execFile)("python3", ["-I", "-c", `
-import ctypes, os, sys
-lib = ctypes.CDLL(None, use_errno=True)
-a, b = map(os.fsencode, sys.argv[1:])
-if lib.clonefile(a, b, 1):
-    raise OSError(ctypes.get_errno(), 'clonefile')
-`, original, target]);
-	} else {
-		await cp(original, target, { recursive: true, force: false, errorOnExist: true, preserveTimestamps: true, mode: constants.COPYFILE_FICLONE });
-	}
-}
-
 export async function buildLossless(original: string, target: string, workspace: string, git: RunGit, scratch: string) {
 	const helper = await gitHelper(scratch);
-	if (process.platform === "darwin" && (await statfs(original)).type === 0x1a && !helper) {
+	if (!helper && await onApfs(original)) {
 		throw new Error("APFS 缺少原生助手，不能确认独占对象");
 	}
 	const plans = await batches(original, workspace, git, helper, !!helper && await supportsMany(helper, scratch));
@@ -142,11 +126,11 @@ export async function buildLossless(original: string, target: string, workspace:
 			if (before - Number(pack.size + idx.size) < 16384) continue;
 			const covered = await verify(base, hash, large);
 			if (covered.size !== ids.length || ids.some(id => !covered.has(id))) throw new Error("重打包前后对象不一致");
-			if (!cloned) { await clone(original, target); cloned = true; }
+			if (!cloned) { await cloneHistory(original, target); cloned = true; }
 			const copy = join(target, relative(original, objects)), out = packBase(copy, hash);
 			for (const ext of [".pack", ".idx"]) {
-				await copyFile(base + ext, out + ext, constants.COPYFILE_EXCL);
-				await fsyncFile(out + ext);
+				await copyPrivateFile(base + ext, out + ext);
+				await fsyncStagedGitFile(out + ext);
 			}
 			await fsyncDirectory(dirname(out));
 			// 只在未发布的隔离副本中移除已验包的松散表示；原件保留到 finalize。
@@ -173,19 +157,19 @@ export async function verifyLossless(original: string, target: string, before: s
 	for (const path of added) {
 		const match = /^(roots\/[a-f0-9]{64}\/git\/objects)\/pack\/pack-([a-f0-9]{40})\.(pack|idx)$/.exec(path);
 		if (!match) throw new Error("无损迁移出现额外文件");
-		allocatedAfter += Number((await regularFile(join(target, path))).blocks * 512n);
+		allocatedAfter += allocatedBytes(await regularFile(join(target, path)));
 		const [, db, hash, ext] = match;
-		const other = packBase(db!, hash!) + (ext === "idx" ? ".pack" : ".idx");
+		const other = logicalPath(packBase(db!, hash!)) + (ext === "idx" ? ".pack" : ".idx");
 		if (old.has(other) || !current.has(other)) throw new Error("新增包或索引不完整");
 		if (ext === "idx") continue;
 		const ids = await verify(packBase(join(target, db!), hash!), hash!, false);
 		const sources: Source[] = [];
 		for (const id of ids) {
-			const path = loosePath(db!, id);
+			const path = logicalPath(loosePath(db!, id));
 			if (!old.has(path) || current.has(path) || removed.has(path)) throw new Error("新增包与原库对象不匹配");
 			removed.add(path);
 			const s = await regularFile(join(original, path));
-			allocatedBefore += Number(s.blocks * 512n);
+			allocatedBefore += allocatedBytes(s);
 			sources.push({ kind: "loose", hash: id, ids: [id], bytes: Number(s.size), stamps: [stamp(s)], offsets: [] });
 		}
 		if ((await unshared(helper, join(original, db!), sources)).length !== ids.size) throw new Error("原对象不再独占，保留原库");

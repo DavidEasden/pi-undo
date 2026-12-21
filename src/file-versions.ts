@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, realpath } from "node:fs/promises";
+import { renamePrivate as rename, unlinkPrivate as unlink } from "./platform-fs.ts";
 import { basename, dirname, join } from "node:path";
 import { fsyncDirectory, stageJsonReplacement } from "./atomic-fs.ts";
 import type { BashLaunch } from "./bash-handoff.ts";

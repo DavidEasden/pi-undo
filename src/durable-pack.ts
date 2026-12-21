@@ -1,10 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
-import { copyFile, link, lstat, open, readFile, rename, rm, type FileHandle } from "node:fs/promises";
+import { link, lstat, open, readFile, rm, type FileHandle } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 import { fsyncDirectory, fsyncFile } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import type { MutationJournal } from "./mutation-journal.ts";
+import { copyPrivateFile, renamePrivate as rename, sameFileIdentity } from "./platform-fs.ts";
 import { syncPackedTargets } from "./native-sync.ts";
 import { checkOperation } from "./operation-context.ts";
 import { assertNoSymlinkEscape, relativeSafePath } from "./path-safety.ts";
@@ -373,7 +374,7 @@ export async function publishResidentDurablePack(
 		await fsyncDirectory(dirname(target));
 	} catch (error) {
 		if (!hasErrorCode(error, "EXDEV")) throw error;
-		await copyFile(cached.storagePath, target);
+		await copyPrivateFile(cached.storagePath, target);
 		await fsyncFile(target);
 		await fsyncDirectory(dirname(target));
 	}
@@ -396,7 +397,7 @@ export async function publishCachedDurablePack(
 		await fsyncDirectory(dirname(target));
 	} catch (error) {
 		if (!hasErrorCode(error, "EXDEV")) throw error;
-		await copyFile(cachedPath, target);
+		await copyPrivateFile(cachedPath, target);
 		await fsyncFile(target);
 		await fsyncDirectory(dirname(target));
 	}
@@ -494,13 +495,7 @@ export async function removeDurablePack(journal: MutationJournal): Promise<void>
 }
 
 async function assertSameFileIdentity(original: string, artifact: string, logicalPath: string): Promise<void> {
-	const [originalMetadata, artifactMetadata] = await Promise.all([lstat(original), lstat(artifact)]);
-	if (
-		!originalMetadata.isFile() ||
-		!artifactMetadata.isFile() ||
-		originalMetadata.dev !== artifactMetadata.dev ||
-		originalMetadata.ino !== artifactMetadata.ino
-	) {
+	if (!await sameFileIdentity(original, artifact)) {
 		throw new Error(`durable finalization target ownership 冲突：${logicalPath}`);
 	}
 }

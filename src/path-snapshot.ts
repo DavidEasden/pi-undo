@@ -122,7 +122,10 @@ export async function publishTrees(objects: string, tree: Pick<Projection, "tree
 				!inflateSync(await readFile(file), { maxOutputLength: raw.length }).equals(raw)) throw new Error("已有树对象不一致");
 			await fsyncFile(file);
 			await fsyncDirectory(shard);
-		} else await writeContentAddressed(file, deflateSync(raw, { level: 1 }), 0o444);
+		} else {
+			// Windows 的只读属性会阻止下次复用时打开写句柄进行刷盘。
+			await writeContentAddressed(file, deflateSync(raw, { level: 1 }), process.platform === "win32" ? 0o600 : 0o444);
+		}
 	}
 	await fsyncDirectory(objects);
 }

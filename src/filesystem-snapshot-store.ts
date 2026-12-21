@@ -10,6 +10,7 @@ import { IDLE_MIN_BYTES } from "./native-object-dedup.ts";
 import { NativeSmallObjectPublisher } from "./native-small-objects.ts";
 import { allCompleted, checkOperation, currentOperationContext, type OperationContext } from "./operation-context.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
+import { filePermissions } from "./platform-fs.ts";
 import type { RootTopology } from "./root-discovery.ts";
 import { directoryNames, type StorageSweep } from "./storage-maintenance.ts";
 import {
@@ -223,8 +224,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 					await writer.add(blobId, bytes);
 					return {
 						relativePath: path, kind: symlink ? "symlink" : "file",
-						mode: symlink ? 0o120000 : this.exactFileModes ? 0o100000 | Number(stat.mode & 0o777n)
-							: (stat.mode & 0o111n) === 0n ? 0o100644 : 0o100755,
+						mode: symlink ? 0o120000 : 0o100000 | filePermissions(Number(stat.mode), this.exactFileModes),
 						size: bytes.length, blobId, ...(symlink ? { linkText: bytes.toString("utf8") } : {}),
 					};
 				});

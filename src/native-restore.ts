@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import type { DurablePack } from "./durable-pack.ts";
 import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { OperationError, type OperationProcessOptions, operationProcessOptions, rethrowOperationFailure } from "./operation-context.ts";
-import { probeNativeCapability } from "./native-capabilities.ts";
+import { allowsNativeRestore, probeNativeCapability } from "./native-capabilities.ts";
 import type { MutationJournal } from "./mutation-journal.ts";
 
 const NATIVE_TIMEOUT_MS = 120_000;
@@ -26,7 +26,7 @@ export async function createNativeFileBatch(options: {
 	readonly executable?: string;
 	readonly requiredCapability?: "restore-files-v2" | "restore-files-v3";
 }): Promise<NativeFileBatch | undefined> {
-	if (process.env.PI_UNDO_DISABLE_NATIVE === "1") return undefined;
+	if (!allowsNativeRestore()) return undefined;
 	const executable = options.executable ?? nativeExecutable();
 	if (executable === undefined) return undefined;
 	try {

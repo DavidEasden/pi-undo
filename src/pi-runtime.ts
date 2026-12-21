@@ -10,6 +10,7 @@ import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { fileTopology, FilesystemDiscovery } from "./filesystem-workspace.ts";
 import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot, sessionlessPrivateRoot } from "./snapshot-backend.ts";
 import { changesNeedFullCapture, prepareSettlementScope } from "./settlement-scope.ts";
+import { assertStoreReady } from "./platform-fs.ts";
 import { writeJsonAtomic } from "./atomic-fs.ts";
 
 import type {
@@ -107,6 +108,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		const current = await sessionState.getSessionIdentity();
 		return current !== null && sameIdentity(current, sessionIdentity);
 	};
+	await assertStoreReady(privateRoot);
 	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries());
 	const recoveryDeadline = options.recoverForeignSessions ? options.lockDeadline?.() ?? Date.now() + COMMAND_LOCK_WAIT_MS : undefined;
 	const workspaceRegistryDir = await externalWorkspaceRegistryDirectory(

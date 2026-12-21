@@ -13,6 +13,7 @@ import { blobId } from "../src/operation-delta.ts";
 import { MAX_DEPTH, OPERATIONS } from "../src/operation-history.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
+import { privateGit } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, setUpRun } from "./pi-sdk.fixture.ts";
 
 // 缩小延迟阈值，避免让 SDK 把超长工具参数当作需要压缩的对话。
@@ -46,7 +47,7 @@ async function fixture() {
 			const roots = join(stores, name, "roots");
 			const git = join(roots, (await readdir(roots))[0]!, "git");
 			const exists = (oid: string) => {
-				try { execFileSync("git", ["--git-dir", git, "cat-file", "-e", oid], { stdio: "pipe" }); return true; }
+				try { execFileSync("git", [...privateGit(git), "cat-file", "-e", oid], { stdio: "pipe" }); return true; }
 				catch { return false; }
 			};
 			return { file, bytes, log: JSON.parse(bytes.toString()), exists, git };

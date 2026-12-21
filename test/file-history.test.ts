@@ -13,7 +13,7 @@ import { canonicalJson, checksum } from "../src/encoding.ts";
 import type { CheckpointRecord, ManifestId } from "../src/model.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
-import { createGitRepo, createNestedRepo } from "./fixtures.ts";
+import { createGitRepo, createNestedRepo, privateGit } from "./fixtures.ts";
 
 const temporary: string[] = [];
 afterEach(async () => { for (const dir of temporary.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -71,7 +71,7 @@ it("只打包声明的变化，独立读回增删、二进制、权限及跨根�
 		expect(json).not.toContain("不要复制此提示词");
 		expect(json).not.toContain("大文件.zip");
 		const rows: { changes: Change[] }[] = JSON.parse(json).checkpoints;
-		const read = (id: string | null) => execFileSync("git", ["--git-dir", dir, "cat-file", "blob", id!]);
+		const read = (id: string | null) => execFileSync("git", [...privateGit(dir), "cat-file", "blob", id!]);
 		const [main, child, added, deleted] = rows[0]!.changes;
 		expect(read(main!.before!.id).toString()).toBe("fixture\n");
 		expect(read(main!.after!.id).toString()).toBe("中间版本");
@@ -134,7 +134,7 @@ it("独立子根增删只留存声明的版本，不视为可直接恢复的检�
 		expect(rows[0].archiveOnly).toBe("topology");
 		const id = rows[0].changes[2].after.id;
 		expect(rows[1].changes[2]).toMatchObject({ before: { id }, after: null });
-		expect(execFileSync("git", ["--git-dir", dir, "cat-file", "blob", id]).toString()).toBe("独立子根");
+		expect(execFileSync("git", [...privateGit(dir), "cat-file", "blob", id]).toString()).toBe("独立子根");
 	});
 	expect(report).toMatchObject({ rebuilt: 0, archiveOnly: { topology: 2 }, archiveOnlyPaths: 6, skipped: {}, blobs: 1 });
 });

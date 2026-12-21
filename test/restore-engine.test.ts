@@ -33,7 +33,7 @@ const temporaryRoots: string[] = [];
 
 // durable pack 复用验证依赖 native helper；未提供二进制的平台跳过这些用例。
 async function nativeRestoreAvailable(): Promise<boolean> {
-	if (process.env.PI_UNDO_DISABLE_NATIVE === "1") return false;
+	if (!nativeCapabilities.allowsNativeRestore()) return false;
 	const executable = nativeExecutable();
 	if (executable === undefined) return false;
 	try {

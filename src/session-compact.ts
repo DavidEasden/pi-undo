@@ -6,6 +6,7 @@ import { canonicalJson, checksum } from "./encoding.ts";
 import { withFileHistory, type MigrationResult } from "./file-history-migration.ts";
 import { optionalNames, RepackOnly } from "./file-history-plan.ts";
 import { checkOperation, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
+import { assertStoreReady } from "./platform-fs.ts";
 import { activeStores } from "./orphaned-history.ts";
 import { bytes, directoryNames } from "./storage-maintenance.ts";
 
@@ -28,7 +29,6 @@ function reason(error: unknown) {
 
 /** 预演不缓存计划或暂存库。确认时重新生成整批候选，随后在各库锁内再核验单库确认码。 */
 export async function compactSessions(sessionsRoot: string, registry: string, originRoot: string, execute: boolean, confirmation?: string) {
-	if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("旧历史换库需要 macOS 或 Linux 的原子目录交换");
 	const sessions = join(await realpath(dirname(sessionsRoot)), "sessions");
 	return withFileHistory(sessions, registry, true, async (roots, run) => {
 		const active = await activeStores(registry);
@@ -42,6 +42,7 @@ export async function compactSessions(sessionsRoot: string, registry: string, or
 			reportOperationProgress(`核验旧会话 ${index + 1}/${roots.length}`);
 			let names: string[];
 			try {
+				await assertStoreReady(root);
 				const pending = (await directoryNames(root)).filter(n => n.startsWith(".file-history-"));
 				if (pending.length) throw new Error("保留待核验的隔离库 " + pending[0]);
 				names = (await optionalNames(join(root, "stores"))).filter(n => n !== ".DS_Store").sort();

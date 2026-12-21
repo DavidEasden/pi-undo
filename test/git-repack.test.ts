@@ -15,6 +15,7 @@ import { withRecoveryBudget } from "../src/operation-context.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
+import { privateGit } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, setUpRun } from "./pi-sdk.fixture.ts";
 
 const faults = vi.hoisted(() => ({ full: false }));
@@ -50,7 +51,7 @@ async function versions(size: number, filename = "data.bin") {
 	const roots = join(stores, (await readdir(stores))[0]!, "roots");
 	const git = join(roots, (await readdir(roots))[0]!, "git"), objects = join(git, "objects");
 	const pack = join(objects, "pack");
-	const cmd = (args: string[], input?: string) => execFileSync("git", ["--git-dir", git, ...args], { input, encoding: "utf8" }).trim();
+	const cmd = (args: string[], input?: string) => execFileSync("git", [...privateGit(git), ...args], { input, encoding: "utf8" }).trim();
 	const list = () => cmd(["cat-file", "--batch-check", "--batch-all-objects"]).split("\n").sort();
 	const trees = new Set([a.roots[0]!.treeId!, b.roots[0]!.treeId!]);
 	const run = async (execute: boolean, memory = 512) => {

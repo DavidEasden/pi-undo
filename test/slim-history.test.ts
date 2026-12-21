@@ -7,6 +7,8 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { migrateHistories, type Request } from "../scripts/migrate-file-history.ts";
+import { logicalPath, SWITCH_MARKER } from "../src/platform-fs.ts";
+import { WorkspaceLock } from "../src/workspace-lock.ts";
 import { AfterManifestIndex } from "../src/after-manifest-index.ts";
 import { prepareCheckpointDiff } from "../src/diff-view.ts";
 import { canonicalJson, checksum, topologyFingerprint } from "../src/encoding.ts";
@@ -22,28 +24,33 @@ import { SlimReferences } from "../src/slim-references.ts";
 import { SlimRoot } from "../src/slim-root.ts";
 import { measureStorage } from "../src/storage-maintenance.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
-import { createGitRepo } from "./fixtures.ts";
+import { createGitRepo, privateGit } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, readValue } from "./pi-sdk.fixture.ts";
 
-const faults = vi.hoisted(() => ({ stopAtLink: 0, afterLast: false, stopAtIndex: false }));
+const faults = vi.hoisted(() => ({ switchTarget: "", stopAtLink: 0, afterLast: false, stopAtIndex: false }));
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const fs = await importOriginal<typeof import("node:fs/promises")>();
 	return { ...fs, rename: async (src: string, dest: string) => {
-		if (faults.stopAtLink && dest.includes("/manifests/") && (await fs.lstat(dest).catch(() => undefined)) &&
+		const path = logicalPath(dest);
+		if (faults.stopAtLink && path.includes("/manifests/") && (await fs.lstat(dest).catch(() => undefined)) &&
 			!--faults.stopAtLink && !faults.afterLast) throw new Error("模拟切换清单时中断");
 		await fs.rename(src, dest);
-		if (faults.stopAtIndex && dest.endsWith(".idx") && dest.includes("/pi-undo-slim-")) {
+		if (faults.switchTarget === dest) {
+			faults.switchTarget = "";
+			throw new Error("模拟目录切换中断");
+		}
+		if (faults.stopAtIndex && path.endsWith(".idx") && path.includes("/pi-undo-slim-")) {
 			faults.stopAtIndex = false;
 			throw new Error("模拟移出包索引后中断");
 		}
-		if (faults.afterLast && dest.includes("/manifests/") && !faults.stopAtLink) {
+		if (faults.afterLast && path.includes("/manifests/") && !faults.stopAtLink) {
 			faults.afterLast = false;
 			throw new Error("模拟切换完成后中断");
 		}
 	} };
 });
 
-afterEach(() => { faults.stopAtLink = 0; faults.afterLast = false; faults.stopAtIndex = false; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+afterEach(() => { faults.switchTarget = ""; faults.stopAtLink = 0; faults.afterLast = false; faults.stopAtIndex = false; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 it("分批核验的树闭包与历史清单逐字节兼容，不计入额外字段", () => {
 	const treeId = "a".repeat(40);
@@ -106,7 +113,7 @@ async function legacy(child: boolean | string = false, multi = false, inactive =
 		const objects = join(git, "objects");
 		const slim = (execute: boolean) => maintainSessions("slim-all", sessions, execute, () => true, undefined, 128, true);
 		const pack = async (ids: string[]) => {
-			const hash = execFileSync("git", ["--git-dir", git, "-c", "pack.writeReverseIndex=true",
+			const hash = execFileSync("git", [...privateGit(git), "-c", "pack.writeReverseIndex=true",
 				"pack-objects", "-q", join(objects, "pack", "pack")], { input: ids.join("\n") + "\n", encoding: "utf8" }).trim();
 			for (const oid of ids) await unlink(loosePath(objects, oid));
 			return hash;
@@ -117,7 +124,7 @@ async function legacy(child: boolean | string = false, multi = false, inactive =
 
 async function migrate(t: Awaited<ReturnType<typeof legacy>>, action: Request["action"], confirm?: string, store?: string, lossless = false) {
 	// 隔离离线换库的全局维护锁，不与并行测试或真实窗口竞争。
-	vi.stubEnv("TMPDIR", join(t.sessions, ".."));
+	vi.stubEnv(process.platform === "win32" ? "TEMP" : "TMPDIR", dirname(t.sessions));
 	const [result] = await migrateHistories(t.sessions, [{ action, project: relative(t.sessions, t.dir), confirm, store, lossless }]);
 	if ("error" in result!) throw new Error(result.error);
 	return result;
@@ -141,7 +148,34 @@ async function compactCaller(t: { sessions: string; workspace: string }) {
 	};
 }
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：跨项目预演、确认码失效、迁移子会话，旧 ID 可重启撤销和重做", async () => {
+it.for([0, 1, 2, 3, 4, 5, 6, 7])("换库中断：发布及反向切换的每个边界都能离线回滚 %i", async point => {
+	const t = await legacy(), id = basename(t.base);
+	const { code } = await migrate(t, "preview", undefined, id);
+	const marker = join(t.root, SWITCH_MARKER), stage = join(t.root, ".file-history-" + code);
+	const manifest = join(t.base, "manifests", t.cp.beforeManifestId + ".json");
+	const original = await readFile(manifest), log = await readFile(t.file);
+	if (point >= 4) await migrate(t, "apply", code, id);
+	faults.switchTarget = [marker, join(stage, "switching"), t.base, join(stage, "stores", id)][point % 4]!;
+	await expect(migrate(t, point < 4 ? "apply" : "rollback", code, id)).rejects.toThrow("模拟目录切换中断");
+	await expect(new WorkspaceLock().withLock("snapshot-store:" + dirname(t.base), async () => true)).rejects.toThrow("禁止新写入");
+	await expect(migrate(t, "rollback", "0".repeat(24), id)).rejects.toThrow("不符");
+	await expect(migrate(t, "rollback", code, "0".repeat(64))).rejects.toThrow("不符");
+	if (point === 1) {
+		const extra = join(stage, "switching", ".DS_Store");
+		await writeFile(extra, "{}", { flag: "wx" });
+		await expect(migrate(t, "rollback", code, id)).rejects.toThrow("现场与回执不符");
+		await expect(lstat(t.base)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await readFile(extra, "utf8")).toBe("{}");
+		await unlink(extra);
+	}
+	await migrate(t, "rollback", code, id);
+	expect(await readFile(manifest)).toEqual(original);
+	expect(await readFile(t.file)).toEqual(log);
+	await expect(lstat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+	await expect(lstat(stage)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("统一压缩：跨项目预演、确认码失效、迁移子会话，旧 ID 可重启撤销和重做", async () => {
 	const t = await legacy(true), log = await readFile(t.file), caller = await compactCaller(t);
 	const manifest = join(t.base, "manifests", t.cp.beforeManifestId + ".json");
 	const before = await readFile(manifest);
@@ -180,7 +214,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：跨�
 				const file = join(t.base, "manifests", m.manifestId + ".json");
 				const log = JSON.parse(await readFile(file, "utf8"));
 				expect(log).toMatchObject({ format: "pi-undo:operations-v1", steps: [{ kind: "replace", path: "value.txt" }] });
-				expect(() => execFileSync("git", ["--git-dir", t.git, "cat-file", "-e", log.steps[0].after.objectId], { stdio: "pipe" })).toThrow();
+				expect(() => execFileSync("git", [...privateGit(t.git), "cat-file", "-e", log.steps[0].after.objectId], { stdio: "pipe" })).toThrow();
 			}
 		}
 		expect(await caller.run()).not.toContain("--confirm");
@@ -197,7 +231,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：跨�
 	} finally { await closeHarness(h, t.dir); }
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：旧逐文件版本的连续修改跨轮共享基线，不再保存中间正文", async () => {
+it("统一压缩：旧逐文件版本的连续修改跨轮共享基线，不再保存中间正文", async () => {
 	// 不创建单独固定快照的恢复缓存，模拟没有额外引用的旧版本表。
 	const prep = vi.spyOn(RestoreEngine.prototype, "prepareDurableRestore").mockResolvedValue(undefined);
 	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
@@ -231,7 +265,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：旧�
 	} finally { await caller.close(); }
 	const stores = join(dir, ".pi-undo", "stores"), roots = join(stores, (await readdir(stores))[0]!, "roots");
 	const git = join(roots, (await readdir(roots))[0]!, "git");
-	const objects = execFileSync("git", ["--git-dir", git, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype)"], { encoding: "utf8" });
+	const objects = execFileSync("git", [...privateGit(git), "cat-file", "--batch-all-objects", "--batch-check=%(objecttype)"], { encoding: "utf8" });
 	expect(objects.split("\n").filter(t => t === "blob")).toHaveLength(1);
 	const again = await createHarness({ workspace, agentDir, sessionManager: SessionManager.open(h.session.sessionFile!) });
 	try {
@@ -242,7 +276,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：旧�
 	} finally { await closeHarness(again, dir); }
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：同库旧快照可迁移，已有操作、实体基线和新增正文原样保留", async () => {
+it("统一压缩：同库旧快照可迁移，已有操作、实体基线和新增正文原样保留", async () => {
 	const t = await legacy(), h = await t.open(t.file);
 	const write = async (path: string, content: string) => {
 		h.faux.setResponses([fauxAssistantMessage(fauxToolCall("write", { path, content }), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
@@ -277,7 +311,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：同�
 	} finally { await closeHarness(again, t.dir); }
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：交换后复核失败时保留原库与单库回执，可用离线工具回滚", async () => {
+it("统一压缩：交换后复核失败时保留原库与单库回执，可用离线工具回滚", async () => {
 	const t = await legacy(), caller = await compactCaller(t);
 	const manifest = join(t.base, "manifests", t.cp.beforeManifestId + ".json");
 	const original = await readFile(manifest);
@@ -301,15 +335,15 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：交�
 	} finally { await caller.close(); }
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：缺少检查点只可走无损打包，隔离库未收尾时不得继续", async ctx => {
+it("统一压缩：缺少检查点只可走无损打包，隔离库未收尾时不得继续", async ctx => {
 	const t = await legacy();
 	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "0");
 	if (process.platform === "darwin" && !await gitHelper(t.root)) return ctx.skip();
 	await rename(t.file, t.file + ".backup");
-	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"], {
+	const orphan = execFileSync("git", [...privateGit(t.git), "hash-object", "-w", "--stdin"], {
 		input: t.bytes.subarray(30), encoding: "utf8",
 	}).trim();
-	const list = () => execFileSync("git", ["--git-dir", t.git, "cat-file", "--batch-all-objects", "--batch-check"], { encoding: "utf8" }).split("\n").sort();
+	const list = () => execFileSync("git", [...privateGit(t.git), "cat-file", "--batch-all-objects", "--batch-check"], { encoding: "utf8" }).split("\n").sort();
 	const objects = list(), caller = await compactCaller(t);
 	try {
 		const pending = join(t.root, ".file-history-" + "1".repeat(24));
@@ -329,15 +363,15 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：缺�
 	} finally { await caller.close(); }
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("无损重打包：无配对检查点也保留全部对象、非空索引和基线请求，支持回滚", async ctx => {
+it("无损重打包：无配对检查点也保留全部对象、非空索引和基线请求，支持回滚", async ctx => {
 	const t = await legacy();
 	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "0");
 	if (process.platform === "darwin" && !await gitHelper(t.root)) return ctx.skip();
 	await rename(t.file, t.file + ".backup");
 	const name = basename(t.base);
-	const git = (...args: string[]) => execFileSync("git", ["--git-dir", t.git, ...args], { encoding: "utf8" }).trim();
+	const git = (...args: string[]) => execFileSync("git", [...privateGit(t.git), ...args], { encoding: "utf8" }).trim();
 	const list = () => git("cat-file", "--batch-all-objects", "--batch-check").split("\n").sort();
-	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"], {
+	const orphan = execFileSync("git", [...privateGit(t.git), "hash-object", "-w", "--stdin"], {
 		input: Buffer.concat([t.bytes, Buffer.from("独有版本")]), encoding: "utf8",
 	}).trim();
 	const before = list();
@@ -347,7 +381,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("无损重打包：�
 	const baseline = join(t.base, "transactions", "baseline-Test01");
 	await mkdir(baseline, { recursive: true });
 	const index = join(baseline, basename(dirname(t.git)) + ".index");
-	execFileSync("git", ["--git-dir", t.git, "read-tree", manifest.roots[0]!.treeId!], { env: { ...process.env, GIT_INDEX_FILE: index } });
+	execFileSync("git", [...privateGit(t.git), "read-tree", manifest.roots[0]!.treeId!], { env: { ...process.env, GIT_INDEX_FILE: index } });
 	const request = join(baseline, "native-inspect-123-12345678-1234-1234-1234-123456789abc.json");
 	const data = JSON.stringify({ schemaVersion: 1, workspaceRoot: t.workspace, paths: ["value.txt"] });
 	await writeFile(request, data);
@@ -381,12 +415,12 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("无损重打包：�
 	await fresh.assertComplete(t.cp.afterManifestId);
 	expect(await readFile(index)).toEqual(saved);
 	expect(await readFile(request, "utf8")).toBe(data);
-	expect(execFileSync("git", ["--git-dir", t.git, "cat-file", "blob", orphan], { maxBuffer: 2 * MiB })
+	expect(execFileSync("git", [...privateGit(t.git), "cat-file", "blob", orphan], { maxBuffer: 2 * MiB })
 		.equals(Buffer.concat([t.bytes, Buffer.from("独有版本")]))).toBe(true);
 	expect((await readdir(t.root)).some(n => n.startsWith(".file-history-"))).toBe(false);
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("无损重打包：物化索引绑定确认码，拒绝覆盖切换后的新写入", async ctx => {
+it("无损重打包：物化索引绑定确认码，拒绝覆盖切换后的新写入", async ctx => {
 	const t = await legacy();
 	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "0");
 	if (process.platform === "darwin" && !await gitHelper(t.root)) return ctx.skip();
@@ -395,7 +429,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("无损重打包：�
 	await index.save(t.cp, after);
 	await t.store.pin(after.manifestId, "保留完整历史");
 	const log = await readFile(t.file);
-	execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"], { input: t.bytes.subarray(40) });
+	execFileSync("git", [...privateGit(t.git), "hash-object", "-w", "--stdin"], { input: t.bytes.subarray(40) });
 	const name = basename(t.base);
 	const run = (action: Request["action"], code?: string) => migrate(t, action, code, name, true);
 	await expect(migrate(t, "preview", undefined, name)).rejects.toThrow("物化");
@@ -411,10 +445,10 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("无损重打包：�
 	expect(await readdir(t.root)).toContain(".file-history-" + code);
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：独立验包、原子切换和回滚，旧 ID 可重启撤销、重做和树导航", async () => {
+it("文件历史：独立验包、切换和回滚，旧 ID 可重启撤销、重做和树导航", async () => {
 	const t = await legacy();
 	const log = await readFile(t.file);
-	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"],
+	const orphan = execFileSync("git", [...privateGit(t.git), "hash-object", "-w", "--stdin"],
 		{ input: "既有孤立版本", encoding: "utf8" }).trim();
 	const preview = await migrate(t, "preview");
 	expect(preview.after).toBeLessThan(preview.before / 10);
@@ -426,7 +460,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：独�
 	const { code } = await migrate(t, "preview");
 	await migrate(t, "apply", code);
 	await migrate(t, "finalize", code);
-	expect(execFileSync("git", ["--git-dir", t.git, "cat-file", "blob", orphan], { encoding: "utf8" })).toBe("既有孤立版本");
+	expect(execFileSync("git", [...privateGit(t.git), "cat-file", "blob", orphan], { encoding: "utf8" })).toBe("既有孤立版本");
 	expect(await readFile(t.file)).toEqual(log);
 	expect((await readdir(t.root)).some(n => n.startsWith(".file-history-"))).toBe(false);
 	const fresh = new SnapshotStore({ storeRoot: t.root });
@@ -449,7 +483,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：独�
 	} finally { await closeHarness(h, t.dir); }
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：切换之前已撤销的检查点能在重启后重做", async () => {
+it("文件历史：切换之前已撤销的检查点能在重启后重做", async () => {
 	const t = await legacy();
 	const first = await t.open(t.file);
 	try {
@@ -470,7 +504,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：切�
 	} finally { await closeHarness(next, t.dir); }
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：拒绝新临时包，原样保留静止临时包和空抓取索引", async () => {
+it("文件历史：拒绝新临时包，原样保留静止临时包和空抓取索引", async () => {
 	const t = await legacy();
 	const tmp = join(t.objects, "pack", "tmp_pack_ABC123");
 	await writeFile(tmp, "暂存", { mode: 0o444 });
@@ -478,7 +512,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：拒�
 	const capture = join(t.base, "transactions", "capture-ABC123");
 	await mkdir(capture, { recursive: true });
 	const index = join(capture, "a".repeat(64) + ".index");
-	execFileSync("git", ["--git-dir", t.git, "read-tree", "--empty"], { env: { ...process.env, GIT_INDEX_FILE: index } });
+	execFileSync("git", [...privateGit(t.git), "read-tree", "--empty"], { env: { ...process.env, GIT_INDEX_FILE: index } });
 	const original = await readFile(index);
 	const old = Math.floor(Date.now() / 1000) - 172800;
 	for (const file of [index, tmp]) await utimes(file, old, old);
@@ -508,7 +542,7 @@ it("文件历史：固定引用、日志副本、未知文件和未完成事务�
 	expect((await t.store.loadManifest(t.cp.afterManifestId)).coverage).toBe("complete");
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：多根互不借用对象，切换后的新写入阻止回滚和删除原库", async () => {
+it("文件历史：多根互不借用对象，切换后的新写入阻止回滚和删除原库", async () => {
 	const t = await legacy(false, true);
 	const { code } = await migrate(t, "preview");
 	await migrate(t, "apply", code);
@@ -525,7 +559,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：多�
 	expect((await old.loadManifest(id)).coverage).toBe("complete");
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：未初始化的子仓库保留边界，不落入父库", async () => {
+it("文件历史：未初始化的子仓库保留边界，不落入父库", async () => {
 	const t = await legacy(false, false, true);
 	const name = basename(t.base);
 	const before = await t.store.loadManifest(t.cp.beforeManifestId);
@@ -545,7 +579,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("文件历史：未�
 	}
 });
 
-it.skipIf(!["linux", "darwin"].includes(process.platform)).for([true, "2026-01-02T03-04-05-000Z_00000000-0000-7000-8000-000000000001/forks"] as const)(
+it.for([true, "2026-01-02T03-04-05-000Z_00000000-0000-7000-8000-000000000001/forks"] as const)(
 	"文件历史：独立选择子代理或分叉中的单库，回滚和收尾不改变相邻库 %s", async child => {
 		const t = await legacy(child);
 		const name = basename(t.base);
@@ -572,7 +606,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform)).for([true, "2026-01-0
 	},
 );
 
-it.skipIf(!["linux", "darwin"].includes(process.platform))(
+it(
 	"文件历史：不同拓扑的两端完整保留，固定引用、旧提交及已中止事务与文件版本共存", async () => {
 		const t = await legacy();
 		const name = basename(t.base);
@@ -644,7 +678,7 @@ it("历史增量：未绑定快照也须有两端和现场证据；原 ID 支持
 	await writeFile(join(t.workspace, "独有.txt"), "仅未绑定快照存在");
 	const other = await t.store.capture(topology);
 	await unlink(join(t.workspace, "独有.txt"));
-	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"],
+	const orphan = execFileSync("git", [...privateGit(t.git), "hash-object", "-w", "--stdin"],
 		{ input: "原有孤立对象", encoding: "utf8" }).trim();
 	const prior = await measureStorage(t.root);
 	const code = await approval(t);
@@ -711,14 +745,14 @@ it("历史增量：未绑定清单不能互相作证，多根库不进入单根�
 
 it("历史增量：与既有孤立对象共包的候选不能捎带回收", async () => {
 	const t = await legacy();
-	const orphan = execFileSync("git", ["--git-dir", t.git, "hash-object", "-w", "--stdin"],
+	const orphan = execFileSync("git", [...privateGit(t.git), "hash-object", "-w", "--stdin"],
 		{ input: "既有孤立对象", encoding: "utf8" }).trim();
 	await t.pack([t.id, orphan]);
 	const report = await delta(t);
 	expect(report).toContain("混合包保留 1.0 MiB");
 	expect(report).not.toContain("--confirm");
 	expect(await delta(t, "0000000000000000")).toContain("未执行迁移");
-	expect(execFileSync("git", ["--git-dir", t.git, "cat-file", "blob", orphan], { encoding: "utf8" })).toBe("既有孤立对象");
+	expect(execFileSync("git", [...privateGit(t.git), "cat-file", "blob", orphan], { encoding: "utf8" })).toBe("既有孤立对象");
 	await t.store.assertComplete(t.cp.beforeManifestId);
 });
 

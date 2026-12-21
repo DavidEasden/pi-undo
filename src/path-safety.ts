@@ -1,6 +1,8 @@
 import { lstat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { windowsAlias } from "./platform-fs.ts";
+
 export type PathSafetyErrorCode = "unsafe_path" | "symlink_escape";
 
 export class PathSafetyError extends Error {
@@ -140,7 +142,8 @@ function assertRelativeCandidate(candidate: string): void {
 	if (candidate === ".") {
 		return;
 	}
-	if (candidate.split("/").some((part) => part.length === 0 || part === "." || part === "..")) {
+	if (candidate.split("/").some((part) => part.length === 0 || part === "." || part === ".." ||
+		(process.platform === "win32" && windowsAlias(part)))) {
 		fail("unsafe_path", "candidate 包含不安全路径组件");
 	}
 }

@@ -1,4 +1,5 @@
-import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { renamePrivate as rename } from "./platform-fs.ts";
 import { dirname, join } from "node:path";
 
 import { fsyncDirectory, fsyncFile, writeBytesExclusive, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";

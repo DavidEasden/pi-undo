@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { link, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
-import type { FileHandle } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, open, readFile, rm, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 import { canonicalJson } from "./encoding.ts";
+import { renamePrivate as rename, retrySharing } from "./platform-fs.ts";
 
 export type AtomicFileErrorCode = "content_mismatch" | "invalid_mode";
 
@@ -85,8 +85,33 @@ export async function writeContentAddressed(
 }
 
 export async function fsyncFile(file: string): Promise<void> {
-	const handle = await open(file, "r");
+	// Windows 的 FlushFileBuffers 要求写权限。r+ 不创建也不截断；拒绝访问不能当作刷盘成功。
+	const handle = process.platform === "win32" ? await retrySharing(() => open(file, "r+")) : await open(file, "r");
 	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+/** 仅用于未发布、由当前事务独占的 Git 副本。Windows 复制会继承只读属性，
+ * 只在取得写句柄前临时解除该属性，恢复后再刷盘。不得用于用户文件或原库。 */
+export async function fsyncStagedGitFile(file: string): Promise<void> {
+	if (process.platform !== "win32") return fsyncFile(file);
+	const before = await lstat(file, { bigint: true });
+	if (!before.isFile() || !before.ino || before.nlink !== 1n) throw new Error("暂存文件身份无效");
+	if (before.mode & 0o200n) return fsyncFile(file);
+	const mode = Number(before.mode & 0o777n);
+	await chmod(file, mode | 0o200);
+	const handle = await retrySharing(() => open(file, "r+")).catch(async error => {
+		const live = await lstat(file, { bigint: true });
+		if (live.dev === before.dev && live.ino === before.ino && live.nlink === 1n) await chmod(file, mode);
+		throw error;
+	});
+	try {
+		const current = await handle.stat({ bigint: true });
+		if (current.dev !== before.dev || current.ino !== before.ino || current.nlink !== 1n) throw new Error("暂存文件已变化");
+		await handle.chmod(mode);
 		await handle.sync();
 	} finally {
 		await handle.close();
@@ -105,7 +130,7 @@ export function isToleratedDirFsyncError(error: unknown): boolean {
 
 export async function fsyncDirectory(directory: string): Promise<void> {
 	if (process.platform === "win32") {
-		// Windows 对目录句柄调用 fsync 必然返回 EPERM；rename 的持久性由文件系统自身保证。
+		// Node 在 Windows 上不能刷目录。仍强制刷文件，目录项中断由日志与实物共同核验。
 		return;
 	}
 	const handle = await open(directory, "r");

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { fsyncDirectory, stageJsonReplacement, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
@@ -8,6 +8,7 @@ import { follows, pairSlots, splitAppends, type BashLaunch, type BashProof, type
 import { FileVersions } from "./file-versions.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { operationHasUnconfirmedExit } from "./operation-context.ts";
+import { logicalPath, renamePrivate as rename, unlinkPrivate as unlink, windowsAlias } from "./platform-fs.ts";
 import { assertNoSymlinkEscape, assertNoSymlinkParents, pathSetsOverlap, relativeSafePath, sortedPathOverlaps } from "./path-safety.ts";
 import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 import { DEFAULT_TOOL_WAIT_MS, WorkspaceLock, WorkspaceLockError, workspaceLockPath, type WorkspaceLockLease, type WorkspaceLockWait } from "./workspace-lock.ts";
@@ -468,11 +469,11 @@ export class WorkspaceOwnership {
 		try {
 			await this.checkIdentity();
 			if (checkout !== this.workspace && (dirname(checkout) !== dirname(this.workspace) || await realpath(checkout) !== checkout)) return;
-			const local = paths.map((p) => isAbsolute(p) && resolve(p) === p &&
-				!/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(p) ? relative(checkout, p).split(sep).join("/") : p);
+			const local = paths.map((p) => isAbsolute(p) && logicalPath(resolve(p)) === logicalPath(p) &&
+				!/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(p) ? logicalPath(relative(checkout, p)) : logicalPath(p));
 			// 特殊空格、别名和非常规路径都退回独立观察租约。
 			if (local.some((p) => p === "." || !/^[\p{L}\p{N}\p{M}_./ -]+$/u.test(p) ||
-				p.split("/").some((part) => part.toLowerCase() === ".git" || (process.platform === "win32" && /[. ]$/.test(part))))) return;
+				p.split("/").some((part) => part.toLowerCase() === ".git" || (process.platform === "win32" && windowsAlias(part))))) return;
 			await assertNoSymlinkParents(checkout, local);
 			for (const path of local) {
 				const file = await lstat(join(checkout, path)).catch((error) => {

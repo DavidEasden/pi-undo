@@ -2,6 +2,12 @@ import { statfs } from "node:fs/promises";
 
 import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { checkOperation, OperationError, operationProcessOptions, rethrowOperationFailure } from "./operation-context.ts";
+import { isApfs } from "./platform-fs.ts";
+
+/** 旧 Windows 助手虽报告 restore-v1，但安装后不能核验硬链接身份，必须在写入前走逐项日志。 */
+export function allowsNativeRestore(platform = process.platform): boolean {
+	return platform !== "win32" && process.env.PI_UNDO_DISABLE_NATIVE !== "1";
+}
 
 const LINUX_FUSE_SUPER_MAGIC = 0x65735546;
 
@@ -19,7 +25,7 @@ export async function allowsNativeMountFastPaths(directory: string): Promise<boo
 export async function allowsNativeLeafCache(directory: string): Promise<boolean> {
 	try {
 		const { type } = await statfs(directory);
-		return (process.platform === "darwin" && type === 0x1a) ||
+		return isApfs(type) ||
 			(process.platform === "linux" && type === 0xef53);
 	} catch {
 		return false;

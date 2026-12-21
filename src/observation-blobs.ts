@@ -1,11 +1,11 @@
-import { constants } from "node:fs";
-import { copyFile, link, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { fsyncDirectory, fsyncFile } from "./atomic-fs.ts";
+import { fsyncDirectory, fsyncStagedGitFile } from "./atomic-fs.ts";
 import { checkPack, loosePath, packBase, packIndex, type RunGit } from "./git-object-analysis.ts";
 import { isolatedGit } from "./git-repack.ts";
 import { checkOperation, operationHasUnconfirmedExit } from "./operation-context.ts";
+import { copyPrivateFile } from "./platform-fs.ts";
 import { checkDirectory, regularFile } from "./storage-maintenance.ts";
 
 /** 两侧均为私有库。在目标库外组装，只复制所需对象，不引入 Git alternates 或跨库硬链接。 */
@@ -32,8 +32,8 @@ export async function transferBlobs(from: string, to: string, ids: string[]) {
 				dirs.add(dir);
 			}
 			const tmp = join(stage, id);
-			await copyFile(src, tmp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-			await fsyncFile(tmp);
+			await copyPrivateFile(src, tmp);
+			await fsyncStagedGitFile(tmp);
 			await link(tmp, file);
 		}
 		if (packed.length) {
@@ -47,7 +47,7 @@ export async function transferBlobs(from: string, to: string, ids: string[]) {
 			await checkPack(tmp, hash, packed.length);
 			await checkDirectory(dirname(base));
 			for (const suffix of [".pack", ".idx"]) {
-				await fsyncFile(tmp + suffix);
+				await fsyncStagedGitFile(tmp + suffix);
 				await link(tmp + suffix, base + suffix);
 			}
 			dirs.add(dirname(base));
