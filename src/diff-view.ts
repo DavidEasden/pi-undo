@@ -45,12 +45,14 @@ interface ChangedFile {
 /** 文件列表只需要树元数据。普通文件正文留到选择文件或生成摘要时读取。 */
 export async function prepareCheckpointDiff(source: DiffSource, request: CheckpointDiffRequest) {
 	const paths = new Set(request.changedPaths);
-	const [before, after] = await Promise.all([request.beforeManifestId, request.afterManifestId].map(async (id) =>
-		readLeafEntries(source, await source.loadManifest(id), paths)));
+	const [before, after] = await Promise.all([request.beforeManifestId, request.afterManifestId].map(async (id) => {
+		const manifest = await source.loadManifest(id);
+		return { leaves: await readLeafEntries(source, manifest, paths), deferred: source instanceof SnapshotStore && source.isDeferred(manifest) };
+	}));
 	const files: ChangedFile[] = [];
 	for (const path of request.changedPaths) {
-		const left = before.get(path);
-		const right = after.get(path);
+		const left = before.leaves.get(path);
+		const right = after.leaves.get(path);
 		if (left === undefined && right === undefined) continue;
 		const status = left === undefined ? "added" : right === undefined ? "deleted" : "modified";
 		files.push({ path, status, before: left, after: right });
@@ -58,8 +60,8 @@ export async function prepareCheckpointDiff(source: DiffSource, request: Checkpo
 
 	const loadBatch = async (batch: readonly ChangedFile[], includeBody: boolean): Promise<FileDiff[]> => {
 		const [oldTexts, newTexts] = await Promise.all([
-			readTexts(source, request.beforeManifestId, batch.map((file) => file.before)),
-			readTexts(source, request.afterManifestId, batch.map((file) => file.after)),
+			before.deferred ? batch.map(() => null) : readTexts(source, request.beforeManifestId, batch.map((file) => file.before)),
+			after.deferred ? batch.map(() => null) : readTexts(source, request.afterManifestId, batch.map((file) => file.after)),
 		]);
 		return batch.map(({ path, status, before, after }, i) => {
 			const oldText = oldTexts[i];

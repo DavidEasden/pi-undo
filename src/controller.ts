@@ -54,6 +54,7 @@ export interface ControllerDependencies {
 	readonly persistToolSnapshots?: (before: SnapshotManifest, after: SnapshotManifest, paths: readonly string[],
 		review: readonly ManualFile[], run: RunWrites) => Promise<{ before: SnapshotManifest; after: SnapshotManifest }>;
 	readonly isObservation?: (id: ManifestId) => Promise<boolean>;
+	readonly isDeferred?: (manifest: SnapshotManifest) => boolean;
 	readonly discardObservations?: () => Promise<void>;
 	readonly requiresToolProof?: () => boolean;
 	readonly getPhysicalLeafId?: () => string | null;
@@ -1506,16 +1507,21 @@ export class UndoControllerImpl implements UndoController {
 			let writeVersions = checkpoint.writeVersions?.map((v) => action === "undo" ? { path: v.path, before: v.after, after: v.before } : v);
 			let preview: Awaited<ReturnType<NonNullable<ControllerDependencies["previewRestore"]>>>;
 			let prepared: { target: SnapshotManifest; plan: RestorePlan } | undefined;
+			let deferred = false;
 			if (!forcePendingCapture && checkpoint.changedPaths.length && this.dependencies.requiresToolProof?.() && this.dependencies.acquireCommandLock) {
 				try {
 					const [source, target] = await profile.measure("load", () => allCompleted([
 						this.dependencies.loadManifest(referenceManifestId), this.dependencies.loadManifest(restoreTargetManifestId),
 					] as const));
-					const plan = await profile.measure("plan", () => this.dependencies.planRestore(source, target, checkpoint.changedPaths));
-					prepared = { target, plan };
-					if (writeVersions?.length && checkpoint.writeScope === "tool-files-v1" && !isCheckpointAfterPending(checkpoint)) {
-						try { preview = await this.dependencies.previewRestore?.(source, target, plan, writeVersions, action); }
-						catch (error) { rethrowOperationFailure(error); }
+					// 延迟创建记录尚无正文。只能在命令锁内核对现场并持久化回滚端后规划。
+					deferred = this.dependencies.isDeferred?.(source) === true;
+					if (!deferred) {
+						const plan = await profile.measure("plan", () => this.dependencies.planRestore(source, target, checkpoint.changedPaths));
+						prepared = { target, plan };
+						if (writeVersions?.length && checkpoint.writeScope === "tool-files-v1" && !isCheckpointAfterPending(checkpoint)) {
+							try { preview = await this.dependencies.previewRestore?.(source, target, plan, writeVersions, action); }
+							catch (error) { rethrowOperationFailure(error); }
+						}
 					}
 				} catch (error) {
 					if (operationFailure(error) !== undefined || isUnconfirmedExit(error)) throw error;
@@ -1544,7 +1550,7 @@ export class UndoControllerImpl implements UndoController {
 			}
 			let fragment: Awaited<ReturnType<NonNullable<ControllerDependencies["fragmentRestore"]>>>;
 			const resolveFragments = (conflicts: readonly string[]) => {
-				if (!writeVersions?.length || checkpoint.writeScope !== "tool-files-v1" || isCheckpointAfterPending(checkpoint)) return;
+				if (deferred || !writeVersions?.length || checkpoint.writeScope !== "tool-files-v1" || isCheckpointAfterPending(checkpoint)) return;
 				return this.dependencies.fragmentRestore?.(writeVersions, referenceManifestId, restoreTargetManifestId, conflicts, action, partial);
 			};
 			const conflict = (error: WriteConflict) => done({ code: "write_conflict", changedFiles: 0,

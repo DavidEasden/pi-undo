@@ -111,6 +111,8 @@ export async function measureFileHistory(directory: string, inspect?: (archive: 
 	const scratch = await mkdtemp(join(temp, "pi-undo-file-history-"));
 	try {
 		const git = await isolatedGit(scratch, 1024);
+		const replayed = join(scratch, "replayed");
+		await mkdir(replayed);
 		const rows: RecordEntry[] = [];
 		const blobs = new Map<string, { objects: string; size: number }>();
 		const skipped: Record<string, number> = {}, archiveOnly: Record<string, number> = {};
@@ -121,7 +123,12 @@ export async function measureFileHistory(directory: string, inspect?: (archive: 
 			const owner = join(dirname(file), ".pi-undo");
 			if (!source || current !== owner) {
 				current = owner;
-				source = new HistorySource(owner, git);
+				source = new HistorySource(owner, git, async (id, read) => {
+					const known = blobs.get(id);
+					if (known) return known.objects;
+					if (await git.writeBlob(replayed, await read()) !== id) throw new Error("操作重放后的文件版本不一致");
+					return replayed;
+				});
 			}
 			for await (const item of checkpoints(file)) {
 				total++;
@@ -156,6 +163,7 @@ export async function measureFileHistory(directory: string, inspect?: (archive: 
 		const index = Buffer.from(JSON.stringify({ schemaVersion: 1, checkpoints: rows }));
 		await writeFile(join(scratch, "changes.json.gz"), gzipSync(index), { flag: "wx", mode: 0o600 });
 		const raw = await pack(scratch, git, blobs);
+		await rm(replayed, { recursive: true });
 		const versions = await checkArchive(scratch, git, index);
 		const output = inventory(scratch);
 		await inspect?.(scratch);

@@ -6,6 +6,7 @@ import { gzip, gunzip } from "node:zlib";
 import { fsyncDirectory, stageJsonReplacement, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum, parseInspectionProof } from "./encoding.ts";
 import { decodeFileVersions, FILE_VERSIONS } from "./file-history-index.ts";
+import { decodeOperations, OPERATIONS } from "./operation-history.ts";
 import type { ManifestId, SnapshotManifest } from "./model.ts";
 import { checkOperation, reportOperationProgress } from "./operation-context.ts";
 import { checkDirectory, regularFile, recheckFile } from "./storage-maintenance.ts";
@@ -98,6 +99,7 @@ export class InspectionProofCache {
 
 export async function decodeManifest(directory: string, bytes: Buffer, cache?: InspectionProofCache) {
 	const value = JSON.parse(bytes.toString("utf8"));
+	if (value?.format === OPERATIONS) return decodeOperations(value);
 	if (value?.format === FILE_VERSIONS) return decodeFileVersions(value);
 	if (value?.format !== FORMAT) return { value, stamps: undefined };
 	const manifest = value.manifest;
@@ -170,7 +172,7 @@ export async function compactManifest(path: string,
 	const original = await readFile(path);
 	if (verified && checksum(original) !== validate.verifiedDigest) throw new Error("核验后清单已变化");
 	const value = JSON.parse(original.toString("utf8"));
-	if (value?.format === FORMAT || value?.format === SLIM || value?.format === FILE_VERSIONS) return;
+	if (value?.format === FORMAT || value?.format === SLIM || value?.format === FILE_VERSIONS || value?.format === OPERATIONS) return;
 	const manifest = verified ? value as SnapshotManifest : validate(value);
 	if (!manifest) return;
 	const encoded = await encodeManifest(directory, manifest, preview);

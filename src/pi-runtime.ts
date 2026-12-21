@@ -169,7 +169,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const useFileScope = () => backend === "git" && proofEnabled && process.env.PI_UNDO_FULL_CAPTURE !== "1";
 	const temporary = (topology: RootTopology) => useFileScope() &&
 		topology.roots.every(root => root.state !== "broken");
-	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing = false) => {
+	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing: boolean | "backup" = false) => {
 		await ownership.checkIdentity();
 		const actual = await discovery.discover(context.cwd);
 		const topology = rememberTopology(useFileScope() && (observing || scopePaths?.length)
@@ -183,7 +183,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			// post-capture topology 校验在锁内是冗余的，跳过以节省一次全量目录扫描。
 			skipPostTopologyCheck: true,
 		};
-		const manifest = observing && temporary(topology) ? await store.observe(topology, scopePaths, captureOptions)
+		const manifest = observing && (observing === "backup" || temporary(topology)) ? await store.observe(topology, scopePaths, captureOptions)
 			: await store.capture(topology, scopePaths, captureOptions);
 		toolTopologies.set(manifest, topology);
 		return manifest;
@@ -645,6 +645,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return settled;
 		},
 		isObservation: id => store.isObservation(id),
+		isDeferred: manifest => store.isDeferred(manifest),
 		discardObservations: () => store.discardObservations(),
 		persistToolSnapshots: async (before, after, changed, review, run) => {
 			const scope = [...new Set([...changed, ...review.map(f => f.path)])].sort();
@@ -652,8 +653,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				const empty = await captureSessionOnly();
 				return { before: empty, after: empty };
 			}
-			const left = await store.persistObservation(before, scope);
-			const right = before.manifestId === after.manifestId ? left : await store.persistObservation(after, scope);
+			const reuse = controller?.listCheckpoints().at(-1)?.afterManifestId;
+			const left = await store.persistObservation(before, scope, { reuse });
+			const allowDeferred = !run.failure && !review.length && changed.length === 1 && !run.unverified?.size &&
+				run.files.get(changed[0]!)?.before === null;
+			const right = before.manifestId === after.manifestId ? left : await store.persistObservation(after, scope, { base: left, allowDeferred });
 			const files = run.failure ? run.handoffs : run.files;
 			for (const path of changed) {
 				const change = files?.get(path), edge = run.versions.get(path);
@@ -844,6 +848,20 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				store.loadManifest(referenceManifestId, { immutable: true }),
 				store.loadManifest(targetManifestId, { immutable: true }),
 			]);
+			if (store.isDeferred(reference)) {
+				// 禁止用预制包绕过首次备份。锁内先核对现场，再抓取独立回滚端；写 WAL 前重验两份清单。
+				if (scopePaths.length !== 1 || reference.scopePaths?.[0] !== scopePaths[0] ||
+					!await restore.canReuseManifestSource(reference, target, scopePaths)) throw new WriteConflict(scopePaths);
+				try {
+					const live = await capture(scopePaths, undefined, "backup");
+					if (live.topologyFingerprint !== reference.topologyFingerprint ||
+						(await restore.manifestConflicts(reference, live, scopePaths)).length) throw new WriteConflict(scopePaths);
+					// 与普通基线共用逐文件刷盘流程，不能把临时观察 ID 写入事务。
+					const durable = await store.persistObservation(live, [...scopePaths]);
+					await store.assertComplete(reference.manifestId, scopePaths);
+					return durable;
+				} finally { await store.discardObservations(); }
+			}
 			if (await restore.canReuseDurableSource(reference, target, scopePaths)) return reference;
 			// durable pack 可能仍在后台预制；若当前 scope 已经与 reference manifest 一致，
 			// 不必为 rollback 再做一次全量目录扫描。apply 仍会在 mutation 前复核 topology。
@@ -872,6 +890,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return scope === undefined ? plan : restore.plan(current, target, scope);
 		},
 		prepareDurableRestore: async (current, target, scopePaths) => {
+			// 操作日志不在后台预制两份完整正文；事务仍沿用原有 WAL 和回滚保护。
+			if (store.isOperation(current) || store.isOperation(target)) return;
 			// 首次撤销后不要让可选的 redo 预制与尚未 COMMITTED 的事务争用磁盘。
 			await waitForFinalization();
 			checkOperation();

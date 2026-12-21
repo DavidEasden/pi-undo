@@ -52,7 +52,9 @@ export async function overlayVersions(store: SnapshotStore, topology: RootTopolo
 			if (current && current.entry.kind !== "file" || old && old.entry.kind !== "file") throw new WriteConflict([path]);
 			if (!old) { images.set(path, null); continue; }
 			if (!old.entry.blobId) throw new Error("缺少原始文件对象");
-			images.set(path, { mode: old.entry.mode, size: old.entry.size, blobId: old.entry.blobId });
+			images.set(path, store.needsReplay(source, path)
+				? { mode: old.entry.mode, bytes: Buffer.from(await store.readBlob(id, old.rootPath, old.entry.blobId, old.entry.relativePath)) }
+				: { mode: old.entry.mode, size: old.entry.size, blobId: old.entry.blobId });
 		}
 	}
 	return images.size ? store.patchFileImages(topology, base, images) : base;

@@ -477,7 +477,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			["--all --delta", "delta-all"], ["--all --orphaned", "orphaned-all"], ["--all --slim", "slim-all"], ["--all --repack", "repack-all"], ["--all --deep --optimize", "deep-all"],
 		]);
 		pi.registerCommand("undo-compact", {
-			description: "预演旧会话压缩，确认后按文件迁移或无损重打包",
+			description: "预演旧会话压缩，确认后迁移为操作日志或无损重打包",
 			handler: async (args, context) => {
 				const argsList = args.trim().split(/\s+/).filter(Boolean);
 				if (argsList.includes("--usage")) {

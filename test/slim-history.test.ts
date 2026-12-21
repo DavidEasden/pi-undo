@@ -16,6 +16,7 @@ import { maintainSessions } from "../src/global-history-dedup.ts";
 import { JournalStore } from "../src/journal.ts";
 import { gitHelper } from "../src/native-git-delta.ts";
 import { projectTree, treeObjectClosure } from "../src/path-snapshot.ts";
+import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SlimReferences } from "../src/slim-references.ts";
 import { SlimRoot } from "../src/slim-root.ts";
@@ -122,7 +123,7 @@ async function migrate(t: Awaited<ReturnType<typeof legacy>>, action: Request["a
 	return result;
 }
 
-async function compactCaller(t: Awaited<ReturnType<typeof legacy>>) {
+async function compactCaller(t: { sessions: string; workspace: string }) {
 	const agentDir = dirname(t.sessions), workspace = join(dirname(t.workspace), "caller");
 	vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
 	vi.stubEnv("TMPDIR", agentDir);
@@ -155,6 +156,7 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：跨�
 		} finally { await closeHarness(active, t.dir); }
 		const preview = await caller.run();
 		expect(preview, preview).toContain("逐文件迁移 1 库");
+		expect(preview).toContain("操作日志 1 份");
 		expect(preview).toContain("parent/child/run-0");
 		expect(preview).toMatch(/\/undo-compact --confirm [a-f0-9]{24}$/);
 		expect(await caller.run("--dry-run")).toBe(preview);
@@ -174,6 +176,12 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：跨�
 			expect(m.scopePaths).toEqual(["value.txt"]);
 			expect(m.slimSourceId).toBe(id);
 			await fresh.assertComplete(id);
+			if (id === t.cp.afterManifestId) {
+				const file = join(t.base, "manifests", m.manifestId + ".json");
+				const log = JSON.parse(await readFile(file, "utf8"));
+				expect(log).toMatchObject({ format: "pi-undo:operations-v1", steps: [{ kind: "replace", path: "value.txt" }] });
+				expect(() => execFileSync("git", ["--git-dir", t.git, "cat-file", "-e", log.steps[0].after.objectId], { stdio: "pipe" })).toThrow();
+			}
 		}
 		expect(await caller.run()).not.toContain("--confirm");
 	} finally { await caller.close(); }
@@ -187,6 +195,86 @@ it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：跨�
 		expect(await readValue(t.workspace)).toBe("修改");
 		expect(await readFile(t.extra)).toEqual(t.bytes);
 	} finally { await closeHarness(h, t.dir); }
+});
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：旧逐文件版本的连续修改跨轮共享基线，不再保存中间正文", async () => {
+	// 不创建单独固定快照的恢复缓存，模拟没有额外引用的旧版本表。
+	const prep = vi.spyOn(RestoreEngine.prototype, "prepareDurableRestore").mockResolvedValue(undefined);
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+	vi.stubEnv("PI_UNDO_FULL_CAPTURE", "0");
+	const { workspace, agentDir } = await createTempRoot();
+	const sessions = join(agentDir, "sessions"), dir = join(sessions, "--project--");
+	await mkdir(dir, { recursive: true });
+	// 只发布两端的版本表，模拟旧版写入。避免超长 SDK 参数，使用较小的非重复文本。
+	const persist = SnapshotStore.prototype.persistObservation;
+	const old = vi.spyOn(SnapshotStore.prototype, "persistObservation").mockImplementation(function (this: SnapshotStore, m, paths) {
+		return persist.call(this, m, paths);
+	});
+	const original = randomBytes(4096).toString("hex");
+	await writeFile(join(workspace, "value.txt"), original);
+	const h = await createHarness({ workspace, agentDir, tools: ["write"], sessionManager: SessionManager.create(workspace, dir) });
+	const middle = original + "追加", last = middle + "第二次";
+	try {
+		for (const content of [middle, last]) {
+			h.faux.setResponses([fauxAssistantMessage(fauxToolCall("write", { path: "value.txt", content }), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+			await h.session.prompt("写入");
+		}
+		const [a, b] = h.runtime().controller.listCheckpoints();
+		expect(a!.afterManifestId).not.toBe(b!.beforeManifestId);
+	} finally { await closeHarness(h, dir); old.mockRestore(); prep.mockRestore(); }
+	const caller = await compactCaller({ workspace, sessions });
+	try {
+		const preview = await caller.run();
+		expect(preview, preview).toContain("操作日志 3 份");
+		expect(await caller.run(preview.match(/--confirm .+$/)![0])).toContain("已完成 1/1 库");
+		expect(await caller.run()).not.toContain("--confirm");
+	} finally { await caller.close(); }
+	const stores = join(dir, ".pi-undo", "stores"), roots = join(stores, (await readdir(stores))[0]!, "roots");
+	const git = join(roots, (await readdir(roots))[0]!, "git");
+	const objects = execFileSync("git", ["--git-dir", git, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype)"], { encoding: "utf8" });
+	expect(objects.split("\n").filter(t => t === "blob")).toHaveLength(1);
+	const again = await createHarness({ workspace, agentDir, sessionManager: SessionManager.open(h.session.sessionFile!) });
+	try {
+		for (const [command, expected] of [["/undo", middle], ["/undo", original], ["/redo", middle], ["/redo", last]]) {
+			await again.session.prompt(command!);
+			expect(await readValue(workspace)).toBe(expected);
+		}
+	} finally { await closeHarness(again, dir); }
+});
+
+it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：同库旧快照可迁移，已有操作、实体基线和新增正文原样保留", async () => {
+	const t = await legacy(), h = await t.open(t.file);
+	const write = async (path: string, content: string) => {
+		h.faux.setResponses([fauxAssistantMessage(fauxToolCall("write", { path, content }), { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+		await h.session.prompt("写入");
+		return h.runtime().controller.listCheckpoints().at(-1)!;
+	};
+	const logs = new Map<string, Buffer>();
+	try {
+		for (const cp of [await write("new.txt", "初始内容"), await write("new.txt", "初始内容追加")]) {
+			const path = join(t.base, "manifests", cp.afterManifestId + ".json"), bytes = await readFile(path);
+			expect(JSON.parse(bytes.toString()).format).toBe("pi-undo:operations-v1");
+			logs.set(path, bytes);
+		}
+	} finally { await closeHarness(h, t.dir); }
+	const caller = await compactCaller(t);
+	try {
+		const preview = await caller.run();
+		expect(preview, preview).toContain("操作日志 1 份");
+		expect(await caller.run(preview.match(/--confirm .+$/)![0])).toContain("已完成 1/1 库");
+		for (const [path, bytes] of logs) expect(await readFile(path)).toEqual(bytes);
+	} finally { await caller.close(); }
+	const again = await t.open(t.file), path = join(t.workspace, "new.txt");
+	try {
+		await again.session.prompt("/undo-compact --gc");
+		expect(again.notices.at(-1)?.text).toContain("已清理");
+		await again.session.prompt("/undo"); expect(await readFile(path, "utf8")).toBe("初始内容");
+		await again.session.prompt("/undo"); await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+		await again.session.prompt("/undo"); expect(await readValue(t.workspace)).toBe("before\n");
+		for (let i = 0; i < 3; i++) await again.session.prompt("/redo");
+		expect(await readFile(path, "utf8")).toBe("初始内容追加");
+		expect(await readValue(t.workspace)).toBe("修改");
+	} finally { await closeHarness(again, t.dir); }
 });
 
 it.skipIf(!["linux", "darwin"].includes(process.platform))("统一压缩：交换后复核失败时保留原库与单库回执，可用离线工具回滚", async () => {

@@ -74,5 +74,5 @@ export function decodeFileVersions(value: { metadata: SnapshotManifest; versions
 		}
 		index.set(root, entries);
 	}
-	return { value: manifest, index, stamps: undefined };
+	return { value: manifest, index, stamps: undefined, operations: undefined };
 }

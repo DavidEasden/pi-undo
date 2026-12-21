@@ -81,7 +81,7 @@ export async function compactSessions(sessionsRoot: string, registry: string, or
 			}
 			saved += result.before - result.after;
 			if (lossless) packed++; else migrated++;
-			lines.push(`${label(project, store)} · ${lossless ? "无损重打包" : "逐文件迁移"} · ${bytes(result.before)} → ${bytes(result.after)}`);
+			lines.push(`${label(project, store)} · ${lossless ? "无损重打包" : "逐文件迁移"}${result.operations ? `（操作日志 ${result.operations} 份）` : ""} · ${bytes(result.before)} → ${bytes(result.after)}`);
 		}
 		const count = migrated + packed;
 		const summary = `旧会话压缩${apply ? `已完成 ${count}/${candidates.length} 库` : "预演"} · 逐文件迁移 ${migrated} 库 · 无损重打包 ${packed} 库 · ${apply ? "" : "预计"}逻辑减少 ${bytes(saved)}`;

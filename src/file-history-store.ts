@@ -98,6 +98,7 @@ export async function verifyHistory(directory: string, plan: FilePlan, git: RunG
 		const objects = join(directory, "roots", key, "git", "objects");
 		const closures = new Map<string, string>();
 		for (const m of plan.targets.values()) for (const r of m.roots) {
+			if (plan.operations.has(m.manifestId) || plan.inherited.has(m.manifestId)) continue;
 			if (r.treeId && rootStoreId(r) === key) closures.set(r.treeId, r.objectClosure);
 		}
 		const { sources, info } = await inventory(objects, new Set(closures.keys()), git, 1024, (tree, entries) => {
@@ -132,6 +133,9 @@ export async function verifyHistory(directory: string, plan: FilePlan, git: RunG
 		if (!bytes.equals(await readFile(join(files, id + ".json")))) throw new Error("文件版本表已变化");
 	}
 	for (const [id, target] of plan.targets) {
-		if ((await store.loadManifest(id)).manifestId !== target.manifestId) throw new Error("历史 ID 回读失败");
+		const manifest = await store.loadManifest(id);
+		if (manifest.manifestId !== target.manifestId) throw new Error("历史 ID 回读失败");
+		// 已有延迟创建可能还没有正文，只核验基线关系；已存在的实体对象在上面逐个验包。
+		if (store.isOperation(manifest)) await store.assertComplete(id, store.isDeferred(manifest) ? [] : undefined);
 	}
 }

@@ -74,7 +74,8 @@ export class HistorySource extends SnapshotStore {
 	private cachedLeaves = 0;
 	private readonly afterIndex: AfterManifestIndex;
 
-	constructor(root: string, private readonly run: RunGit) {
+	constructor(root: string, private readonly run: RunGit,
+		private readonly exportVersion?: (id: string, read: () => Promise<Uint8Array>) => Promise<string>) {
 		super({ storeRoot: root });
 		this.afterIndex = new AfterManifestIndex(root, this);
 	}
@@ -131,7 +132,9 @@ export class HistorySource extends SnapshotStore {
 		}
 		for (const [root, group] of groups) {
 			const [objects] = await this.objectDirectories(this.storeDirectory(manifest), [rootStoreId(root)]);
-			const tree = await this.tree(objects, root);
+			const indexed = this.operationEntries(manifest, root);
+			const tree = indexed ? { paths: [...indexed.keys()], leaves: new Map([...indexed].map(([path, e]) =>
+				[path, { id: e.objectId, mode: e.mode, size: e.size }])) } : await this.tree(objects, root);
 			const directories = new Set<string>();
 			const prefix = root.relativeRoot === "." ? "" : root.relativeRoot + "/";
 			for (const path of group) {
@@ -144,7 +147,14 @@ export class HistorySource extends SnapshotStore {
 				if (leaf) {
 					if (ignoredChild || nested) throw new Unresolved("boundary");
 					result.set(path, leaf);
-					sources.set(leaf.id, objects);
+					// 采样需要可独立打包的实体；迁移只比对版本和路径，不把逻辑版本写回原库。
+					if (this.exportVersion && this.isDeferred(manifest) &&
+						await this.run(objects, ["cat-file", "--batch-check"], leaf.id + "\n") === leaf.id + " missing\n") {
+						throw new Unresolved("deferred");
+					}
+					sources.set(leaf.id, this.exportVersion && this.needsReplay(manifest, path)
+						? await this.exportVersion(leaf.id, () => this.readBlob(manifest.manifestId, root.relativeRoot, leaf.id, local))
+						: objects);
 				} else if (ignoredChild || nested || sortedStartsWith(tree.paths, local + "/")) {
 					// 有受保护后代的目录只用于留存可见版本，不能据此删除整棵子树。
 					protectedDirectory ||= ignoredChild;

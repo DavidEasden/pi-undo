@@ -30,7 +30,7 @@ export function validateMemory(memory: number) {
 }
 
 // 独立的空裸库只借用对象目录。既不信任源库 config（含 include、替换引用），也不读调用窗口的仓库。
-export async function isolatedGit(scratch: string, memory: number): Promise<RunGit> {
+export async function isolatedGit(scratch: string, memory: number) {
 	await mkdir(join(scratch, "refs"));
 	await mkdir(join(scratch, "objects"));
 	await writeFile(join(scratch, "HEAD"), "ref: refs/heads/empty\n", { flag: "wx" });
@@ -41,7 +41,7 @@ export async function isolatedGit(scratch: string, memory: number): Promise<RunG
 		"core.bigFileThreshold=32m", "pack.threads=1", "pack.deltaCacheSize=8m", "pack.writeReverseIndex=false",
 		"pack.windowMemory=" + Math.min(Math.floor(memory / 8), 64) + "m",
 	].flatMap((v) => ["-c", v]);
-	return async (objects, args, stdin) => {
+	const run = async (objects: string, args: string[], stdin?: string | Uint8Array) => {
 		checkOperation();
 		const result = await runner.run([...opts, "--no-replace-objects", ...args], {
 			env: { ...clean, GIT_DIR: scratch, GIT_OBJECT_DIRECTORY: objects, GIT_CONFIG_NOSYSTEM: "1",
@@ -51,8 +51,13 @@ export async function isolatedGit(scratch: string, memory: number): Promise<RunG
 		});
 		if (result.killed) throw new OperationError(result.timedOut ? "operation_timeout" : "operation_cancelled", "Git 重打包已停止");
 		if (result.stderr.trim()) throw new Error("Git 对象读取有警告，保留原始对象");
-		return result.stdout;
+		return result;
 	};
+	const git: RunGit = async (...args) => (await run(...args)).stdout;
+	return Object.assign(git, {
+		readBlob: async (objects: string, id: string) => (await run(objects, ["cat-file", "blob", id])).stdoutBytes,
+		writeBlob: async (objects: string, bytes: Uint8Array) => (await run(objects, ["hash-object", "-w", "--stdin"], bytes)).stdout.trim(),
+	});
 }
 
 interface Batch { sources: Source[]; large: boolean; reserve: number; mixed?: boolean }

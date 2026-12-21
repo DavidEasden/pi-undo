@@ -22,7 +22,9 @@ import { GitObjectCompactor } from "./git-object-compactor.ts";
 import { repackPending } from "./git-repack-transaction.ts";
 import { addRepackStats, repackGit, repackStats, type RootReport } from "./git-repack.ts";
 import { transferBlobs } from "./observation-blobs.ts";
-import { projectTree, publishTrees, treeObjectClosure } from "./path-snapshot.ts";
+import { MAX_DELTA_FILE, replay, type Image } from "./operation-delta.ts";
+import { encodeOperations, MAX_DEPTH, needsReplay, type Operations, type Step } from "./operation-history.ts";
+import { projectTree, publishTrees, treeObjectClosure, type Projection } from "./path-snapshot.ts";
 import { DELTA_PENDING } from "./delta-migration.ts";
 import type { SlimHistory } from "./slim-history.ts";
 import type { PhysicalHistory } from "./physical-history.ts";
@@ -394,6 +396,7 @@ export class SnapshotStore {
 	private readonly validatedManifests = new WeakSet<SnapshotManifest>();
 	// Tree 与 blob 都由 object ID 内容寻址；缓存只复用已从私有 ODB 读取的不可变内容。
 	private readonly fileVersions = new WeakMap<SnapshotRoot, Map<string, CapturedTreeEntry>>();
+	private readonly operations = new WeakMap<SnapshotManifest, Operations>();
 	private readonly treeEntriesCache = new Map<string, Promise<CapturedTreeEntry[]>>();
 	private readonly treeEntryCounts = new Map<string, number>();
 	private treeEntriesCachedCount = 0;
@@ -560,7 +563,9 @@ export class SnapshotStore {
 	}
 
 	/** 只发布真正归属本轮或仍在等待确认的文件。绝不从结算时的工作区重建旧版本。 */
-	async persistObservation(snapshot: SnapshotManifest, scope: string[]) {
+	async persistObservation(snapshot: SnapshotManifest, scope: string[], options: {
+		base?: SnapshotManifest; reuse?: ManifestId; allowDeferred?: boolean;
+	} = {}) {
 		const scratch = await this.observation;
 		if (!scratch?.manifestLocations.has(snapshot.manifestId)) return snapshot;
 		const source = await scratch.loadManifest(snapshot.manifestId, { immutable: true });
@@ -574,6 +579,8 @@ export class SnapshotStore {
 			const directory = join(stores, basename(this.storeDirectory(source)));
 			let selected = 0;
 			const versions = new Map<string, CapturedTreeEntry[]>();
+			const projections = new Map<string, { git: string; from: string; tree: Projection }>();
+			const files = new Map<string, CapturedTreeEntry & { root: string }>();
 			const roots: SnapshotRoot[] = [];
 			for (const root of source.roots) {
 				checkOperation();
@@ -599,18 +606,10 @@ export class SnapshotStore {
 				const git = this.rootGitDirectory(directory, root);
 				await this.ensurePrivateRepository(git);
 				await this.assertNoAlternates(git);
-				const objects = join(git, "objects");
-				await transferBlobs(join(from, "objects"), objects, tree.leaves.map(e => e.objectId));
-				await publishTrees(objects, tree);
-				const actual = await this.readTreeEntries(git, tree.treeId);
+				projections.set(root.relativeRoot, { git, from, tree });
+				versions.set(root.relativeRoot, tree.leaves);
+				for (const entry of tree.leaves) files.set(workspacePath(root.relativeRoot, entry.relativePath), { ...entry, root: root.relativeRoot });
 				const objectClosure = treeObjectClosure(tree.treeId, tree.leaves);
-				if (treeObjectClosure(tree.treeId, actual) !== objectClosure) throw new Error("路径投影根树不一致");
-				await this.checkStoredObjects(git, tree.treeId, actual);
-				// 临时库的空闲去重队列不会继承，只为正式库保留的对象登记候选。
-				for (const entry of actual) {
-					if (entry.size >= IDLE_MIN_BYTES) this.dedup.remember(relative(stores, objects), entry.objectId);
-				}
-				versions.set(root.relativeRoot, actual);
 				roots.push({ ...root, coverage, ...proof, treeId: tree.treeId, objectClosure });
 			}
 			if (selected !== paths.length) throw new Error("临时快照范围包含根目录");
@@ -618,9 +617,43 @@ export class SnapshotStore {
 				topologyFingerprint: source.topologyFingerprint, createdAt: source.createdAt, roots,
 				coverage: captureCoverage(source.workspaceIdentity, paths), ...(paths.length && { scopePaths: paths }) };
 			const manifest = assertManifest({ ...content, manifestId: checksum(canonicalJson(content)) });
+			// 只复用范围、根、模式和对象闭包都相同的上轮结果。到达链长上限后重新锚定。
+			if (options.reuse && options.reuse !== manifest.manifestId) {
+				const prior = await this.loadManifest(options.reuse, { immutable: true }).catch(error => { rethrowOperationFailure(error); });
+				if (prior && this.hasFileIndex(prior) && !this.isDeferred(prior) &&
+					(this.operations.get(prior)?.depth ?? 0) < MAX_DEPTH && sameWorkspaceSnapshot(prior, manifest)) {
+					await this.assertComplete(prior.manifestId);
+					await this.touchStore(directory);
+					return prior;
+				}
+			}
+			const base = options.base;
+			const left = base && this.indexedImages(base);
+			const log = base && left && base.workspaceIdentity === manifest.workspaceIdentity &&
+				base.topologyFingerprint === manifest.topologyFingerprint && base.coverage === manifest.coverage
+				? await encodeOperations(base.manifestId, manifest, left, files, (path, image, after) => {
+					const { root, relativePath } = files.get(path)!;
+					return after ? scratch.readBlob(source.manifestId, root, image.objectId, relativePath)
+						: this.readBlob(base.manifestId, root, image.objectId, relativePath);
+				}, (this.operations.get(base)?.depth ?? 0) + 1, path => this.needsReplay(base, path), options.allowDeferred) : undefined;
+			const virtual = new Set(log?.steps.filter(s => needsReplay(s) || s.deferred).map(s => s.path));
+			for (const [root, { git, from, tree }] of projections) {
+				const objects = join(git, "objects");
+				const physical = tree.leaves.filter(e => !virtual.has(workspacePath(root, e.relativePath)));
+				await transferBlobs(join(from, "objects"), objects, physical.map(e => e.objectId));
+				if (!log) {
+					await publishTrees(objects, tree);
+					const actual = await this.readTreeEntries(git, tree.treeId);
+					if (treeObjectClosure(tree.treeId, actual) !== treeObjectClosure(tree.treeId, tree.leaves)) throw new Error("路径投影根树不一致");
+					await this.checkStoredObjects(git, tree.treeId, actual);
+				} else if (physical.length) await this.checkStoredObjects(git, null, physical);
+				for (const entry of physical) {
+					if (entry.size >= IDLE_MIN_BYTES) this.dedup.remember(relative(stores, objects), entry.objectId);
+				}
+			}
 			await this.touchStore(directory);
 			const path = join(directory, "manifests", manifest.manifestId + MANIFEST_SUFFIX);
-			await writeContentAddressed(path, encodeFileVersions(manifest, versions), 0o600);
+			await writeContentAddressed(path, log?.bytes ?? encodeFileVersions(manifest, versions), 0o600);
 			this.manifestLocations.set(manifest.manifestId, path);
 			return this.loadManifest(manifest.manifestId, { immutable: true });
 		});
@@ -643,12 +676,19 @@ export class SnapshotStore {
 			try {
 				const roots = await mapConcurrentOrdered(checked.roots, ROOT_CAPTURE_CONCURRENCY, async (root) => {
 					const patches = ownedArtifactExclusions(topology.roots, root.relativeRoot, captureExclusions(topology.workspaceIdentity, [...images.keys()]));
-					if (patches.size === 0) return root;
+					if (patches.size === 0 && (!this.isOperation(checked) || !root.treeId)) return root;
 					if (root.treeId === null) throw new Error("不能修正未初始化的根");
 					const git = this.rootGitDirectory(directory, root);
 					await this.assertNoAlternates(git);
 					const env = privateGitEnvironment(git, temp, join(temp, rootStoreId(root) + ".index"));
-					const entries = new Map((await this.readTreeEntries(git, root.treeId)).map((e) => [e.relativePath, e]));
+					const entries = new Map((await this.versionEntries(git, root)).map((e) => [e.relativePath, e]));
+					// 合成目标是独立的事务快照，未被覆盖的增量也必须有可读的实体对象。
+					for (const [path, entry] of entries) {
+						if (patches.has(path) || !this.needsReplay(checked, workspacePath(root.relativeRoot, path))) continue;
+						const stdin = await this.readBlob(checked.manifestId, root.relativeRoot, entry.objectId, path);
+						const id = await this.runGit(["hash-object", "-w", "--stdin"], { cwd: temp, env, stdin });
+						if (id.trim() !== entry.objectId) throw new Error("合成目标增量写入不一致");
+					}
 					for (const path of patches) {
 						const image = images.get(root.relativeRoot === "." ? path : root.relativeRoot + "/" + path);
 						if (image === undefined) throw new Error("缺少文件写入凭据");
@@ -1212,6 +1252,7 @@ export class SnapshotStore {
 				}
 				if ("index" in decoded && decoded.index) {
 					for (const [root, entries] of decoded.index) this.fileVersions.set(root, entries);
+					if ("operations" in decoded && decoded.operations) this.operations.set(manifest, decoded.operations);
 				}
 				if (immutable) {
 					freezeParsedJson(manifest);
@@ -1243,11 +1284,79 @@ export class SnapshotStore {
 		}
 	}
 
+	hasFileIndex(manifest: SnapshotManifest) { return manifest.roots.every(r => r.state !== "active" || this.fileVersions.has(r)); }
+
+	isOperation(manifest: SnapshotManifest) { return this.operations.has(manifest); }
+
+	needsReplay(manifest: SnapshotManifest, path: string) { return needsReplay(this.operations.get(manifest)?.steps.get(path)); }
+
+	isDeferred(manifest: SnapshotManifest) {
+		const path = manifest.scopePaths?.[0];
+		return !!path && this.operations.get(manifest)?.steps.get(path)?.deferred === true;
+	}
+
+	operationBaseId(manifest: SnapshotManifest) { return this.operations.get(manifest)?.base; }
+
+	operationEntries(manifest: SnapshotManifest, root: SnapshotRoot): ReadonlyMap<string, CapturedTreeEntry> | undefined {
+		return this.isOperation(manifest) ? this.fileVersions.get(root) : undefined;
+	}
+
+	private indexedImages(manifest: SnapshotManifest) {
+		const files = new Map<string, Image>();
+		for (const root of manifest.roots) {
+			if (root.state !== "active") continue;
+			const entries = this.fileVersions.get(root);
+			if (!entries) return;
+			for (const [path, entry] of entries) files.set(workspacePath(root.relativeRoot, path), entry);
+		}
+		return files;
+	}
+
+	private async operationBase(manifest: SnapshotManifest, log: Operations) {
+		const base = await this.loadManifest(log.base, { immutable: true });
+		const files = this.indexedImages(base);
+		if (!files || this.isDeferred(base) || base.manifestId !== log.base || base.workspaceIdentity !== manifest.workspaceIdentity ||
+			base.topologyFingerprint !== manifest.topologyFingerprint || base.coverage !== manifest.coverage ||
+			(this.operations.get(base)?.depth ?? 0) + 1 !== log.depth) throw new Error("操作基线不匹配");
+		for (const [path, step] of log.steps) {
+			if (step.reuse && !this.needsReplay(base, path)) throw new Error("操作缺少可复用的增量");
+			const a = files.get(path), b = step.before;
+			if (a?.objectId !== b?.objectId || a?.mode !== b?.mode || a?.size !== b?.size) throw new Error("操作前文件版本不匹配");
+		}
+		return base;
+	}
+
+	private async replayStep(base: SnapshotManifest, root: string, path: string, step: Step, verifyDisk = false) {
+		const chain = [step], key = workspacePath(root, path);
+		// 每次回溯都核验深度严格递减，避免递归重读相同清单；只沿本路径依赖的补丁回溯。
+		for (;;) {
+			const log = this.operations.get(base), prior = log?.steps.get(key);
+			if (!log || !prior || !needsReplay(prior)) break;
+			chain.push(prior);
+			base = await this.operationBase(base, log);
+		}
+		const before = chain.at(-1)!.before!;
+		if (before.size > MAX_DELTA_FILE) throw new Error("操作基线超出预算");
+		let bytes: Buffer;
+		if (verifyDisk) {
+			// 已验证基线的路径成员关系。事务前直接重读实体，不能让热缓存掩盖基线丢失。
+			const git = this.rootGitDirectory(this.storeDirectory(base), base.roots.find(r => r.relativeRoot === root)!);
+			await this.assertNoAlternates(git);
+			bytes = Buffer.from(await this.runPrivateGitBytes(git, ["cat-file", "blob", before.objectId]));
+		} else bytes = Buffer.from(await this.readBlob(base.manifestId, root, before.objectId, path));
+		for (const item of chain.reverse()) {
+			if (item.delta) bytes = replay(item.delta, item.before!, item.after!, bytes);
+		}
+		return bytes;
+	}
+
 	async assertComplete(id: ManifestId, scopePaths?: readonly string[]): Promise<void> {
 		const manifestPath = await this.findManifestPath(id);
 		const manifest = await this.loadManifest(id, { immutable: true });
 		const storeDirectory = dirname(dirname(manifestPath));
 		try {
+			const log = this.operations.get(manifest);
+			const base = log && await this.operationBase(manifest, log);
 			const checkRoot = async (root: SnapshotRoot) => {
 				// loadManifest 已验证原始字节摘要及 manifest closure；这里只验证 scope 对应的 Git 对象闭包。
 				if (
@@ -1266,6 +1375,16 @@ export class SnapshotStore {
 				if (rootScope !== undefined && rootScope.length === 0) return;
 				const gitDirectory = this.rootGitDirectory(storeDirectory, root);
 				await this.assertNoAlternates(gitDirectory);
+				if (log && base) {
+					const physical: CapturedTreeEntry[] = [];
+					for (const entry of await this.versionEntries(gitDirectory, root, rootScope)) {
+						const step = log.steps.get(workspacePath(root.relativeRoot, entry.relativePath))!;
+						if (needsReplay(step)) await this.replayStep(base, root.relativeRoot, entry.relativePath, step, true);
+						else physical.push(entry);
+					}
+					const blobs = await this.checkStoredObjects(gitDirectory, null, physical, scopePaths !== undefined);
+					return blobs.length ? { gitDirectory, blobs } : undefined;
+				}
 				const entries = await this.readTreeEntries(gitDirectory, root.treeId, rootScope);
 				const ignored = root.ignoredPresentPaths;
 				const overlaps = entries.length < ignored.length && this.validatedManifests.has(manifest)
@@ -1402,7 +1521,9 @@ export class SnapshotStore {
 					if (entry === undefined || entry.objectId !== request.blobId) {
 						throw new SnapshotStoreError("object_missing", "blob 不属于指定 root tree path");
 					}
-					unique.set(entry.objectId, entry);
+					if (!this.needsReplay(manifest, workspacePath(rootPath, safeRelativePath))) {
+						unique.set(entry.objectId, entry);
+					}
 				}
 				grouped.set(gitDirectory, unique);
 			}
@@ -1442,7 +1563,9 @@ export class SnapshotStore {
 		try {
 			// 先完成全部 membership 校验，再按 gitDirectory 分组；同一个私有 ODB 的多个 blob
 			// 合并成一次 cat-file --batch，省掉每次进程启动的固定开销。
-			const pending: { readonly gitDirectory: string; readonly objectId: string }[] = [];
+			const pending: { readonly gitDirectory: string; readonly objectId: string; bytes?: Buffer }[] = [];
+			const log = this.operations.get(manifest);
+			let base: SnapshotManifest | undefined;
 			// membership 缓存有上限；大批量请求被淘汰的路径按 tree 合并成一次 ls-tree，
 			// 避免逐路径启动 git 进程。查询结果只在本次请求内使用，不依赖缓存是否保留。
 			const fetchedMembership = new Map<string, string>();
@@ -1506,12 +1629,19 @@ export class SnapshotStore {
 						throw new SnapshotStoreError("object_missing", "blob 不属于指定 root tree path");
 					}
 				}
-				pending.push({ gitDirectory, objectId: request.blobId });
+				const local = log && (safeRelativePath ?? [...versions!.values()].find(e => e.objectId === request.blobId)?.relativePath);
+				const step = log && local && log.steps.get(workspacePath(root.relativeRoot, local));
+				if (log && local && step && needsReplay(step)) {
+					base ??= await this.operationBase(manifest, log);
+					const bytes = await this.replayStep(base, root.relativeRoot, local, step);
+					pending.push({ gitDirectory, objectId: request.blobId, bytes });
+				} else pending.push({ gitDirectory, objectId: request.blobId });
 			}
 			const bytesById = new Map<string, Uint8Array>();
 			// 同一 ODB 的对象 ID 去重必须用 Set：10k 个唯一 blob 时 Array.includes 是 O(n²)。
 			const byGitDirectory = new Map<string, Set<string>>();
-			for (const { gitDirectory, objectId } of pending) {
+			for (const { gitDirectory, objectId, bytes } of pending) {
+				if (bytes) continue;
 				let ids = byGitDirectory.get(gitDirectory);
 				if (ids === undefined) {
 					ids = new Set<string>();
@@ -1540,8 +1670,8 @@ export class SnapshotStore {
 					bytesById.set(objectId, bytes);
 				}
 			}
-			const result = pending.map(({ objectId }) => {
-				const bytes = bytesById.get(objectId);
+			const result = pending.map(({ objectId, bytes: replayed }) => {
+				const bytes = replayed ?? bytesById.get(objectId);
 				if (bytes === undefined) throw new SnapshotStoreError("object_missing", "blob 无法读取");
 				return new Uint8Array(bytes);
 			});
@@ -1695,7 +1825,7 @@ export class SnapshotStore {
 					for (const db of await this.objectDirectories(directory, trees.keys())) targets.set(db, undefined);
 					continue;
 				}
-				await this.markOrphans(directory, workspace, trees, sweep);
+				await this.markOrphans(directory, workspace, trees, sweep, index.blobs);
 				if (files.includes(PROOF_DIRECTORY)) {
 					const dir = join(directory, PROOF_DIRECTORY);
 					for (const file of await directoryNames(dir)) {
@@ -1726,7 +1856,7 @@ export class SnapshotStore {
 		const manifests = new Set<ManifestId>(), proofs = new Set<string>();
 		const cache = slim || physical ? new InspectionProofCache() : undefined;
 		let excluded = false;
-		const trees = new Map<string, Set<string>>();
+		const trees = new Map<string, Set<string>>(), blobs = new Map<string, Set<string>>();
 		for (const [index, file] of entries.entries()) {
 			checkOperation();
 			reportOperationProgress("核对清单 " + (index + 1) + "/" + entries.length);
@@ -1739,19 +1869,29 @@ export class SnapshotStore {
 				slim?.delta?.links.set(fileId, manifest.manifestId);
 				continue;
 			}
+			// 旧精简器只认识实体树，不能把操作依赖当作孤立对象。
+			if ((slim || physical) && this.isOperation(manifest)) return { trees, blobs, proofs, excluded: true };
 			slim?.observe(manifest, manifest.roots.map(rootStoreId), pinned.has(file));
 			for (const root of manifest.roots) {
 				if (physical?.excluded(root.relativeRoot)) excluded = true;
 				if (root.state !== "active" || !root.treeId) continue;
+				const key = rootStoreId(root);
+				const ids = trees.get(key) ?? new Set<string>();
+				trees.set(key, ids);
+				const versions = this.operationEntries(manifest, root);
+				if (versions) {
+					// 日志的树 ID 是逻辑闭包，不能 ls-tree。单独保护已存在的文件对象（含首次撤销后的正文）。
+					const retained = blobs.get(key) ?? new Set<string>();
+					for (const entry of versions.values()) retained.add(entry.objectId);
+					blobs.set(key, retained);
+					continue;
+				}
 				if (closures) {
 					const known = closures.get(root.treeId);
 					if (!root.objectClosure || (known && known !== root.objectClosure)) throw new Error("清单根树校验值冲突");
 					closures.set(root.treeId, root.objectClosure);
 				}
-				const key = rootStoreId(root);
-				const ids = trees.get(key) ?? new Set<string>();
 				ids.add(root.treeId);
-				trees.set(key, ids);
 			}
 		}
 		if (!manifests.size) return;
@@ -1764,7 +1904,7 @@ export class SnapshotStore {
 				if (!file.endsWith(".json") || !manifests.has(id) || !await readPin(path, id)) throw new Error("快照引用无法核验");
 			}
 		}
-		return { trees, proofs, excluded };
+		return { trees, blobs, proofs, excluded };
 	}
 
 	/** 失效库初筛不依赖目录名推断原路径；真正回收时调用方持有事务锁和存储锁，逐份重验。 */
@@ -1936,7 +2076,8 @@ export class SnapshotStore {
 	}
 
 	/** 私有 Git 库没有 refs，全部已发布清单的根树都是保留起点。pack 始终原样保留。 */
-	protected async markOrphans(directory: string, _workspace: string, trees: ReadonlyMap<string, Set<string>>, sweep: StorageSweep) {
+	protected async markOrphans(directory: string, _workspace: string, trees: ReadonlyMap<string, Set<string>>, sweep: StorageSweep,
+		blobs: ReadonlyMap<string, Set<string>>) {
 		for (const [root, ids] of trees) {
 			const git = join(directory, "roots", root, "git");
 			const objects = join(git, "objects");
@@ -1944,6 +2085,7 @@ export class SnapshotStore {
 			if (await repackPending(objects)) throw new Error("请先完成私有 Git 重打包事务");
 			await this.assertNoAlternates(git);
 			const reachable = new Set(ids);
+			for (const id of blobs.get(root) ?? []) reachable.add(id);
 			for (const id of ids) {
 				checkOperation();
 				const tree = await this.runPrivateGit(git, ["--no-replace-objects", "ls-tree", "-r", "-t", "-z", "--full-tree", id]);
@@ -3060,7 +3202,7 @@ export class SnapshotStore {
 		}
 	}
 
-	/** 正常读直接使用已核验的文件表。完整性检查和维护仍独立核验磁盘上的 Git 路径树。 */
+	/** 文件表已重算逻辑树；没有文件表的旧记录才需要从 Git 枚举。 */
 	private async versionEntries(git: string, root: SnapshotRoot, paths?: readonly string[]) {
 		const versions = this.fileVersions.get(root);
 		if (!versions) return this.readTreeEntries(git, root.treeId!, paths);
@@ -3226,7 +3368,7 @@ export class SnapshotStore {
 	/** 默认检查全部对象；预读模式返回仍须从磁盘读取并校验的冷 blob。 */
 	private async checkStoredObjects(
 		gitDirectory: string,
-		treeId: string,
+		treeId: string | null,
 		entries: readonly CapturedTreeEntry[],
 		preloadBlobs = false,
 	): Promise<CapturedTreeEntry[]> {
@@ -3243,9 +3385,10 @@ export class SnapshotStore {
 		// 冷 blob 由 --batch 的 ID、类型、长度和完整响应校验建立证据；
 		// 缓存命中的 blob 仍查磁盘，避免内存内容掩盖对象缺失。分组只做一次。
 		const expected = [
-			{ objectId: treeId, type: "tree" },
+			...(treeId ? [{ objectId: treeId, type: "tree" }] : []),
 			...toCheck.map((objectId) => ({ objectId, type: "blob" })),
 		];
+		if (!expected.length) return toRead;
 		const output = await this.runGit(["cat-file", "--batch-check"], {
 			env: privateObjectEnvironment(gitDirectory),
 			stdin: `${expected.map((object) => object.objectId).join("\n")}\n`,
@@ -3776,6 +3919,8 @@ function privateGitEnvironment(
 		GIT_OPTIONAL_LOCKS: "0",
 	};
 }
+
+function workspacePath(root: string, path: string) { return root === "." ? path : root + "/" + path; }
 
 function privateObjectEnvironment(gitDirectory: string): Readonly<Record<string, string | undefined>> {
 	return {

@@ -155,7 +155,7 @@ async function migrate(root: string, request: Request, refs: FileReferences, loc
 				checkpoints: typeof scope.checkpoints === "number" ? scope.checkpoints : scope.checkpoints.length,
 				preserved: plan?.preserved ?? ids.size, transactions: scope.transactions, cursors: scope.cursors,
 				roots: plan?.databases.size ?? (await directoryNames(join(original, "roots"))).filter(n => n !== ".DS_Store").length,
-				manifests: plan?.targets.size ?? ids.size, versions: plan?.versions, unbound: plan?.unbound, packed };
+				manifests: plan?.targets.size ?? ids.size, versions: plan?.versions, operations: plan?.operations.size ?? 0, unbound: plan?.unbound, packed };
 			if (after.size >= before.size) throw new Error("验证通过，但换库没有净收益");
 			if ((await digest(original)).digest !== before.digest || (await digest(replacement)).digest !== after.digest) {
 				throw new Error("核验期间快照库已变化");
