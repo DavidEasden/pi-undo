@@ -9,6 +9,8 @@ export interface RunCompletion {
 	started: boolean;
 	/** 有工具回执时先固定对话边界；第一项可能写入的工具才消费此输入并取得文件基线。 */
 	deferredInput?: string;
+	/** 仅供输入观察失败后，利用工具回执重建本轮。 */
+	receiptInput?: string;
 	/** 快照尚未发布就放行用户消息时固定的物理边界。 */
 	inputBoundary?: { readonly startEntryId: string; readonly sourceLogicalLeaf: string | null };
 	settlement?: SettlementDiagnostic;

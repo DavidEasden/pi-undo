@@ -98,7 +98,7 @@ export interface CheckpointRecord {
 	readonly endLeafId: string;
 	readonly rawPrompt: string;
 	readonly review?: readonly ReviewFile[];
-	/** 未核验的 Bash 输出只供主动补记，普通撤销、重做不包含这些路径。 */
+	/** 默认 Bash 候选：普通撤销先询问，显式部分撤销可仅取已核验文件。 */
 	readonly reviewOptional?: true;
 	/** 观察到但无法签发补记凭据的差异数；绝不据此扩大恢复范围。 */
 	readonly unverifiedCount?: number;

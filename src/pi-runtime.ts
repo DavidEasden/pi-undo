@@ -4,6 +4,9 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { OriginReader } from "./fragment-lineage.ts";
 import { FRAGMENT_BYTES } from "./text-fragments.ts";
 import { readLeafEntries } from "./diff-view.ts";
+import { ToolProgress } from "./tool-progress.ts";
+import { recordOperationOutcome } from "./operation-outcomes.ts";
+import { createCheckpoint } from "./checkpoint-run.ts";
 import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
@@ -133,6 +136,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		: new SnapshotStore({ storeRoot: privateRoot, discovery, sessionsRoot });
 	// 工具窗口内每侧的真实 HEAD 独立绑定快照，不能从当前 HEAD 或按拓扑 fingerprint 覆盖的缓存倒推。
 	const toolTopologies = new WeakMap<SnapshotManifest, RootTopology>();
+	const progress = sessionless ? undefined : new ToolProgress(await realpath(privateRoot), session, sessionIdentity, ownership, store.exactFileModes === true);
 	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, (paths) => capture(paths, undefined, true),
 		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths, excluded) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
@@ -142,7 +146,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			: undefined, backend === "git" ? discovery : undefined, backend === "git" ? {
 			path: join(privateRoot, "worktree-receipts", checksum(canonicalJson(sessionIdentity)) + ".json"),
 			active: (id) => typeof id === "string" && controller?.listCheckpoints().at(-1)?.checkpointId === id,
-		} : undefined, manifest => toolTopologies.get(manifest)?.excludedWorktrees ?? []);
+		} : undefined, manifest => toolTopologies.get(manifest)?.excludedWorktrees ?? [], progress?.save.bind(progress));
 	let proofEnabled = false;
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
@@ -287,7 +291,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		),
 		recoverMutations: async (pending, decision) => {
 			if (pending.descriptor.writeVersions) {
-				const conflicts = await ownership.versions.conflicts(pending.descriptor.writeVersions, decision === "roll_forward");
+				const conflicts = await ownership.versions.conflicts(pending.descriptor.writeVersions, decision === "roll_forward", true);
 				if (conflicts.length) return { kind: "conflict" as const, paths: conflicts.length };
 			}
 			const mutationJournal = journal.mutationJournal(pending.descriptor.opId);
@@ -569,6 +573,41 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 					deadlineMs === undefined ? undefined : { deadlineMs, label: "工作区事务锁" });
 		},
 		beginToolWrites: () => writes.begin(),
+		prepareToolResume: async run => progress?.prepareResume(run) ?? false,
+		resumeToolCheckpoint: async () => {
+			if (!proofEnabled || !progress || !await manualSessionBound()) return;
+			const leaf = session.getLeafId();
+			let appending = false;
+			try {
+				const pending = await progress.load();
+				if (!pending) return;
+				const { run, startEntryId, userEntryId } = pending;
+				const view = historyView(session, sessionIdentity, historyBoundary);
+				if (!view.incomplete || (historyBoundary && session.getEntries().findIndex(e => e.id === historyBoundary) >=
+					session.getEntries().findIndex(e => e.id === startEntryId))) return;
+				const end = dependencies.getLogicalLeafId();
+				const user = session.getEntry(userEntryId);
+				if (!end || user?.type !== "message" || user.message.role !== "user") return;
+				const content = user.message.content;
+				const rawPrompt = typeof content === "string" ? content : content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n");
+				const result = await dependencies.receiptSnapshots!(run);
+				if (!result.changedPaths.length) return;
+				const { before, after } = await dependencies.persistToolSnapshots!(result.before, result.after, result.changedPaths, [], run);
+				const cp = createCheckpoint(sessionIdentity, { before, rawPrompt, startEntryId, sourceLogicalLeaf: null }, after,
+					result.changedPaths, userEntryId, end, result.changedPaths.map(p => run.versions.get(p)!), undefined, (run.unverified?.size ?? 0) + (run.uncaptured ?? 0));
+				checkOperation();
+				if (session.getLeafId() !== leaf || !await manualSessionBound()) return;
+				appending = true;
+				if (!await dependencies.appendControl("pi-undo:checkpoint", cp)) throw new Error("checkpoint_entry_missing");
+				const rebuilt = rebuildControllerState(historyView(session, sessionIdentity, historyBoundary).source, sessionIdentity);
+				if (rebuilt.historyPaused || rebuilt.undoStack?.at(-1)?.checkpointId !== cp.checkpointId) throw new Error("checkpoint_not_trusted");
+				context.ui.notify(`已从中断轮次的独立回执恢复 ${cp.changedPaths.length} 个文件的撤销点，仅处理可核验的写入。`, "warning");
+				return rebuilt.undoStack.map(c => applyResolvedAfter(c, resolvedAfter));
+			} catch (error) {
+				if (appending) controller?.markRecoveryRequired("checkpoint_append_ambiguous");
+				rethrowOperationFailure(error);
+			} finally { await store.discardObservations().catch(rethrowOperationFailure); }
+		},
 		takeToolWrites: async () => {
 			const run = await writes.take();
 			// 能证明工具确实改过本目录，但硬链接可能也是旧事务的隔离材料：保护目录，不为它造可重放的检查点。
@@ -627,9 +666,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const files = draft.files.filter((f) => !recorded.has(f.path));
 			return { after, versions: proven, draft: files.length ? { after, files, ...(optional ? { optional: true as const } : {}) } : undefined };
 		},
-		admitManual: async (before, after, files, claimBudgetMs) => {
+		admitManual: async (before, after, files, claimBudgetMs, availableOnly) => {
 			if (!await manualSessionBound()) throw new Error("无法核验补点会话身份");
-			return admitManualFiles(store, ownership, restore, before, after, await capture(files.map((f) => f.path)), files, undefined, claimBudgetMs);
+			return admitManualFiles(store, ownership, restore, before, after, await capture(files.map((f) => f.path)), files, undefined, claimBudgetMs, availableOnly);
 		},
 		captureObservedInput: (baseline, observed, paths) =>
 			baseline && !paths ? captureBaseline(baseline, undefined, undefined, {}, observed) : capture(paths, observed, true),
@@ -637,6 +676,17 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const current = await capture(paths, undefined, true);
 			const topology = toolTopologies.get(current)!;
 			return overlayVersions(store, topology, current, new Map(before.scopePaths!.map((p) => [p, before.manifestId])), true);
+		},
+		receiptSnapshots: async (run) => {
+			if ((run.failure && run.failure.code !== "unattributed_paths") || run.witnesses === null || !await manualSessionBound()) {
+				throw run.failure ?? new Error("写入凭据未绑定会话");
+			}
+			const files = new Map([...run.files, ...(run.handoffs ?? [])].filter(([p]) =>
+				run.versions.has(p) && !run.witnesses?.has(p) && !run.unverified?.has(p)));
+			if (!files.size) throw new Error("缺少可独立恢复的文件回执");
+			const live = await capture([...files.keys()].sort(), undefined, true);
+			return settleToolWrites(store, ownership, toolTopologies.get(live)!, live, live,
+				{ ...run, failure: undefined, opaque: false, files }, async () => []);
 		},
 		settleToolWrites: async (before, after, run) => {
 			const topology = captureTopologies.get(after.topologyFingerprint);
@@ -780,12 +830,14 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			resolveTreeTarget(historyView(session, sessionIdentity, historyBoundary).source, sessionIdentity, targetEntryId, resolvedAfter),
 		appendControl: async (customType, data) => {
 			if (sessionless) await sessionless.flush();
+			if (customType === "pi-undo:start" || customType === "pi-undo:barrier") await progress?.clear().catch(() => {});
 			const id = await appendControlEntry(pi, session, customType,
 				backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: backend } : data);
 			if (sessionless) await sessionless.flush();
 			// 只在检查点已发布后保存旁置证据；私有缓存缺失时不得凭目录名称推断来源。
 			if (id && customType === "pi-undo:checkpoint" && isRecord(data) && typeof data.checkpointId === "string") {
 				await writes.saveSibling(data.checkpointId).catch(rethrowOperationFailure);
+				await progress?.clear().catch(() => {});
 			}
 			return id;
 		},
@@ -934,20 +986,27 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (diagnostics.length === 128) diagnostics.shift();
 			diagnostics.push(diagnostic);
 		},
-		onOperationEnd: async (opId, result) => {
+		onOperationEnd: async (opId, result, action) => {
 			const totalMs = Math.round(performance.now() - operationStarted);
+			const counts = join(privateRoot, "diagnostics", `${manager.getSessionId()}-outcomes.json`);
+			await recordOperationOutcome(workspaceLock, counts, action, result).catch(() => {});
 			if (totalMs < 1_000 && (result.code === "ok" || result.code === "noop")) return;
 			await writeJsonAtomic(join(privateRoot, "diagnostics", `${manager.getSessionId()}-latest.json`), {
-				schemaVersion: 1, opId, code: result.code, totalMs, phases, restoreTimings,
+				schemaVersion: 1, opId, action, code: result.code, totalMs, phases, restoreTimings,
 				backend, changedFiles: result.changedFiles, retainedFiles: result.retainedFiles ?? 0,
 				history: controller?.history(), historyPaused: controller?.isHistoryPaused(),
 				operationTimings: result.timings ?? [], settlement: result.settlement ?? null, processes: diagnostics,
 			});
 		},
 		onSettlement: async (settlement: SettlementDiagnostic, writeProofNotice) => {
-			if (settlement.outcome === "failed" && settlement.failureStage === "settled.writeProof") {
+			if (settlement.outcome === "failed" && progress?.pending() && !controller?.history().locked) {
+				context.ui.notify("本轮结算中断，已保存独立写入回执。排除存储故障后，请在下一条消息前运行 /undo 尝试恢复。", "warning");
+			} else if (settlement.outcome === "failed" && settlement.failureStage === "settled.writeProof") {
 				const detail = writeProofNotice ? `：${writeProofNotice}` : "";
 				context.ui.notify(`本轮无法确认文件写入归属${detail}。本轮未建立撤销点，旧记录仍可用 /diff 查看。`, "warning");
+			} else if (settlement.outcome === "ok" && settlement.failureCode) {
+				const detail = writeProofNotice ?? (settlement.failureCode === "input_capture_failed" ? "输入前快照失败" : "结算快照失败");
+				context.ui.notify(`${detail}。已按独立回执保留 ${settlement.changedFiles ?? 0} 个文件的撤销点，未核验项不会自动恢复。`, "warning");
 			} else if (settlement.outcome === "ok" && process.env.PI_UNDO_BASH_REVIEW === "1") {
 				const preview = controller?.manualPreview();
 				if (preview && !preview.files.length) context.ui.notify("本轮有无法核验的文件变化，未授予文件恢复权限。撤销时可选择仅撤对话。", "warning");
@@ -957,7 +1016,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销。子窗口正常退出后可用 /undo reclaim <相对目录> 收回。`, "info");
 			}
 			if (settlement.outcome === "ok" && settlement.fastPath !== "session_only") maintenance.schedule();
-			if (settlement.outcome === "ok" && settlement.durationMs < 1_000 && settlement.fastPath === undefined) return;
+			if (settlement.outcome === "ok" && !settlement.failureCode && settlement.durationMs < 1_000 && settlement.fastPath === undefined) return;
 			await writeJsonAtomic(join(privateRoot, "diagnostics", `${manager.getSessionId()}-settlement-diagnostic.json`), {
 				schemaVersion: 1, backend,
 				settlement,
@@ -1090,6 +1149,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				await maintenance.dispose();
 				await activeController.dispose();
 				await writes.dispose();
+				progress?.close();
 				await store.discardObservations().catch(rethrowOperationFailure);
 				await finalizationQueue;
 				if (sessionless) await sessionless.flush();

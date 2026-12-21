@@ -40,6 +40,18 @@ export async function fileStamp(workspace: string, path: string, present: boolea
 	return `${directory}/${file.dev}:${file.ino}:${file.birthtimeNs}:${file.mode}:${file.size}:${file.ctimeNs}:${file.mtimeNs}`;
 }
 
+/** 保留父目录、设备、inode、出生时间和模式；长度和内容由调用方独立核验。 */
+export function fileIdentity(stamp: string | undefined): string | undefined {
+	return stamp ? /^(\d+:\d+:-?\d+\/\d+:\d+:-?\d+:\d+):\d+:-?\d+:-?\d+$/.exec(stamp)?.[1] : undefined;
+}
+
+/** 比较同一文件时允许时间漂移；不存在的路径则要求父目录和缺失标记完全一致。 */
+function sameTarget(expected?: string, current?: string) {
+	if (!expected || !current) return false;
+	const identity = fileIdentity(expected);
+	return expected === current || (identity !== undefined && identity === fileIdentity(current));
+}
+
 /** 只允许跨过栅栏内已观察且排除的独立子根变化；仍逐文件核验两份完整快照。 */
 export async function manualObservationConflicts(restore: RestoreEngine, a: SnapshotManifest, b: SnapshotManifest,
 	paths: readonly string[], excluded: readonly string[]): Promise<readonly string[]> {
@@ -69,6 +81,7 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 			if (!allowed.has(path) || witness[side] === reference.manifestId) continue;
 			// 内置编辑后又格式化：工具窗口开始时必须正好接上该编辑的内容和版本。
 			if (side === "before" && run.files.has(path)) continue;
+			if (side === "after" && witness.tail) continue;
 			const group = groups.get(witness[side]) ?? []; group.push(path); groups.set(witness[side], group);
 		}
 		for (const [id, group] of groups) {
@@ -91,6 +104,20 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 				!matches(run.files.get(path)!.after, entries.get(path)?.entry, filesBackend)) allowed.delete(path);
 		}
 	}
+	const tails = new Map<ManifestId, string[]>();
+	for (const [path, witness] of run.witnesses) {
+		if (!allowed.has(path) || !witness.tail) continue;
+		const group = tails.get(witness.after) ?? []; group.push(path); tails.set(witness.after, group);
+	}
+	for (const [id, group] of tails) {
+		const snapshot = await store.loadManifest(id, { immutable: true });
+		const entries = await readScopedEntries(store, snapshot, new Set(group), true);
+		for (const path of group) {
+			const tail = run.witnesses.get(path)!.tail!;
+			if (!matches(tail.before, entries.get(path)?.entry, filesBackend) ||
+				!matches(tail.after, right.get(path)?.entry, filesBackend)) allowed.delete(path);
+		}
+	}
 	const files: ManualFile[] = [];
 	for (const path of allowed) {
 		const a = left.get(path)?.entry, b = right.get(path)?.entry;
@@ -102,6 +129,8 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 		if (!head) continue;
 		await assertNoSymlinkParents(ownership.workspace, [path]);
 		const stamp = await fileStamp(ownership.workspace, path, b !== undefined);
+		const observed = witness?.tail?.stamp ?? witness?.stamp;
+		if (witness && !sameTarget(observed, stamp)) continue;
 		const prior = write ? proven?.before : witness?.preceding;
 		if (stamp) files.push({ path, status: a ? b ? "修改" : "删除" : "新增", stamp, head,
 			...(!witness && proven ? { proven } : {}), ...(prior ? { prior } : {}),
@@ -115,12 +144,12 @@ export async function freezeManualDraft(store: SnapshotStore, ownership: Workspa
 /** 在工作区锁和工具栅栏内复核用户选中的文件。只发布版本索引，不写工作区。 */
 export async function admitManualFiles(store: SnapshotStore, ownership: WorkspaceOwnership, restore: RestoreEngine,
 	before: SnapshotManifest, after: SnapshotManifest, live: SnapshotManifest, files: readonly ManualFile[],
-	mergeBases?: ReadonlyMap<string, string>, claimBudgetMs?: number): Promise<PathVersion[]> {
+	mergeBases?: ReadonlyMap<string, string>, claimBudgetMs?: number, availableOnly = false): Promise<PathVersion[]> {
 	const paths = files.map((f) => f.path), scope = new Set(paths);
 	await ownership.assertOwned(paths);
 	if (live.topologyFingerprint !== after.topologyFingerprint) throw new WriteConflict(paths);
 	const conflicts = await restore.manifestConflicts(after, live, paths);
-	if (conflicts.length) throw new WriteConflict(conflicts);
+	if (conflicts.length && !availableOnly) throw new WriteConflict(conflicts);
 	await allCompleted([store.assertComplete(before.manifestId, paths), store.assertComplete(after.manifestId, paths)]);
 	const [a, b] = await allCompleted([readScopedEntries(store, before, scope, true), readScopedEntries(store, after, scope, true)] as const);
 	const digest = async (snapshot: SnapshotManifest, entries: Entries, path: string) => {
@@ -142,11 +171,17 @@ export async function admitManualFiles(store: SnapshotStore, ownership: Workspac
 			after: `${await digest(after, b, f.path)}:${f.afterNonce}` });
 	}
 	const transitions = versions.map((v, i) => ({ ...v, before: files[i]!.head }));
-	const invalid = await ownership.versions.conflicts(transitions, true);
-	if (invalid.length) throw new WriteConflict(invalid);
+	const invalid = new Set([...conflicts, ...await ownership.versions.conflicts(transitions, true)]);
 	await assertNoSymlinkParents(ownership.workspace, paths);
-	for (const f of files) if (await fileStamp(ownership.workspace, f.path, f.status !== "删除") !== f.stamp) throw new WriteConflict([f.path]);
+	for (const f of files) {
+		const stamp = await fileStamp(ownership.workspace, f.path, f.status !== "删除");
+		// 用户确认时允许同一文件只更新时间。内容、权限、父目录、版本头和文件身份仍须完全匹配。
+		if (claimBudgetMs === undefined ? stamp !== f.stamp : !sameTarget(f.stamp, stamp)) invalid.add(f.path);
+	}
+	if (invalid.size && !availableOnly) throw new WriteConflict([...invalid]);
+	const accepted = versions.filter(v => !invalid.has(v.path));
+	if (!accepted.length) return [];
 	await ownership.claim(claimBudgetMs === undefined ? undefined : Date.now() + claimBudgetMs);
-	await ownership.versions.advance(transitions.filter((v) => v.before !== v.after));
-	return versions;
+	await ownership.versions.advance(transitions.filter((v) => !invalid.has(v.path) && v.before !== v.after));
+	return accepted;
 }

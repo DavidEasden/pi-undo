@@ -166,7 +166,28 @@ it("二进制只写修改块，删除和改名记入同一操作表", async () =
 	} finally { await store.discardObservations(); await discovery.dispose(); }
 });
 
-it("大文件延迟重做：拒绝外部覆盖和缺失；首次撤销先备份，日志中断后现场完整，重启可重做", async () => {
+it("大文件延迟重做：外部覆盖、删除和同字节重建均不认领为原文件", async () => {
+	const t = await fixture();
+	let h = await t.open();
+	try {
+		const content = "x".repeat(8192), cp = await t.write(h, content);
+		const { log, exists } = await t.locate(cp.afterManifestId);
+		const file = h.session.sessionFile!;
+		await t.close(h); h = await t.open(file);
+		for (const value of ["外部写入", null, content]) {
+			if (value === null) await unlink(t.path);
+			else await writeFile(t.path, value);
+			await h.session.prompt("/undo");
+			expect(h.notices.at(-1)?.text).toContain("write_conflict");
+			if (value === null) await expect(readFile(t.path)).rejects.toMatchObject({ code: "ENOENT" });
+			else expect(await readFile(t.path, "utf8")).toBe(value);
+			expect(exists(log.steps[0].after.objectId)).toBe(false);
+			expect(h.runtime().controller.history().undoCount).toBe(1);
+		}
+	} finally { await t.close(h); }
+});
+
+it("大文件延迟重做：首次撤销先备份，日志中断后现场完整，重启可重做", async () => {
 	const t = await fixture();
 	let h = await t.open();
 	try {
@@ -180,12 +201,8 @@ it("大文件延迟重做：拒绝外部覆盖和缺失；首次撤销先备份�
 		await t.close(h);
 		expect(await measureFileHistory(t.sessionDir)).toMatchObject({ skipped: { deferred: 1 }, blobs: 0 });
 		h = await t.open(file);
-		await writeFile(t.path, "外部写入"); await h.session.prompt("/undo");
-		expect(await readFile(t.path, "utf8")).toBe("外部写入");
-		await unlink(t.path); await h.session.prompt("/undo");
-		expect(exists(id)).toBe(false);
-		expect(h.runtime().controller.history().undoCount).toBe(1);
-		await writeFile(t.path, content);
+		// 在原文件上恢复内容，不要把删除后重建的另一个文件当作延迟备份来源。
+		await writeFile(t.path, "外部写入"); await writeFile(t.path, content);
 		const fault = vi.spyOn(JournalStore.prototype, "prepare").mockRejectedValueOnce(new Error("模拟事务落盘失败"));
 		await h.session.prompt("/undo");
 		expect(fault, JSON.stringify(h.notices).slice(-400)).toHaveBeenCalled();

@@ -7,7 +7,9 @@ import { FRAGMENT_BYTES } from "./text-fragments.ts";
 
 // 只接受可以逐字验证输出的完整语句，不执行脚本，也不据此缩小工具锁范围。
 const word = String.raw`('[^';&\n]*'|"[^"$\x60\\;&\n]*"|[\p{L}\p{N}\p{M}_+.,/:%=-]+)`;
-const redirect = new RegExp(`^(printf|echo)[ \\t]+${word}(?:[ \\t]+${word})?[ \\t]*(>>?)[ \\t]*${word}$`, "u");
+// 引号内的分号和 & 是源代码正文，不是命令分隔符。仅在整条重定向完整匹配时接受。
+const argument = String.raw`('[^'\n]*'|"[^"$\x60\\\n]*"|[\p{L}\p{N}\p{M}_+.,/:%=-]+)`;
+const redirect = new RegExp(`^(printf|echo)[ \\t]+${argument}(?:[ \\t]+${argument})?[ \\t]*(>>?)[ \\t]*${word}$`, "u");
 const remove = new RegExp(`^rm[ \\t]+(?:--[ \\t]+)?${word}$`, "u");
 const move = new RegExp(`^mv[ \\t]+(?:--[ \\t]+)?${word}[ \\t]+${word}$`, "u");
 const literal = (value: string) => /^["']/.test(value) ? value.slice(1, -1) : value;
@@ -51,7 +53,8 @@ const touch = new RegExp(`^touch[ \\t]+(?:--[ \\t]+)?${word}$`, "u");
 
 export function bashOutputs(command: unknown) {
 	if (typeof command !== "string" || command.length > 128 * 1024 || /[^\S \t\n]/u.test(command)) return;
-	const statements = command.trim().split(/&&|;|\n/).map((s) => s.trim());
+	const line = command.trim();
+	const statements = redirect.test(line) ? [line] : line.split(/&&|;|\n/).map((s) => s.trim());
 	if (statements.length > 512) return;
 	const outputs: { path: string; bytes?: Buffer | null; append?: boolean }[] = [];
 	for (let i = 0; i < statements.length; i++) {
@@ -99,8 +102,33 @@ function literalOutputs(command: unknown) {
 	return outputs;
 }
 
+// 脚本仍执行完整观察。只为整个程序都能静态读出的字面量写入签发预期值，不执行或导入脚本。
+function scriptOutputs(command: unknown) {
+	if (typeof command !== "string" || command.length > 128 * 1024 || /[\r\0]/.test(command)) return;
+	const heredoc = /^(python3?|node)(?: -)?\s*<<\s*'([A-Za-z_]\w*)'\n([\s\S]*)\n\2\n?$/.exec(command);
+	const inline = /^(python3? -c|node -e) (?:'([^']*)'|"([^"$\x60\\]*)")$/.exec(command);
+	const body = heredoc?.[3] ?? inline?.[2] ?? inline?.[3];
+	if (!body || (heredoc && body.split("\n").includes(heredoc[2]!))) return;
+	const python = command.startsWith("python");
+	const statements = body.split(/[;\n]/).map(s => s.trim()).filter(Boolean);
+	if (python) {
+		if (statements.shift() !== "from pathlib import Path") return;
+	} else if (/^(?:const|let|var) fs\s*=\s*require\((['"])(?:node:)?fs\1\)$/.test(statements[0] ?? "")) statements.shift();
+	else if (statements.some(line => !line.startsWith("require("))) return;
+	if (!statements.length || statements.length > 512) return;
+	const outputs: { path: string; bytes: Buffer; append?: boolean }[] = [];
+	for (const line of statements) {
+		const match = python
+			? /^Path\((['"])([^'"\\]+)\1\)\.write_text\((['"])([^'"\\]*)\3(?:,\s*encoding=(?:'utf-8'|"utf-8"))?\)$/.exec(line)
+			: /^(?:fs|require\((?:'fs'|"fs"|'node:fs'|"node:fs")\))\.writeFileSync\((['"])([^'"\\]+)\1,\s*(['"])([^'"\\]*)\3(?:,\s*(?:'utf8'|"utf8"))?\)$/.exec(line);
+		if (!match) return;
+		outputs.push({ path: match[2]!, bytes: Buffer.from(match[4]!) });
+	}
+	return outputs;
+}
+
 export async function prepareBashOutputs(cwd: string, command: unknown): Promise<BashOutput[] | undefined> {
-	const parsed = bashOutputs(command) ?? literalOutputs(command);
+	const parsed = bashOutputs(command) ?? literalOutputs(command) ?? scriptOutputs(command);
 	if (!parsed) return;
 	const outputs: BashOutput[] = [];
 	try {

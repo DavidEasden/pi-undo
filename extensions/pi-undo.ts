@@ -254,7 +254,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				context.ui.notify("文件序号无效或重复，未补记。", "warning"); return;
 			}
 			if (runtime !== active || generation !== commandGeneration) return;
-			const result = await active.controller.confirmManual(preview.id, indexes.map((i) => preview.files[i - 1]!.path));
+			const result = await active.controller.confirmManual(preview.id, indexes.map((i) => preview.files[i - 1]!.path),
+				undo && (value === "all" || value === "全部"));
 			if (runtime !== active || generation !== commandGeneration) return;
 			if (result.code === "ok" && undo) return true;
 			if (result.code === "ok") context.ui.notify(indexes.length ? `已为本轮补记 ${indexes.length} 个文件的撤销点，未修改文件。` : "已跳过待确认文件。", "info");
@@ -362,7 +363,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			const checkpoint = checkpoints[checkpoints.length - position]!;
 			const uncertain = (checkpoint.review?.length ?? 0) + (checkpoint.unverifiedCount ?? 0);
 			const label = runLabel(checkpoint.rawPrompt, position) + (checkpoint.review?.length
-				? `（含 ${checkpoint.review.length} 个${checkpoint.reviewOptional ? "可补记" : "待确认"}文件）` : "") +
+				? `（含 ${checkpoint.review.length} 个待确认文件）` : "") +
 				(checkpoint.unverifiedCount ? `（另有 ${checkpoint.unverifiedCount} 项来源无法核验）` : "");
 			try {
 				let afterManifestId = checkpoint.afterManifestId;
@@ -592,7 +593,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			if (!active.controller.captureFailed() || captureFailureNotified) return;
 			captureFailureNotified = true;
 			const reason = active.controller.captureFailureReason();
-			context.ui.notify(`输入前快照失败${reason ? `（${reason}）` : ""}，本轮不可撤回。若工作区身份已变化，请运行 /undo-recover。`, "warning");
+			context.ui.notify(`输入前快照失败${reason ? `（${reason}）` : ""}，可运行 /undo 尝试从独立回执恢复本轮。若工作区身份已变化，请运行 /undo-recover。`, "warning");
 		};
 		pi.on("session_start", async (_event: unknown, context: ExtensionContext) => { await initialize(context); });
 		pi.on("input", async (event: InputEvent, context: ExtensionContext) => {

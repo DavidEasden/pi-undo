@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { writeJsonAtomic } from "./atomic-fs.ts";
 import { canonicalJson, checksum, validWriteToken } from "./encoding.ts";
 import type { FileVersions } from "./file-versions.ts";
-import { fileStamp } from "./manual-checkpoint.ts";
+import { fileIdentity, fileStamp } from "./manual-checkpoint.ts";
 import { MAX_MANUAL_PATHS, type PathVersion } from "./model.ts";
 import { allCompleted, rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkParents } from "./path-safety.ts";
@@ -35,7 +35,7 @@ export interface SiblingMerge {
 }
 export interface SiblingWindow { finish(): Promise<SiblingMerge | undefined>; close(): Promise<void> }
 
-/** 打开真实 HEAD 日志的尾部。即使同一工具删除工作树，仍可从原 inode 核验此次新增的一条记录。 */
+/** 打开真实 HEAD 日志的尾部。即使同一工具删除工作树，仍可从原 inode 核验此次追加的记录。 */
 async function openLog(dir: string) {
 	const path = join(dir, "logs", "HEAD");
 	if (await realpath(path) !== path) return;
@@ -71,6 +71,18 @@ async function readRange(handle: FileHandle, position: number, length: number) {
 function movement(log: string | undefined) {
 	const match = log && /^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) [^\r\n\t]+\t([^\r\n\t]+)\n$/.exec(log);
 	return match ? { from: match[1]!, to: match[2]!, action: match[3]! } : undefined;
+}
+
+// 同一个 Bash 可以分批提交。每一步都必须是原工作树 HEAD 上首尾相接的普通提交。
+function committedHead(log: string | undefined, from: string) {
+	if (log === undefined || !log.endsWith("\n")) return;
+	let head = from;
+	for (const line of log.slice(0, -1).split("\n")) {
+		const entry = movement(line + "\n");
+		if (!entry || entry.from !== head || entry.to === head || !entry.action.startsWith("commit: ")) return;
+		head = entry.to;
+	}
+	return head;
 }
 
 async function gone(path: string): Promise<boolean> {
@@ -133,6 +145,15 @@ export class SiblingWrites {
 
 	async observeOutputs() {
 		if (!this.includeCommittedOutputs) return;
+		// 仅本轮新建的旁置树允许脚本在工具窗口内就地格式化内置写入。
+		// 放弃过期的内容回执，改按脚本产物核验后续提交。窗口外改动仍由 unchanged 拒绝。
+		for (const [path, entry] of this.files) {
+			const stamp = await fileStamp(this.binding.root, path, true);
+			if (stamp === entry.stamp) continue;
+			if (!fileIdentity(stamp) || fileIdentity(stamp) !== fileIdentity(entry.stamp) ||
+				await this.versions.head(path) !== entry.version.after) { this.invalid = true; return; }
+			this.files.delete(path);
+		}
 		const dirty = await this.pendingOutputs();
 		if (!dirty) this.invalid = true;
 		else this.dirty = dirty;
@@ -151,7 +172,7 @@ export class SiblingWrites {
 			const scriptBase = previous?.scriptBase ?? (this.includeCommittedOutputs && !!output);
 			this.dirty.delete(path);
 			const collapse = previous && sameId(previous.before, right) ? previous.version : undefined;
-			const v = (await this.versions.record([{ path, before, after, collapse }])).get(path)!;
+			const v = (await this.versions.record([{ path, before, after, stamp, collapse }])).get(path)!;
 			if (previous && previous.version.after !== v.before) { this.invalid = true; return; }
 			this.files.set(path, { before: previous ? previous.before : left, after: right, stamp, scriptBase,
 				version: previous ? { ...v, before: previous.version.before } : v });
@@ -183,19 +204,18 @@ export class SiblingWrites {
 			return { close: async () => { await allCompleted([main.close(), source.close()]); }, finish: async () => {
 				try {
 					const change = await main.appended(false), m = movement(change);
-					const tail = await source.appended(true), commit = movement(tail);
+					const tail = await source.appended(true), commit = committedHead(tail, info.sourceHead);
 					if (change === "") {
 						if (tail !== "") {
-							if (!commit || commit.from !== info.sourceHead || !commit.action.startsWith("commit: ")) { this.invalid = true; return; }
-							this.sourceHead = commit.to;
+							if (!commit) { this.invalid = true; return; }
+							this.sourceHead = commit;
 						}
 						await this.observeOutputs();
 						return;
 					}
 					if (this.invalid || !m || m.from !== info.mainHead || m.to === m.from ||
 						![`merge ${info.branch}: Fast-forward`, `merge refs/heads/${info.branch}: Fast-forward`].includes(m.action)) return;
-					if (info.sourceHead === m.to ? tail !== "" : !commit || commit.from !== info.sourceHead ||
-						commit.to !== m.to || !commit.action.startsWith("commit: ")) return;
+					if (info.sourceHead === m.to ? tail !== "" : commit !== m.to) return;
 					const current = await this.discovery.siblingCheckout(this.workspace, info.root);
 					if (current && commit) await this.observeOutputs();
 					if (current ? current.key !== info.key || current.sourceHead !== m.to || current.mainHead !== m.to || !await this.unchanged()
