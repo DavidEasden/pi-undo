@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalJson, checksum } from "../src/encoding.ts";
+import { systemExternalCandidatePaths } from "../src/external-directory.ts";
 import { isCheckpointAfterPending } from "../src/controller.ts";
 import { prepareCheckpointDiff } from "../src/diff-view.ts";
 import { GitRunner } from "../src/git-runner.ts";
@@ -38,6 +39,73 @@ afterEach(async () => {
 });
 
 describe("Pi runtime restart", () => {
+	it.for(["git", "files"])("%s 后端在 workspace 包含会话目录时仍能在工作区外初始化并撤销", async (backend) => {
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+		const fixture = await liveOperationFixture({ sessionInsideWorkspace: true });
+		await writeFile(join(fixture.root, ".pi-undo-workspaces-v1"), "占位");
+		await writeFile(join(fixture.root, ".pi-undo-sessions"), "占位");
+		const sessionDir = fixture.context.sessionManager.getSessionDir();
+		const externalDirs = [
+			...await systemExternalCandidatePaths(join(sessionDir, ".pi-undo"), fixture.workspace, "store"),
+			...await systemExternalCandidatePaths(join(sessionDir, "test-workspaces"), fixture.workspace, "workspace-registry", { disjoint: true }),
+		];
+		let runtime: Awaited<ReturnType<typeof createRuntime>> | undefined;
+		try {
+			runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
+			expect(runtime.controller.history()).toEqual({ undoCount: 0, redoCount: 0, locked: false });
+			expect(await runtime.controller.prepareInput("创建文件", { streaming: false })).toEqual({ action: "continue" });
+			await runtime.controller.beforeAgentStart();
+			const startEntryId = fixture.manager.getLeafId();
+			fixture.appendSessionEntry({
+				type: "message", id: "user-home", parentId: startEntryId,
+				message: { role: "user", content: "创建文件" },
+			});
+			await writeFile(join(fixture.workspace, "created.txt"), "created\n");
+			fixture.appendSessionEntry({
+				type: "message", id: "assistant-home", parentId: "user-home",
+				message: { role: "assistant", content: [] },
+			});
+			await runtime.controller.agentSettled();
+			expect(runtime.controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+			expect(runtime.controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["created.txt"]);
+			runtime.setCommandContext(fixture.commandContext as any);
+			expect(await runtime.controller.undo()).toMatchObject({ code: "ok", changedFiles: 1 });
+			await expect(readFile(join(fixture.workspace, "created.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+			const sessionText = await readFile(join(sessionDir, "session.jsonl"), "utf8");
+			expect(sessionText).toContain('"user-home"');
+			expect(sessionText).toContain('"assistant-home"');
+			expect(sessionText).toContain('"pi-undo:cursor"');
+		} finally {
+			if (runtime !== undefined) await disposeRuntime(runtime);
+			for (const directory of externalDirs) await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("无会话模式在 home 工作区下仍能继续撤销", async () => {
+		const fixture = await liveOperationFixture({ sessionInsideWorkspace: true });
+		vi.spyOn(fixture.manager, "getSessionFile").mockReturnValue(undefined as unknown as string);
+		vi.stubEnv("PI_CODING_AGENT_DIR", fixture.workspace);
+		await writeFile(join(fixture.root, ".pi-undo-sessions"), "占位");
+		await writeFile(join(fixture.root, ".pi-undo-workspaces-v1"), "占位");
+		const sessionDir = fixture.context.sessionManager.getSessionDir();
+		const externalDirs = [
+			...await systemExternalCandidatePaths(join(fixture.workspace, ".pi-undo"), fixture.workspace, "store"),
+			...await systemExternalCandidatePaths(join(sessionDir, "test-workspaces"), fixture.workspace, "workspace-registry", { disjoint: true }),
+		];
+		let runtime: Awaited<ReturnType<typeof createRuntime>> | undefined;
+		try {
+			runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
+			await runSessionlessWrite(runtime, fixture as any, fixture.workspace, "created.txt", "created\n", "创建文件");
+			expect(runtime.controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
+			runtime.setCommandContext(fixture.commandContext as any);
+			expect(await runtime.controller.undo()).toMatchObject({ code: "ok", changedFiles: 1 });
+			await expect(readFile(join(fixture.workspace, "created.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			if (runtime !== undefined) await disposeRuntime(runtime);
+			for (const directory of externalDirs) await rm(directory, { recursive: true, force: true });
+		}
+	});
+
 	it("无会话模式可在工作区外写入 cursor 并完成撤销、重做", async () => {
 		const fixture = await liveOperationFixture();
 		vi.spyOn(fixture.manager, "getSessionFile").mockReturnValue(undefined as unknown as string);
@@ -672,12 +740,13 @@ async function runSessionlessWrite(
 	await runtime.controller.agentSettled();
 }
 
-async function liveOperationFixture() {
+async function liveOperationFixture(options: { readonly sessionInsideWorkspace?: boolean } = {}) {
 	const root = await mkdtemp(join(tmpdir(), "pi-undo-runtime-live-"));
 	temporaryRoots.push(root);
 	const workspace = join(root, "workspace");
-	const sessionDir = join(root, "sessions");
-	await Promise.all([mkdir(workspace, { recursive: true }), mkdir(sessionDir, { recursive: true })]);
+	const sessionDir = options.sessionInsideWorkspace ? join(workspace, ".pi", "agent", "sessions") : join(root, "sessions");
+	await mkdir(workspace, { recursive: true });
+	await mkdir(sessionDir, { recursive: true });
 	const sessionFile = join(sessionDir, "session.jsonl");
 	const header = { type: "session", id: "session-live", timestamp: "2026-07-26T00:00:00.000Z", cwd: workspace };
 	await writeFile(sessionFile, `${JSON.stringify(header)}\n`);
@@ -728,7 +797,7 @@ async function liveOperationFixture() {
 			return { cancelled: false };
 		},
 	};
-	return { workspace, context, pi, manager, commandContext, appendSessionEntry };
+	return { root, workspace, context, pi, manager, commandContext, appendSessionEntry };
 }
 
 async function runtimeFixture(

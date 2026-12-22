@@ -169,6 +169,7 @@ function isIgnored(path: string, directory: boolean, rules: readonly RuleSet[]):
 
 export async function scanFileWorkspace(
 	cwd: string, scope: FileScope, excluded: ReadonlySet<string>, needIgnoredProof: boolean,
+	ignoredPaths: ReadonlySet<string> = new Set(),
 ) {
 	const visible: FileCandidate[] = [];
 	const ignored: string[] = [];
@@ -199,6 +200,7 @@ export async function scanFileWorkspace(
 				const path = safeFilePath(cwd, prefix + entry.name);
 				if (!scope.intersects(path)) continue;
 				const dir = entry.isDirectory();
+				if (ignoredPaths.has(path)) continue;
 				if (isIgnored(path, dir, rules)) {
 					// 记录实际遇到的边界，不宣称知道其内容；恢复不能修改边界两侧未共同管理的子树。
 					if (needIgnoredProof && !excluded.has(path)) ignored.push(path);

@@ -13,7 +13,7 @@ import { createOperationScope, runWithOperationContext } from "../src/operation-
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { bindSnapshotBackend, sessionPrivateRoot } from "../src/snapshot-backend.ts";
-import { SnapshotStore } from "../src/snapshot-store.ts";
+import { isWithin, SnapshotStore } from "../src/snapshot-store.ts";
 import { writeFile as fixtureFile } from "./fixtures.ts";
 
 const roots: string[] = [];
@@ -477,6 +477,38 @@ describe("文件快照后端", () => {
 		const identity = { path: join(root, "volatile-session.jsonl"), headerChecksum: checksum("volatile") };
 		const privateRoot = await sessionPrivateRoot(undefined, cwd, cwd, identity);
 		expect(privateRoot).toBe(join(root, ".pi-undo-sessions"));
+	});
+
+	it("workspace 包含会话私有目录时退到工作区外的确定性目录", async () => {
+		const { cwd } = await fixture();
+		const sessionDir = join(cwd, ".pi", "agent", "sessions");
+		await mkdir(sessionDir, { recursive: true });
+		const file = join(sessionDir, "会话.jsonl");
+		await writeFile(file, "{}\n");
+		const identity = { path: file, headerChecksum: checksum("会话") };
+		const privateRoot = await sessionPrivateRoot(file, sessionDir, cwd, identity);
+		try {
+			expect(isWithin(cwd, privateRoot)).toBe(false);
+			expect(await sessionPrivateRoot(file, sessionDir, cwd, identity)).toBe(privateRoot);
+			expect(await bindSnapshotBackend(privateRoot, cwd, identity, [], "files")).toBe("files");
+		} finally {
+			await rm(privateRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("无会话模式在工作区兄弟目录不可用时仍选择工作区外目录", async () => {
+		const { root, cwd } = await fixture();
+		await writeFile(join(root, ".pi-undo-sessions"), "占位");
+		const identity = { path: join(root, "volatile-session.jsonl"), headerChecksum: checksum("volatile") };
+		const privateRoot = await sessionPrivateRoot(undefined, join(cwd, ".pi", "agent"), cwd, identity);
+		try {
+			expect(isWithin(cwd, privateRoot)).toBe(false);
+			expect(privateRoot).not.toBe(join(root, ".pi-undo-sessions"));
+			expect(await sessionPrivateRoot(undefined, join(cwd, ".pi", "agent"), cwd, identity)).toBe(privateRoot);
+			expect(await bindSnapshotBackend(privateRoot, cwd, identity, [], "files")).toBe("files");
+		} finally {
+			await rm(privateRoot, { recursive: true, force: true });
+		}
 	});
 
 	it.skipIf(process.platform === "win32")("拒绝把私有目录直接放在工作区或通过链接重定向进去", async () => {

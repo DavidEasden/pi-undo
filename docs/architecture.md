@@ -5,12 +5,12 @@
 - `extensions/pi-undo.ts` 处理 Pi 事件及扩展命令，`src/pi-runtime.ts` 连接会话、工作区和存储。
 - `src/controller.ts` 协调撤销与重做，`src/checkpoint-run.ts` 管理输入轮次、检查点和游标，`src/session-history.ts` 重建会话历史并按 ID 筛选分支。每次重建或导航使用当前条目，候选仍需通过会话身份、分支和校验和核验。
 - `src/restore-plan.ts` 根据已校验的清单生成恢复计划，`src/restore-engine.ts` 负责应用、核验和补偿。
-- `src/snapshot-store.ts` 与 `src/filesystem-snapshot-store.ts` 分别处理 Git 和文件快照。`src/git-object-compactor.ts` 负责私有 Git 对象打包，`src/storage-maintenance.ts` 负责空间统计与清理，`src/native-object-dedup.ts` 在快照库锁内安排去重。`native/pi-undo-fs/src/dedup.rs` 沿用 APFS 专用克隆；`src/object-pool.ts` 处理其他支持卷的共享和释放。
+- `src/external-directory.ts` 负责在工作区外选择、创建并核验可写私有目录。`src/snapshot-store.ts` 与 `src/filesystem-snapshot-store.ts` 分别处理 Git 和文件快照。`src/git-object-compactor.ts` 负责私有 Git 对象打包，`src/storage-maintenance.ts` 负责空间统计与清理，`src/native-object-dedup.ts` 在快照库锁内安排去重。`native/pi-undo-fs/src/dedup.rs` 沿用 APFS 专用克隆；`src/object-pool.ts` 处理其他支持卷的共享和释放。
 - `src/journal.ts`、`src/mutation-journal.ts`、`src/durable-pack.ts` 和 `src/recovery.ts` 负责事务阶段、逐文件日志、持久恢复包和崩溃恢复。
 
 ## 工作原理
 
-扩展在 Pi 会话目录下保存私有状态。
+扩展在 Pi 会话目录下保存私有状态。若配置的会话目录位于工作区内（例如 workspace 为 home），私有状态退到工作区外的确定性目录，工作区内的 Pi 会话文件不进入快照与变更探测。
 
 ```text
 <sessionDir>/.pi-undo/

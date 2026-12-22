@@ -274,6 +274,8 @@ export interface SnapshotStoreOptions {
 	readonly ignoredProofPath?: "git" | "partition";
 	/** 仅供测试或受控调优：0 禁用 blob 内存缓存。 */
 	readonly blobCacheMaxBytes?: number;
+	/** 持久忽略的工作区相对路径（目录按子树忽略，不进入快照、可见路径和恢复复核），用于 workspace 内的 Pi 会话文件。 */
+	readonly ignoredPaths?: readonly string[];
 	/** 仅供测试或受控调优：0 禁用 loose object 合并。 */
 	readonly compactMinLooseObjects?: number;
 	/** 阈值持续达到多久后才真正合并；默认 5 分钟。 */
@@ -421,6 +423,7 @@ export class SnapshotStore {
 	private readonly ignoredProofCost = new Map<string, { partitionMs?: number; gitMs?: number; preferFreshNative?: boolean }>();
 	/** 仅供测试：固定证明路径，跳过自适应采样。 */
 	private readonly forcedIgnoredProofPath?: "git" | "partition";
+	protected readonly ignoredPaths: readonly string[];
 	/** check-ignore 探针结果缓存；同一进程内同一 cwd 只验证一次，失败不缓存。 */
 	private readonly validatedIgnoreQueries = new Set<string>();
 	private readonly leafCacheDirectoriesLoaded = new Set<string>();
@@ -430,6 +433,7 @@ export class SnapshotStore {
 	private nextTemporarySweep = 0;
 
 	constructor(options: SnapshotStoreOptions = {}) {
+		this.ignoredPaths = options.ignoredPaths ?? [];
 		this.storeRoot = resolve(options.storeRoot ?? join(tmpdir(), "pi-undo-snapshot-store"));
 		this.storesRoot = join(this.storeRoot, "stores");
 		this.dedup = new NativeObjectDedup(options.sessionsRoot);
@@ -449,6 +453,10 @@ export class SnapshotStore {
 		if (!Number.isSafeInteger(this.blobCacheMaxBytes) || this.blobCacheMaxBytes < 0) {
 			throw new Error("blob 内存缓存预算必须是非负整数");
 		}
+	}
+
+	protected ignoredExclusions(workspaceIdentity: string): string[] {
+		return captureExclusions(workspaceIdentity, this.ignoredPaths);
 	}
 
 	static supportsValidatedBlobBatch(store: SnapshotStore): boolean {
@@ -548,7 +556,10 @@ export class SnapshotStore {
 		const pending = this.observation ??= (async () => {
 			const base = await realpath(tmpdir());
 			const dir = await mkdtemp(join(isWithin(topology.workspaceIdentity, base) ? this.storeRoot : base, "pi-undo-observe-"));
-			return new SnapshotStore({ storeRoot: dir, discovery: this.discovery, git: this.git, compactMinLooseObjects: 0 });
+			return new SnapshotStore({
+				storeRoot: dir, discovery: this.discovery, git: this.git, compactMinLooseObjects: 0,
+				ignoredPaths: this.ignoredPaths,
+			});
 		})();
 		// 创建失败不能把拒绝的 Promise 留给整轮。已建库的读取失败则必须保留先前的写前凭据。
 		const scratch = await pending.catch(error => {
@@ -727,7 +738,9 @@ export class SnapshotStore {
 					const objectClosure = treeObjectClosure(treeId, leaves);
 					if (treeObjectClosure(treeId, actual) !== objectClosure) throw new Error("私有写入凭据树不匹配");
 					await this.checkStoredObjects(git, treeId, actual);
-					const coverage = paths ? rootCaptureCoverage(root.relativeRoot, paths, topology.roots) : root.coverage;
+					const coverage = paths
+						? rootCaptureCoverage(root.relativeRoot, paths, topology.roots, this.ignoredExclusions(topology.workspaceIdentity))
+						: root.coverage;
 					return { ...root, treeId, objectClosure, coverage, ...(paths && ignoredPresentProof(coverage, [])) };
 				});
 				const coverage = paths ? captureCoverage(checked.workspaceIdentity, paths) : checked.coverage;
@@ -841,7 +854,9 @@ export class SnapshotStore {
 				ROOT_CAPTURE_CONCURRENCY,
 				async (root): Promise<{ readonly root: SnapshotRoot; readonly cacheUpdate?: VisibleLeafCacheUpdate }> => {
 					if (root.state !== "active") {
-						const coverage = incremental === undefined ? rootCaptureCoverage(root.relativeRoot, scope) : COMPLETE_COVERAGE;
+						const coverage = incremental === undefined
+							? rootCaptureCoverage(root.relativeRoot, scope, undefined, this.ignoredExclusions(topology.workspaceIdentity))
+							: COMPLETE_COVERAGE;
 						return {
 							root: snapshotRoot(root, {
 								treeId: null,
@@ -999,6 +1014,7 @@ export class SnapshotStore {
 			}
 		}
 		const artifactExclusions = captureExclusions(topology.workspaceIdentity, options.excludePaths);
+		const persistentExclusions = this.ignoredExclusions(topology.workspaceIdentity);
 		if (
 			baseline.workspaceIdentity !== topology.workspaceIdentity ||
 			baseline.topologyFingerprint !== topology.fingerprint ||
@@ -1024,7 +1040,7 @@ export class SnapshotStore {
 					baselineRoot.sourceIdentity !== root.sourceIdentity ||
 					baselineRoot.privateRepositoryId !== root.privateRepositoryId ||
 					(baselineRoot.gitlinkOid ?? null) !== (root.gitlinkOid ?? null) ||
-					baselineRoot.coverage !== rootCaptureCoverage(root.relativeRoot, scope, topology.roots) ||
+					baselineRoot.coverage !== rootCaptureCoverage(root.relativeRoot, scope, topology.roots, persistentExclusions) ||
 					!isGitIgnorePolicy(baselineRoot.ignorePolicy)
 				) {
 					return false;
@@ -1053,7 +1069,7 @@ export class SnapshotStore {
 				await this.validateIgnoreQuery(absoluteRoot, environment, root.gitBacked);
 
 				const requestedInclusions = rootScopePathspecs(root.relativeRoot, scope);
-				const exclusions = rootExclusions(topology, root.relativeRoot);
+				const exclusions = rootExclusions(topology, root.relativeRoot, persistentExclusions);
 				const exactExclusions = ownedArtifactExclusions(topology.roots, root.relativeRoot, artifactExclusions);
 				const inclusions = ownedRootInclusions(requestedInclusions, exclusions);
 				const entries = await this.readTreeEntries(gitDirectory, treeId);
@@ -1181,9 +1197,10 @@ export class SnapshotStore {
 				}),
 			)].sort(comparePaths);
 			const activeDirectory = transactionDirectory;
+			const persistentExclusions = this.ignoredExclusions(topology.workspaceIdentity);
 			const result = await mapConcurrentOrdered(topology.roots, ROOT_CAPTURE_CONCURRENCY, async (root) => {
 				if (root.state !== "active") return [];
-				const exclusions = rootExclusions(topology, root.relativeRoot);
+				const exclusions = rootExclusions(topology, root.relativeRoot, persistentExclusions);
 				const inclusions = ownedRootInclusions(rootScopePathspecs(root.relativeRoot, includePaths), exclusions);
 				if (inclusions === null) return [];
 				const gitDirectory = this.rootGitDirectory(storeDirectory, root);
@@ -2190,7 +2207,7 @@ export class SnapshotStore {
 		const indexPath = join(transactionDirectory, `${rootStoreId(root)}.index`);
 		const environment = privateGitEnvironment(gitDirectory, absoluteRoot, indexPath);
 		const requestedInclusions = rootScopePathspecs(root.relativeRoot, scope);
-		const exclusions = rootExclusions(topology, root.relativeRoot);
+		const exclusions = rootExclusions(topology, root.relativeRoot, this.ignoredExclusions(topology.workspaceIdentity));
 		const exactExclusions = ownedArtifactExclusions(topology.roots, root.relativeRoot, artifactExclusions);
 		const inclusions = ownedRootInclusions(requestedInclusions, exclusions);
 		const captureTree = async (retry = false) => {
@@ -2254,7 +2271,7 @@ export class SnapshotStore {
 		}
 		const gitDirectory = this.rootGitDirectory(this.storeDirectory(topology), root);
 		await this.assertNoAlternates(gitDirectory);
-		const exclusions = rootExclusions(topology, root.relativeRoot);
+		const exclusions = rootExclusions(topology, root.relativeRoot, this.ignoredExclusions(topology.workspaceIdentity));
 		const inclusions = ownedRootInclusions(rootScopePathspecs(root.relativeRoot, scope), exclusions);
 		const affected = (path: string) => inclusions !== null &&
 			(inclusions.length === 0 || inclusions.some((item) => isPathAtOrBelow(item, path)));
@@ -3804,11 +3821,14 @@ function rootScopePathspecs(rootPath: string, scope: readonly string[] | undefin
 	return result.size === 0 ? null : [...result].sort(comparePaths);
 }
 
-function rootExclusions(topology: RootTopology, root: string): string[] {
-	const exclusions = topology.roots.filter(r => isStrictRootAncestor(root, r.relativeRoot))
-		.map(r => rootRelativePath(root, r.relativeRoot));
-	if (root === "." && topology.excludedWorktrees) exclusions.push(...topology.excludedWorktrees);
-	return exclusions;
+function rootExclusions(topology: RootTopology, root: string, ignoredPaths: readonly string[] = []): string[] {
+	const exclusions = new Set(topology.roots.filter(r => isStrictRootAncestor(root, r.relativeRoot))
+		.map(r => rootRelativePath(root, r.relativeRoot)));
+	if (root === "." && topology.excludedWorktrees) for (const path of topology.excludedWorktrees) exclusions.add(path);
+	for (const directory of ignoredPaths) {
+		if (isStrictRootAncestor(root, directory)) exclusions.add(rootRelativePath(root, directory));
+	}
+	return [...exclusions];
 }
 
 function ownedRootInclusions(
@@ -3828,12 +3848,17 @@ function rootCaptureCoverage(
 	rootPath: string,
 	scope: readonly string[] | undefined,
 	roots?: readonly RootTopologyIdentity[],
+	ignoredPaths: readonly string[] = [],
 ): string {
 	const requestedInclusions = rootScopePathspecs(rootPath, scope);
-	if (roots === undefined) return rootCoverageFromInclusions(requestedInclusions);
-	const exclusions = roots
-		.filter((root) => isStrictRootAncestor(rootPath, root.relativeRoot))
-		.map((root) => rootRelativePath(rootPath, root.relativeRoot));
+	const exclusions = [
+		...(roots ?? [])
+			.filter((root) => isStrictRootAncestor(rootPath, root.relativeRoot))
+			.map((root) => rootRelativePath(rootPath, root.relativeRoot)),
+		...ignoredPaths
+			.filter((directory) => isStrictRootAncestor(rootPath, directory))
+			.map((directory) => rootRelativePath(rootPath, directory)),
+	];
 	return rootCoverageFromInclusions(ownedRootInclusions(requestedInclusions, exclusions));
 }
 

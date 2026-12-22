@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type { OriginReader } from "./fragment-lineage.ts";
 import { FRAGMENT_BYTES } from "./text-fragments.ts";
 import { readLeafEntries } from "./diff-view.ts";
@@ -11,9 +11,10 @@ import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { fileTopology, FilesystemDiscovery } from "./filesystem-workspace.ts";
+import { ensureExternalDirectory, systemExternalDirectory } from "./external-directory.ts";
 import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot, sessionlessPrivateRoot } from "./snapshot-backend.ts";
 import { changesNeedFullCapture, prepareSettlementScope, reviewScope } from "./settlement-scope.ts";
-import { assertStoreReady } from "./platform-fs.ts";
+import { assertStoreReady, logicalPath } from "./platform-fs.ts";
 import { writeJsonAtomic } from "./atomic-fs.ts";
 
 import type {
@@ -120,6 +121,23 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const ownership = await WorkspaceOwnership.open(
 		workspaceRegistryDir, context.cwd, privateRoot, recoveryDeadline,
 	);
+	const sessionsRoot = join(getAgentDir(), "sessions");
+	const ignoredPaths = await internalWorkspaceExclusions(ownership.workspace, [
+		sessionsRoot,
+		manager.getSessionDir(),
+		sessionFile,
+		sessionFile === undefined ? undefined : dirname(sessionFile),
+	]);
+	const isIgnoredWorkspacePath = (path: string) => ignoredPaths.some((ignored) => path === ignored || path.startsWith(ignored + "/"));
+	const filterIgnoredChanges = <T extends { readonly files: readonly string[]; readonly directories: readonly string[] }>(
+		changes: T | undefined,
+	): T | undefined => {
+		if (changes === undefined) return undefined;
+		const files = changes.files.filter((path) => !isIgnoredWorkspacePath(path));
+		const directories = changes.directories.filter((path) => !isIgnoredWorkspacePath(path));
+		if (files.length === changes.files.length && directories.length === changes.directories.length) return changes;
+		return { ...changes, files, directories } as T;
+	};
 	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
 	const emptyTopology = backend === "files" ? fileTopology(ownership.workspace) : emptyScopeTopology(ownership.workspace);
 	const initialTopology = options.deferRootDiscovery ? emptyTopology : await discovery.discover(context.cwd);
@@ -130,10 +148,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const ownedPaths = (paths: readonly string[]) => ownership.ownedPaths(paths);
 	// 使用工具回执的宿主直到首次可写工具才扫描；其他宿主沿用启动拓扑和常驻缓存预热。
 	if (!options.deferRootDiscovery) discovery.warmScanCache(initialTopology.workspaceIdentity);
-	const sessionsRoot = join(getAgentDir(), "sessions");
 	const store: SnapshotStore = discovery instanceof FilesystemDiscovery
-		? new FilesystemSnapshotStore(privateRoot, discovery, sessionsRoot)
-		: new SnapshotStore({ storeRoot: privateRoot, discovery, sessionsRoot });
+		? new FilesystemSnapshotStore(privateRoot, discovery, sessionsRoot, ignoredPaths)
+		: new SnapshotStore({ storeRoot: privateRoot, discovery, sessionsRoot, ignoredPaths });
 	// 工具窗口内每侧的真实 HEAD 独立绑定快照，不能从当前 HEAD 或按拓扑 fingerprint 覆盖的缓存倒推。
 	const toolTopologies = new WeakMap<SnapshotManifest, RootTopology>();
 	const progress = sessionless ? undefined : new ToolProgress(await realpath(privateRoot), session, sessionIdentity, ownership, store.exactFileModes === true);
@@ -942,7 +959,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		captureIncremental: async (before, scopePaths, cursor) => {
 			const paths = new Set(scopePaths);
 			const verifyChanges = async () => {
-				const changes = await discovery.changesSince(context.cwd, cursor);
+				const changes = filterIgnoredChanges(await discovery.changesSince(context.cwd, cursor));
 				if (changes?.trusted !== true || changes.instance !== cursor.instance || changes.sequence < cursor.sequence ||
 					changesNeedFullCapture([...changes.files, ...changes.directories]) ||
 					[...changes.files, ...changes.directories].some((path) => !paths.has(path))) {
@@ -960,7 +977,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		},
 		persistMaterializedAfter: (checkpoint, manifest) => afterIndex.save(checkpoint, manifest),
 		changeCursor: () => discovery.changeCursor(),
-		probeChanges: (cursor) => discovery.changesSince(context.cwd, cursor),
+		probeChanges: async (cursor) => filterIgnoredChanges(await discovery.changesSince(context.cwd, cursor)),
 		keepAlive: () => discovery.keepAlive(),
 		captureSafety: async (referenceManifestId, targetManifestId, scopePaths) => {
 			const [reference, target] = await allCompleted([
@@ -1263,11 +1280,30 @@ async function externalWorkspaceRegistryDirectory(directory: string, cwd: string
 	const candidate = await prospectiveCanonicalPath(directory);
 	if (!isWithin(fold(workspace), fold(candidate)) && !isWithin(fold(candidate), fold(workspace))) return directory;
 	const sibling = join(dirname(workspace), ".pi-undo-workspaces-v1");
-	const external = await prospectiveCanonicalPath(sibling);
-	if (isWithin(fold(workspace), fold(external)) || isWithin(fold(external), fold(workspace))) {
-		throw new Error("无法在 workspace 外选择 workspace registry");
+	if (await ensureExternalDirectory(sibling, workspace, { disjoint: true })) return sibling;
+	const external = await systemExternalDirectory(directory, workspace, "workspace-registry", { disjoint: true });
+	if (external !== undefined) return external;
+	throw new Error("无法在 workspace 外选择 workspace registry");
+}
+
+/** 工作区内的 Pi 会话目录不进入快照，避免撤销会话文件或把其他窗口的会话写入算成项目改动。 */
+async function internalWorkspaceExclusions(workspace: string, paths: readonly (string | undefined)[]): Promise<string[]> {
+	const root = await realpath(workspace);
+	const found = new Set<string>();
+	for (const path of paths) {
+		if (path === undefined) continue;
+		const canonical = await prospectiveCanonicalPath(path).catch(() => undefined);
+		if (canonical === undefined || canonical === root || !isWithin(root, canonical)) continue;
+		const relativePath = logicalPath(relative(root, canonical));
+		if (relativePath === "." || relativePath.split("/").some((part) => part.toLowerCase() === ".git")) continue;
+		found.add(relativePath);
 	}
-	return sibling;
+	const sorted = [...found].sort((left, right) => left.length - right.length || left.localeCompare(right));
+	const result: string[] = [];
+	for (const path of sorted) {
+		if (!result.some((parent) => path === parent || path.startsWith(parent + "/"))) result.push(path);
+	}
+	return result;
 }
 
 function fold(path: string): string {

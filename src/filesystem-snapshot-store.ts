@@ -108,8 +108,13 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	private readonly smallObjects = new NativeSmallObjectPublisher();
 	private readonly pendingBlobTrees = new Map<OperationContext | undefined, Map<ManifestId, Promise<BlobTree>>>();
 
-	constructor(private readonly privateRoot: string, private readonly workspace: FilesystemDiscovery, sessionsRoot?: string) {
-		super({ storeRoot: join(privateRoot, "files-v1"), discovery: workspace, sessionsRoot });
+	constructor(private readonly privateRoot: string, private readonly workspace: FilesystemDiscovery, sessionsRoot?: string,
+		ignoredPaths?: readonly string[]) {
+		super({ storeRoot: join(privateRoot, "files-v1"), discovery: workspace, sessionsRoot, ignoredPaths });
+	}
+
+	private ignoredDirectorySet(cwd: string): ReadonlySet<string> {
+		return new Set(this.ignoredExclusions(cwd));
 	}
 
 	protected override validateStoredManifest(value: unknown): SnapshotManifest {
@@ -212,12 +217,13 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		await this.checkTopology(topology);
 		const selection = new FileScope(cwd, scope);
 		const excluded = new Set(captureExclusions(cwd, options.excludePaths));
+		const ignoredPaths = this.ignoredDirectorySet(cwd);
 		return this.withCaptureStoreLock(cwd, async () => {
 			// 冷会话创建私有目录和同步目录链时即可读现场；有界写入器只在真正落盘前等目录就绪。
 			const blobsReady = this.directory(topology, true).then((dir) => join(dir, "blobs"));
 			const writer = this.blobWriter(blobsReady);
 			const [blobs, { scan, leaves }] = await allCompleted([blobsReady, (async () => {
-				const scan = await scanFileWorkspace(cwd, selection, excluded, true);
+				const scan = await scanFileWorkspace(cwd, selection, excluded, true, ignoredPaths);
 				const leaves = await captureWorkspaceLeaves(cwd, scan.visible, FILE_IO, async ({ path, symlink }, { bytes, stat }): Promise<FileLeaf> => {
 					if (!symlink && this.exactFileModes && (stat.mode & 0o7000n) !== 0n) {
 						throw new SnapshotStoreError("capture_failed", `文件具有不受支持的特殊权限位：${path}`, { retryable: false });
@@ -353,7 +359,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		await this.checkTopology(topology);
 		const cwd = topology.workspaceIdentity;
 		const scan = await scanFileWorkspace(cwd, new FileScope(cwd, options.includePaths),
-			new Set(captureExclusions(cwd, options.excludePaths)), false);
+			new Set(captureExclusions(cwd, options.excludePaths)), false, this.ignoredDirectorySet(cwd));
 		await scan.verify();
 		return scan.visible.map((entry) => entry.path).sort();
 	}
