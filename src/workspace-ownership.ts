@@ -469,10 +469,10 @@ export class WorkspaceOwnership {
 		try {
 			await this.checkIdentity();
 			if (checkout !== this.workspace && (dirname(checkout) !== dirname(this.workspace) || await realpath(checkout) !== checkout)) return;
-			const local = paths.map((p) => isAbsolute(p) && logicalPath(resolve(p)) === logicalPath(p) &&
-				!/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(p) ? logicalPath(relative(checkout, p)) : logicalPath(p));
-			// 特殊空格、别名和非常规路径都退回独立观察租约。
-			if (local.some((p) => p === "." || !/^[\p{L}\p{N}\p{M}_./ -]+$/u.test(p) ||
+			const local = paths.map((p) => isAbsolute(p) && logicalPath(resolve(p)) === logicalPath(p)
+				? logicalPath(relative(checkout, p)) : logicalPath(p));
+			// 路径已按宿主工具展开。不同空格和引号仍是不同的文件，不能折叠成同一快照路径。
+			if (local.some((p) => p === "." || !/^[\p{L}\p{N}\p{M}_./ @'’\u00a0\u2000-\u200a\u202f\u205f\u3000-]+$/u.test(p) ||
 				p.split("/").some((part) => part.toLowerCase() === ".git" || (process.platform === "win32" && windowsAlias(part))))) return;
 			await assertNoSymlinkParents(checkout, local);
 			for (const path of local) {

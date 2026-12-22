@@ -107,6 +107,7 @@ Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的�
 - [使用与维护](docs/operations.md)：多窗口、Bash 归属、手动补记、超时、恢复与存储。
 - [实现与开发](docs/architecture.md)：实现原理、源码安装、测试与性能基准。
 - [原生助手性能记录](docs/native-performance.md)
+- [Pi 1.11.0 兼容验证记录](docs/pi-1.11.0-validation.md)
 - [Pi 1.10.0 兼容验证记录](docs/pi-1.10.0-validation.md)
 
 ## 许可证

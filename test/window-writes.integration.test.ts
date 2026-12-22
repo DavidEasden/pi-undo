@@ -1,7 +1,8 @@
 import { lstat, mkdir, readdir, readFile, rename, unlink, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { createWriteToolDefinition, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createWriteToolDefinition, SessionManager, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as atomic from "../src/atomic-fs.ts";
@@ -27,6 +28,9 @@ import { createGitRepo } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, delay, setUpRun, waitForRecoveryDrain, type SdkHarness } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+const [major, minor] = VERSION.split(".").map(Number);
+const literalPaths = major > 1 || (major === 1 && minor >= 11);
 
 async function setup(backend: string) {
 	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
@@ -573,6 +577,61 @@ it.each(["write", "edit"])("同文件 %s 在另一窗口预检期间可完成，
 		await b.session.prompt("/redo"); await a.session.prompt("/redo");
 		expect(await t.disk("A")).toBe("甲 乙");
 	} finally { release(); await Promise.allSettled([first, second]); await t.dispose(); }
+});
+
+it.runIf(literalPaths)("edit 候选拼写与实际文件共用跨窗口锁，等待超时不写入", async () => {
+	const t = await setup("files");
+	const actual = "shot 1\u202fPM.txt";
+	try {
+		await writeFile(join(t.workspace, actual), "旧");
+		const h = await t.open();
+		const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
+		const held = await owner.acquireToolFence(undefined, [actual]);
+		vi.stubEnv("PI_UNDO_TOOL_WAIT_MS", "200");
+		const input = { path: "shot 1 PM.txt", edits: [{ oldText: "旧", newText: "新" }] };
+		try {
+			await call(h, "edit", input);
+			expect(await t.disk(actual)).toBe("旧"); expect(paths(h)).toEqual([]);
+			expect(JSON.stringify(h.session.messages)).toContain("等待写入锁超时");
+		} finally { await held.release(); }
+		await call(h, "edit", input); expect(paths(h)).toEqual([actual]);
+		await h.session.prompt("/undo"); expect(await t.disk(actual)).toBe("旧");
+	} finally { await t.dispose(); }
+});
+
+it.runIf(literalPaths)("codemode 的 edit 等待候选锁后重新选择，精确拼写优先且不认领另一窗口的文件", async () => {
+	const t = await setup("files");
+	try {
+		const path = "shot 1 PM.txt", alternative = "shot 1\u202fPM.txt";
+		await writeFile(join(t.workspace, alternative), "旧");
+		const h = await t.open(t.workspace, undefined, undefined, ["codemode"]);
+		const acquire = WorkspaceOwnership.prototype.acquireToolFence;
+		vi.spyOn(WorkspaceOwnership.prototype, "acquireToolFence").mockImplementationOnce(async function (this: WorkspaceOwnership, ...args) {
+			await writeFile(join(t.workspace, path), "旧文件");
+			return acquire.apply(this, args);
+		});
+		await call(h, "codemode", { code: 'return await tools.edit({path: "shot 1 PM.txt", edits: [{oldText: "旧", newText: "新"}]})' });
+		expect(paths(h)).toEqual([path]); expect(await t.disk(path)).toBe("新文件");
+		await h.session.prompt("/undo"); expect(await t.disk(path)).toBe("旧文件"); expect(await t.disk(alternative)).toBe("旧");
+	} finally { await t.dispose(); }
+});
+
+it.runIf(literalPaths)("同批候选拼写与精确拼写按调用顺序执行，保留首尾版本", async () => {
+	const t = await setup("files");
+	try {
+		const actual = "shot 1\u202fPM.txt";
+		await writeFile(join(t.workspace, actual), "旧");
+		const h = await t.open();
+		h.faux.setResponses([fauxAssistantMessage([
+			fauxToolCall("edit", { path: "shot 1 PM.txt", edits: [{ oldText: "旧", newText: "中" }] }),
+			fauxToolCall("edit", { path: actual, edits: [{ oldText: "中", newText: "新" }] }),
+			fauxToolCall("write", { path: "B", content: "另一份" }),
+		], { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+		await h.session.prompt("连续修改");
+		expect(await t.disk(actual)).toBe("新"); expect(paths(h)).toEqual(["B", actual]);
+		await h.session.prompt("/undo"); expect(await t.disk(actual)).toBe("旧"); expect(await t.disk("B")).toBe("0");
+		await h.session.prompt("/redo"); expect(await t.disk(actual)).toBe("新");
+	} finally { await t.dispose(); }
 });
 
 it.each(["write", "edit"])("同文件 %s 的锁外预演过期时，拒绝全文覆盖或重匹配独立片段", async (tool) => {
@@ -2058,12 +2117,79 @@ describe.each(["files", "git"])("实际窗口写入归属 / %s", (backend) => {
 		} finally { await t.dispose(); }
 	});
 
+	it("内置 edit 的候选拼写只归属实际目标，保留原始字节并直接撤销重做", async () => {
+		const t = await setup(backend);
+		try {
+			const original = "\ufeff第一行\r\n第二行\r\n", updated = original.replace("第二行", "新行");
+			const cases = [
+				["shot 1 PM.txt", "shot 1\u202fPM.txt"],
+				["d'ecran.txt", "d’ecran.txt"],
+				["会\u3000议.txt", "会 议.txt"],
+			] as const;
+			for (const [, actual] of cases) await writeFile(join(t.workspace, actual), original);
+			const h = await t.open();
+			for (const [path, actual] of cases) {
+				await call(h, "edit", { path, edits: [{ oldText: "第二行", newText: "新行" }] });
+				// 1.10 的 edit 只把特殊空格换成普通空格，不回退到截图名和弯引号。
+				if (!literalPaths && !path.includes("\u3000")) {
+					expect(await t.disk(actual)).toBe(original);
+					expect(paths(h)).toEqual([]);
+					continue;
+				}
+				expect(await t.disk(actual)).toBe(updated);
+				expect(paths(h), JSON.stringify(h.notices)).toEqual([actual]);
+				await h.session.prompt("/diff"); expect(h.notices.at(-1)?.text).toContain("1 file(s), +1 -1");
+				await h.session.prompt("/undo"); expect(await t.disk(actual)).toBe(original);
+				await h.session.prompt("/redo"); expect(await t.disk(actual)).toBe(updated);
+			}
+		} finally { await t.dispose(); }
+	});
+
+	it.runIf(literalPaths)("内置 edit 的文件 URL 和 NFD 候选只恢复命中的文件", async () => {
+		const t = await setup(backend);
+		try {
+			const actual = "Cafe\u0301 d’ici.txt";
+			await writeFile(join(t.workspace, actual), "原文");
+			const h = await t.open();
+			const path = pathToFileURL(join(t.workspace, "Café d'ici.txt")).href;
+			await call(h, "edit", { path, edits: [{ oldText: "原文", newText: "修改" }] });
+			expect(await t.disk(actual)).toBe("修改");
+			expect(paths(h)?.map((p) => p.normalize("NFD")), JSON.stringify(h.notices)).toEqual([actual]);
+			await h.session.prompt("/undo"); expect(await t.disk(actual), JSON.stringify(h.notices)).toBe("原文");
+			await h.session.prompt("/redo"); expect(await t.disk(actual)).toBe("修改");
+			await call(h, "edit", { path: actual, edits: [{ oldText: "修改", newText: "再次修改" }] });
+			expect(await t.disk(actual)).toBe("再次修改");
+			await h.session.prompt("/undo"); expect(await t.disk(actual), JSON.stringify(h.notices)).toBe("修改");
+		} finally { await t.dispose(); }
+	});
+
+	it("内置 edit 与 write 分别遵循宿主的 @ 前缀和 Unicode 空格语义，不改同名文件", async () => {
+		const t = await setup(backend);
+		try {
+			const given = "@会\u3000议.txt", plain = "会 议.txt";
+			const target = literalPaths ? given : plain, other = literalPaths ? "@会 议.txt" : given;
+			await writeFile(join(t.workspace, other), "保留");
+			const h = await t.open();
+			await write(h, given, "原文"); expect(paths(h)).toEqual([target]);
+			await call(h, "edit", { path: given, edits: [{ oldText: "原文", newText: "修改" }] });
+			expect(paths(h)).toEqual([target]); expect(await t.disk(target)).toBe("修改");
+			await h.session.prompt("/undo"); expect(await t.disk(target)).toBe("原文");
+			await h.session.prompt("/undo"); await expect(t.disk(target)).rejects.toMatchObject({ code: "ENOENT" });
+			await h.session.prompt("/redo"); await h.session.prompt("/redo");
+			expect(await t.disk(target)).toBe("修改"); expect(await t.disk(other)).toBe("保留");
+		} finally { await t.dispose(); }
+	});
+
 	it("内置 edit 按真实 BOM、换行和路径取证；旧检查点保持可读不默认覆盖", async () => {
 		const t = await setup(backend);
 		try {
 			let h = await t.open(); const original = "\ufeff第一行\r\n第二行\r\n";
 			await writeFile(join(t.workspace, "A"), original);
 			await call(h, "edit", { path: "@A", edits: [{ oldText: "第二行", newText: "新行" }] });
+			if (literalPaths) {
+				expect(await t.disk("A")).toBe(original); expect(paths(h)).toEqual([]);
+				await call(h, "edit", { path: "A", edits: [{ oldText: "第二行", newText: "新行" }] });
+			}
 			expect(paths(h)).toEqual(["A"]); await h.session.prompt("/undo"); expect(await t.disk("A")).toBe(original);
 			await h.session.prompt("/redo"); expect(await t.disk("A")).toBe(original.replace("第二行", "新行"));
 			await write(h, "B", "旧格式文件");

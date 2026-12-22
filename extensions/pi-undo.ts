@@ -681,7 +681,7 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 			const leaf = context.sessionManager.getLeafEntry?.();
 			const batch = leaf?.type === "message" && leaf.message.role === "assistant"
 				? leaf.message.content.filter((c) => c.type === "toolCall") : [];
-			const policy = toolPolicy(local.tools(pi), event, batch, local.owns("bash"));
+			const policy = await toolPolicy(local.tools(pi), event, batch, local.owns("bash"), context.cwd);
 			if ("skip" in policy) return;
 			if (!observer) return { block: true, reason: "pi-undo：尚未安全完成恢复，请稍后运行 /undo-recover。" };
 			if ("block" in policy) return policy;
@@ -689,8 +689,8 @@ export function createPiUndoExtension(runtimeFactory: PiUndoRuntimeFactory): (pi
 				context.ui.notify(`pi-undo：${detail ?? `正在等待持锁的 Pi 进程（PID ${pid}）`}；期限内写入结束会自动继续${context.mode === "tui" ? "，按 Esc 可取消本轮" : ""}。`, "info");
 			}, policy.scope, !event.parentToolCallId && batch.length ? leaf?.id : undefined,
 				"exclusiveObservation" in policy && policy.exclusiveObservation, "observedDelegation" in policy && policy.observedDelegation);
-			if (policy.builtin && (Array.isArray(policy.scope) || event.parentToolCallId) && local.owns(event.toolName) && "path" in event.input && typeof event.input.path === "string") {
-				return local.defer(event, context.cwd, event.input.path, enter, (isError) => observer.result({ ...event, isError }));
+			if ("targets" in policy && local.owns(event.toolName)) {
+				return local.defer(event, context.cwd, policy.targets, enter, (isError) => observer.result({ ...event, isError }));
 			}
 			return enter();
 		});

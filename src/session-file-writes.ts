@@ -1,3 +1,4 @@
+import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createEditTool, createWriteTool, type EditToolInput, type ToolCallEvent, type ToolResultEvent, type WriteToolInput } from "@earendil-works/pi-coding-agent";
@@ -114,7 +115,7 @@ export class SessionFileWrites {
 	private retained = 0;
 	private enabled = false;
 
-	constructor(private readonly ownership: WorkspaceOwnership, private readonly exactModes: boolean,
+	constructor(private readonly ownership: WorkspaceOwnership, private readonly storage: { backend: "files" | "git"; exactModes: boolean },
 		private readonly snapshot: (paths?: readonly string[]) => Promise<SnapshotManifest>,
 		private readonly changed: (a: SnapshotManifest, b: SnapshotManifest) => Promise<readonly string[]>,
 		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[], excludedRoots: readonly string[]) => Promise<readonly string[]>,
@@ -169,7 +170,11 @@ export class SessionFileWrites {
 		const local = await this.ownership.localTargets(paths, this.ownership.workspace, true);
 		if (!local || changesNeedFullCapture(local) ||
 			local.some(p => this.localWorktreePath(join(this.ownership.workspace, p)))) return;
-		return [...new Set(local)].sort();
+		const targets = new Set(local);
+		if (process.platform === "darwin" && this.storage.backend === "git") {
+			for (const path of local) targets.add(path.normalize("NFC"));
+		}
+		return [...targets].sort();
 	}
 
 	private async observeOpaque(run: RunWrites, workspaceWide = false, signal?: AbortSignal, observedDelegation = false,
@@ -224,7 +229,18 @@ export class SessionFileWrites {
 		if (leaf.stat.nlink !== 1n) call.aliased = true;
 		const bits = Number(leaf.stat.mode & 0o7777n);
 		if ((bits & 0o7000) !== 0) throw new Error("不支持特殊权限位");
-		return { bytes: leaf.bytes, mode: 0o100000 | filePermissions(bits, this.exactModes) };
+		return { bytes: leaf.bytes, mode: 0o100000 | filePermissions(bits, this.storage.exactModes) };
+	}
+
+	/** macOS 上文件枚举保留卷内拼写，Git 通常组合为 NFC；只有确认指向同一普通文件才能换用快照拼写。 */
+	private async editPath(cwd: string, path: string) {
+		if (process.platform !== "darwin" || path.normalize("NFC") === path.normalize("NFD")) return path;
+		await assertNoSymlinkEscape(cwd, path);
+		const absolute = join(cwd, path);
+		const entry = await realpath(absolute);
+		const candidate = this.storage.backend === "files" ? relative(cwd, entry) : path.normalize("NFC");
+		if (candidate === path || candidate.normalize("NFC") !== path.normalize("NFC") || !(await lstat(absolute)).isFile()) return path;
+		return await realpath(join(cwd, candidate)).catch(() => undefined) === entry ? safeFilePath(cwd, candidate) : path;
 	}
 
 	private async predict(event: ToolCallEvent, call: Call) {
@@ -246,7 +262,10 @@ export class SessionFileWrites {
 				const target = await this.siblingTarget(absolute, call.run);
 				if (!target) throw new Error("目标在工作区外");
 				call.sibling = target.sibling; call.path = target.path;
-			} else call.path = safeFilePath(cwd, path);
+			} else {
+				call.path = safeFilePath(cwd, path);
+				if (event.toolName === "edit") call.path = await this.editPath(cwd, call.path);
+			}
 			call.before = await this.observe(call.path, call);
 			call.beforeStamp = call.stamp;
 		};
@@ -263,7 +282,8 @@ export class SessionFileWrites {
 			await createWriteTool(cwd, { operations: { mkdir: async () => {}, writeFile: write } })
 				.execute(event.toolCallId, event.input as WriteToolInput);
 		} else {
-			await createEditTool(cwd, { operations: { access: async () => {}, writeFile: write,
+			// 与本地 SDK 一样，只在目录项确实缺失时尝试下一种拼写；悬空链接也要停止。
+			await createEditTool(cwd, { operations: { access: async (absolute) => { await lstat(absolute); }, writeFile: write,
 				readFile: async (absolute) => { await read(absolute); if (!call.before) throw new Error("编辑文件缺失"); return call.before.bytes; },
 			} }).execute(event.toolCallId, event.input as EditToolInput);
 		}
@@ -302,14 +322,13 @@ export class SessionFileWrites {
 		// 外层未知扩展有自己的栅栏，子调用须复用。独立沙箱则按每次真实调用登记，
 		// 不持有 A 等待 B，也不要求后来加入的目标包含在第一个调用的范围中。
 		let independent = !!event.parentToolCallId && !this.calls.has(event.parentToolCallId) &&
-			builtin && Array.isArray(scope) && scope.length === 1 && (event.toolName === "write" || event.toolName === "edit");
+			builtin && Array.isArray(scope) && scope.length > 0 && (event.toolName === "write" || event.toolName === "edit");
 		let checkout: string | undefined;
 		if (independent && Array.isArray(scope)) {
-			const supplied = scope[0] as string;
-			const path = supplied.startsWith("./") ? resolve(this.ownership.workspace, supplied) : supplied;
-			if (path !== supplied) scope = [path];
-			if (!await this.ownership.localTargets([path])) {
-				const target = await this.siblingTarget(resolve(this.ownership.workspace, path), run).catch(() => undefined);
+			const candidates = scope.map((path: string) => path.startsWith("./") ? resolve(this.ownership.workspace, path) : path);
+			scope = candidates;
+			if (!await this.ownership.localTargets(candidates)) {
+				const target = candidates.length === 1 && await this.siblingTarget(resolve(this.ownership.workspace, candidates[0]), run).catch(() => undefined);
 				if (target) {
 					checkout = target.sibling.binding.root;
 					scope = [target.path];
@@ -333,13 +352,13 @@ export class SessionFileWrites {
 			held = independent ? call.lease = await acquire() : await (this.fence ??= acquire());
 			if (held.localPaths || held.workspaceWide) {
 				const path = "path" in event.input ? event.input.path : undefined;
-				const target = typeof path === "string" && (isAbsolute(path) || checkout || path.startsWith("./"))
-					? relative(checkout ?? this.ownership.workspace, resolve(this.ownership.workspace, path)).split(sep).join("/") : path;
+				const root = checkout ?? this.ownership.workspace;
 				// codemode 可在执行中并发追加调用。未知工具或越界写入不能借用已取得的较小范围。
 				const covered = held.workspaceWide
 					? (observedDelegation && exclusiveObservation) || (builtin && (event.toolName === "bash" || (!held.finishObservation && (event.toolName === "write" || event.toolName === "edit") &&
 						typeof path === "string" && await this.ownership.localTargets([path]) !== undefined)))
-					: Array.isArray(scope) && typeof target === "string" && held.localPaths!.includes(logicalPath(target));
+					: Array.isArray(scope) && typeof path === "string" && scope.every((p: string) =>
+						held.localPaths!.includes(logicalPath(relative(root, resolve(root, p)))));
 				if (!covered) {
 					await this.releaseCall(event.toolCallId);
 					return { block: true, reason: "pi-undo：批次的实际目标与预检范围不符，未执行工具。" };
@@ -495,7 +514,13 @@ export class SessionFileWrites {
 			if (call.sibling && !call.expected && (!event.isError || event.toolName !== "edit" || !call.beforeStamp || call.stamp !== call.beforeStamp)) {
 				throw new WriteProofError("receipt_mismatch", [path]);
 			}
-			if (sameImage(live, before)) return;
+			if (sameImage(live, before)) {
+				// 工具声称编辑成功却没有改动预演目标，不能把候选切换误报为纯对话。
+				if (!event.isError && event.toolName === "edit" && before && call.expected && !call.expected.equals(before.bytes)) {
+					throw new WriteProofError("receipt_mismatch", [path]);
+				}
+				return;
+			}
 			if (live === null || !call.expected?.equals(live.bytes) || (before !== null && live.mode !== before.mode)) throw new WriteProofError("receipt_mismatch", [path]);
 			const after = { mode: live.mode, bytes: call.expected };
 			if (call.sibling) {

@@ -107,6 +107,7 @@ Set these before starting Pi. See [Operations](docs/operations.md) for the compl
 - [Operations and troubleshooting](docs/operations.md): multiple windows, Bash attribution, manual checkpoints, timeouts, recovery and storage.
 - [Architecture and development](docs/architecture.md): implementation, source installation, tests and benchmarks.
 - [Native helper performance](docs/native-performance.md)
+- [Pi 1.11.0 validation](docs/pi-1.11.0-validation.md)
 - [Pi 1.10.0 validation](docs/pi-1.10.0-validation.md)
 
 ## License

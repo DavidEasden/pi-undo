@@ -137,7 +137,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	// 工具窗口内每侧的真实 HEAD 独立绑定快照，不能从当前 HEAD 或按拓扑 fingerprint 覆盖的缓存倒推。
 	const toolTopologies = new WeakMap<SnapshotManifest, RootTopology>();
 	const progress = sessionless ? undefined : new ToolProgress(await realpath(privateRoot), session, sessionIdentity, ownership, store.exactFileModes === true);
-	const writes = new SessionFileWrites(ownership, store.exactFileModes === true, (paths) => capture(paths, undefined, true),
+	const writes = new SessionFileWrites(ownership, { backend, exactModes: store.exactFileModes === true }, (paths) => capture(paths, undefined, true),
 		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths, excluded) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
 			return manualObservationConflicts(restore, left, right, paths, excluded);

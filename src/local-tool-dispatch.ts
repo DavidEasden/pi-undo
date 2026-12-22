@@ -9,7 +9,7 @@ type Leave = (isError: boolean) => Promise<void>;
 /** Pi 先串行预检，再执行同批工具。把文件租约移到 SDK 真正执行前，不能在预检里等兄弟调用。 */
 export class LocalToolDispatch {
 	private readonly registered = new Map<string, object>();
-	private readonly pending = new Map<string, { key: string; input: string; enter: Enter; leave: Leave }>();
+	private readonly pending = new Map<string, { keys: string[]; input: string; enter: Enter; leave: Leave }>();
 	private readonly tails = new Map<string, Promise<void>>();
 
 	tools(pi: ExtensionAPI): Tool[] {
@@ -47,22 +47,22 @@ export class LocalToolDispatch {
 		}
 	}
 
-	defer(event: ToolCallEvent, cwd: string, path: string, enter: Enter, leave: Leave): { block: true; reason: string } | undefined {
+	defer(event: ToolCallEvent, cwd: string, paths: readonly string[], enter: Enter, leave: Leave): { block: true; reason: string } | undefined {
 		if (this.pending.has(event.toolCallId)) return { block: true, reason: "pi-undo：重复的工具调用标识" };
-		const key = resolve(cwd, path).normalize("NFC").toUpperCase().normalize("NFC");
-		this.pending.set(event.toolCallId, { key, input: checksum(canonicalJson(event.input)), enter, leave });
+		const keys = paths.map((path) => resolve(cwd, path).normalize("NFC").toUpperCase().normalize("NFC"));
+		this.pending.set(event.toolCallId, { keys, input: checksum(canonicalJson(event.input)), enter, leave });
 	}
 
 	private async execute<T>(id: string, input: unknown, run: () => Promise<T>): Promise<T> {
 		const task = this.pending.get(id);
 		if (!task) return run(); // 未启用运行时或预检已经保护了混合批次。
 		this.pending.delete(id);
-		const previous = this.tails.get(task.key);
+		const previous = task.keys.map((key) => this.tails.get(key));
 		let done!: () => void;
 		const tail = new Promise<void>((resolve) => { done = resolve; });
-		this.tails.set(task.key, tail);
+		for (const key of task.keys) this.tails.set(key, tail);
 		try {
-			await previous;
+			await Promise.all(previous);
 			if (task.input !== checksum(canonicalJson(input))) throw new Error("pi-undo：工具参数在预检后发生变化");
 			const blocked = await task.enter();
 			if (blocked) throw new Error(blocked.reason);
@@ -73,7 +73,7 @@ export class LocalToolDispatch {
 				return result;
 			} finally { await task.leave(failed); }
 		} finally {
-			if (this.tails.get(task.key) === tail) this.tails.delete(task.key);
+			for (const key of task.keys) if (this.tails.get(key) === tail) this.tails.delete(key);
 			done();
 		}
 	}

@@ -245,14 +245,14 @@ it.for(["git", "files"])("%s 字面量重命名保留源和目标旧版本，不
 	} finally { await closeHarness(h, temp.sessionDir); }
 });
 
-it("未接管的 Shell、拼接命令和动态重命名不能仅凭原始参数缩小范围", () => {
+it("未接管的 Shell、拼接命令和动态重命名不能仅凭原始参数缩小范围", async () => {
 	const registry: Parameters<typeof toolPolicy>[0] = [{ ...createBashToolDefinition(process.cwd()), exposure: "direct",
 		sourceInfo: { source: "builtin", path: "builtin:bash", scope: "temporary", origin: "top-level" } }];
 	const input = { command: "echo ok > out" };
 	const batch = [{ name: "bash", id: "c", arguments: input }];
 	const event = { type: "tool_call", toolCallId: "c", toolName: "bash", input } as const;
-	expect(toolPolicy(registry, event, batch, false).scope).not.toMatchObject({ captureTargets: ["out"] });
-	expect(toolPolicy(registry, event, batch, true).scope).toMatchObject({ captureTargets: ["out"] });
+	expect((await toolPolicy(registry, event, batch, false)).scope).not.toMatchObject({ captureTargets: ["out"] });
+	expect((await toolPolicy(registry, event, batch, true)).scope).toMatchObject({ captureTargets: ["out"] });
 	for (const command of ['mv "$src" b', "mv -f a b", "mv a b && touch c", "mv a b; rm c"]) {
 		expect(moveTargets(command)).toBeUndefined();
 	}
