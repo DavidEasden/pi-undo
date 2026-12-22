@@ -3,9 +3,7 @@ import { dirname, join } from "node:path";
 
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
-import {
-	ensureExternalDirectory, ensureSystemExternalDirectory, systemExternalCandidatePaths, systemExternalDirectory,
-} from "./external-directory.ts";
+import { externalDirectory } from "./external-directory.ts";
 import type { SessionFileIdentity } from "./model.ts";
 import { assertNoSymlinkEscape } from "./path-safety.ts";
 import type { SessionEntry } from "./session-state.ts";
@@ -42,11 +40,7 @@ export async function sessionlessPrivateRoot(sessionDir: string, workspace: stri
 	const root = await realpath(workspace);
 	const candidate = await prospectiveCanonicalPath(configured);
 	if (!isWithin(root, candidate)) return configured;
-	const sibling = join(dirname(root), ".pi-undo-sessions");
-	if (await ensureExternalDirectory(sibling, root)) return sibling;
-	const external = await systemExternalDirectory(configured, root, "store");
-	if (external !== undefined) return external;
-	throw new Error("无法在 workspace 外选择无会话私有 store");
+	return externalDirectory(configured, root, "store", join(dirname(root), ".pi-undo-sessions"));
 }
 
 /** Pi 1.8 重开会话时 getSessionDir() 指向新会话目录，不一定是当前文件所属目录。 */
@@ -57,29 +51,10 @@ export async function sessionPrivateRoot(sessionFile: string | undefined, sessio
 	const sibling = join(dirname(sessionFile), ".pi-undo");
 	const root = await realpath(workspace), legacy = await prospectiveCanonicalPath(configured);
 	if (isWithin(root, legacy)) {
-		// 默认配置目录位于工作区内（例如 workspace 就是 home），改用工作区外的可写目录。
-		const externalCandidates = await systemExternalCandidatePaths(configured, root, "store");
-		let externalHistory: string | undefined;
-		for (const candidate of externalCandidates) {
-			if (await recordedSnapshotBackend(candidate, identity) !== undefined) {
-				externalHistory = candidate;
-				break;
-			}
-		}
-		const adjacent = await prospectiveCanonicalPath(sibling);
-		if (sibling !== configured && !isWithin(root, adjacent) && await ensureExternalDirectory(sibling, root)) {
-			const adjacentHistory = await recordedSnapshotBackend(adjacent, identity) !== undefined;
-			if (adjacentHistory && externalHistory !== undefined) {
-				throw new Error("两个私有目录都有此会话的撤销历史，不能自动选择");
-			}
-			if (adjacentHistory) return sibling;
-			if (externalHistory !== undefined && await ensureSystemExternalDirectory(externalHistory, root)) return externalHistory;
-			return sibling;
-		}
-		if (externalHistory !== undefined && await ensureSystemExternalDirectory(externalHistory, root)) return externalHistory;
-		const external = await systemExternalDirectory(configured, root, "store");
-		if (external !== undefined) return external;
-		throw new Error("无法在 workspace 外选择私有 store");
+		// 先检查工作区边界，不能因为会话与配置同目录就直接返回工作区内的 store。
+		const adjacent = sibling === configured ? undefined : join(await prospectiveCanonicalPath(dirname(sessionFile)), ".pi-undo");
+		return externalDirectory(configured, root, "store", adjacent,
+			async (path) => await recordedSnapshotBackend(path, identity) !== undefined);
 	}
 	if (sibling === configured) return configured;
 	const adjacent = await prospectiveCanonicalPath(sibling);

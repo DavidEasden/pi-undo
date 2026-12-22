@@ -47,7 +47,7 @@ describe("Pi runtime restart", () => {
 		const sessionDir = fixture.context.sessionManager.getSessionDir();
 		const externalDirs = [
 			...await systemExternalCandidatePaths(join(sessionDir, ".pi-undo"), fixture.workspace, "store"),
-			...await systemExternalCandidatePaths(join(sessionDir, "test-workspaces"), fixture.workspace, "workspace-registry", { disjoint: true }),
+			...await systemExternalCandidatePaths(join(sessionDir, "test-workspaces"), fixture.workspace, "workspace-registry"),
 		];
 		let runtime: Awaited<ReturnType<typeof createRuntime>> | undefined;
 		try {
@@ -81,28 +81,33 @@ describe("Pi runtime restart", () => {
 		}
 	});
 
-	it("无会话模式在 home 工作区下仍能继续撤销", async () => {
-		const fixture = await liveOperationFixture({ sessionInsideWorkspace: true });
-		vi.spyOn(fixture.manager, "getSessionFile").mockReturnValue(undefined as unknown as string);
-		vi.stubEnv("PI_CODING_AGENT_DIR", fixture.workspace);
-		await writeFile(join(fixture.root, ".pi-undo-sessions"), "占位");
-		await writeFile(join(fixture.root, ".pi-undo-workspaces-v1"), "占位");
-		const sessionDir = fixture.context.sessionManager.getSessionDir();
+	it("无会话模式在 home 父目录不可写时选用外部目录并跨重启撤销", async () => {
+		const { root, workspace } = await liveOperationFixture();
+		const agentDir = join(workspace, ".pi", "agent");
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		const blockers = [join(root, ".pi-undo-sessions"), join(root, ".pi-undo-workspaces-v1")];
+		for (const path of blockers) await writeFile(path, "占位");
 		const externalDirs = [
-			...await systemExternalCandidatePaths(join(fixture.workspace, ".pi-undo"), fixture.workspace, "store"),
-			...await systemExternalCandidatePaths(join(sessionDir, "test-workspaces"), fixture.workspace, "workspace-registry", { disjoint: true }),
+			...await systemExternalCandidatePaths(join(agentDir, ".pi-undo"), workspace, "store"),
+			...await systemExternalCandidatePaths(join(agentDir, "pi-undo-workspaces-v1"), workspace, "workspace-registry"),
 		];
 		let runtime: Awaited<ReturnType<typeof createRuntime>> | undefined;
 		try {
-			runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);
-			await runSessionlessWrite(runtime, fixture as any, fixture.workspace, "created.txt", "created\n", "创建文件");
+			const first = await sessionlessProcessFixture(workspace, "home-1");
+			runtime = await createRuntime(first.context as any, first.pi as any);
+			await runSessionlessWrite(runtime, first, workspace, "created.txt", "created\n", "创建文件");
+			await runtime.dispose();
+			runtime = undefined;
+			for (const path of blockers) await rm(path);
+			const second = await sessionlessProcessFixture(workspace, "home-2");
+			runtime = await createRuntime(second.context as any, second.pi as any);
 			expect(runtime.controller.history()).toMatchObject({ undoCount: 1, redoCount: 0, locked: false });
-			runtime.setCommandContext(fixture.commandContext as any);
+			runtime.setCommandContext(second.commandContext as any);
 			expect(await runtime.controller.undo()).toMatchObject({ code: "ok", changedFiles: 1 });
-			await expect(readFile(join(fixture.workspace, "created.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(readFile(join(workspace, "created.txt"))).rejects.toMatchObject({ code: "ENOENT" });
 		} finally {
-			if (runtime !== undefined) await disposeRuntime(runtime);
-			for (const directory of externalDirs) await rm(directory, { recursive: true, force: true });
+			await runtime?.dispose();
+			for (const directory of externalDirs) await rm(directory, { recursive: true, force: true, maxRetries: 5 });
 		}
 	});
 

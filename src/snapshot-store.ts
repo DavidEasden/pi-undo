@@ -363,8 +363,6 @@ export type SnapshotImage = import("./session-file-writes.ts").FileImage |
 
 export interface SnapshotStore {
 	readonly exactFileModes?: boolean;
-	/** 按文件后端的现场忽略规则复核拟修改的路径；历史快照不能授权接管刚被排除的文件。 */
-	assertMutablePaths?(topology: RootTopology, paths: readonly SnapshotMutationPath[]): Promise<void>;
 	capture(topology: RootTopology, scope?: readonly string[], options?: CaptureOptions): Promise<SnapshotManifest>;
 	captureBaseline(
 		topology: RootTopology,
@@ -457,6 +455,15 @@ export class SnapshotStore {
 
 	protected ignoredExclusions(workspaceIdentity: string): string[] {
 		return captureExclusions(workspaceIdentity, this.ignoredPaths);
+	}
+
+	/** 旧快照和工具回执不能重新接管当前 Pi 会话文件。 */
+	protected assertOutsideIgnoredPaths(paths: readonly string[]): void {
+		if (pathSetsOverlap(this.ignoredPaths, paths)) throw new Error("不能修改 Pi 会话或私有状态路径");
+	}
+
+	async assertMutablePaths(_topology: RootTopology, paths: readonly SnapshotMutationPath[]): Promise<void> {
+		if (this.ignoredPaths.length) this.assertOutsideIgnoredPaths(paths.map(({ path }) => path));
 	}
 
 	static supportsValidatedBlobBatch(store: SnapshotStore): boolean {
@@ -691,6 +698,7 @@ export class SnapshotStore {
 	async patchFileImages(topology: RootTopology, baseline: SnapshotManifest,
 		images: ReadonlyMap<string, SnapshotImage>, mode?: "receipts"): Promise<SnapshotManifest> {
 		if (images.size === 0) return baseline;
+		if (this.ignoredPaths.length) this.assertOutsideIgnoredPaths([...images.keys()]);
 		SnapshotStore.validateManifest(this, baseline);
 		const scratch = await this.observation;
 		// 扩展范围时，首个版本的 blob 已在同一临时库中；合成树仍须核验所有引用。
@@ -2424,9 +2432,7 @@ export class SnapshotStore {
 		directoriesVisited = 0,
 		onPartitionChanged?: () => void,
 	): Promise<string[]> {
-		if (inclusions === null) {
-			return [];
-		}
+		if (inclusions === null || exclusions.includes(".")) return [];
 		const proofStartedAt = performance.now();
 		const fullRoot = inclusions.length === 0 && exclusions.length === 0;
 		const measured = this.ignoredProofCost.get(cwd);
@@ -3084,7 +3090,7 @@ export class SnapshotStore {
 		exactExclusions: ReadonlySet<string>,
 		excludeDeleted = false,
 	): Promise<string[]> {
-		if (inclusions === null) return [];
+		if (inclusions === null || exclusions.includes(".")) return [];
 		const pathspecs = inclusions.length === 0 ? ["."] : inclusions.map(literalPathspec);
 		for (const excluded of exclusions) pathspecs.push(excludeLiteralPathspec(excluded));
 		const queryEnvironment = gitBacked ? sourceGitEnvironment() : environment;
@@ -3821,7 +3827,10 @@ function rootScopePathspecs(rootPath: string, scope: readonly string[] | undefin
 	return result.size === 0 ? null : [...result].sort(comparePaths);
 }
 
-function rootExclusions(topology: RootTopology, root: string, ignoredPaths: readonly string[] = []): string[] {
+function rootExclusions(topology: { roots: readonly RootTopologyIdentity[]; excludedWorktrees?: readonly string[] },
+	root: string, ignoredPaths: readonly string[]): string[] {
+	// 会话目录中的嵌套仓库是独立根，不能只在外层 Git 查询中排除它。
+	if (ignoredPaths.some((path) => isPathAtOrBelow(path, root))) return ["."];
 	const exclusions = new Set(topology.roots.filter(r => isStrictRootAncestor(root, r.relativeRoot))
 		.map(r => rootRelativePath(root, r.relativeRoot)));
 	if (root === "." && topology.excludedWorktrees) for (const path of topology.excludedWorktrees) exclusions.add(path);
@@ -3835,9 +3844,9 @@ function ownedRootInclusions(
 	inclusions: readonly string[] | null,
 	exclusions: readonly string[],
 ): string[] | null {
-	if (inclusions === null || inclusions.length === 0) {
-		return inclusions === null ? null : [];
-	}
+	// 全量捕获的根即使没有受管文件，覆盖范围也仍是 complete。
+	if (inclusions === null || !inclusions.length) return inclusions === null ? null : [];
+	if (exclusions.includes(".")) return null;
 	const owned = inclusions.filter(
 		(path) => !exclusions.some((excluded) => isPathAtOrBelow(excluded, path)),
 	);
@@ -3851,14 +3860,7 @@ function rootCaptureCoverage(
 	ignoredPaths: readonly string[] = [],
 ): string {
 	const requestedInclusions = rootScopePathspecs(rootPath, scope);
-	const exclusions = [
-		...(roots ?? [])
-			.filter((root) => isStrictRootAncestor(rootPath, root.relativeRoot))
-			.map((root) => rootRelativePath(rootPath, root.relativeRoot)),
-		...ignoredPaths
-			.filter((directory) => isStrictRootAncestor(rootPath, directory))
-			.map((directory) => rootRelativePath(rootPath, directory)),
-	];
+	const exclusions = rootExclusions({ roots: roots ?? [] }, rootPath, ignoredPaths);
 	return rootCoverageFromInclusions(ownedRootInclusions(requestedInclusions, exclusions));
 }
 

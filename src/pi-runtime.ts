@@ -11,7 +11,8 @@ import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { fileTopology, FilesystemDiscovery } from "./filesystem-workspace.ts";
-import { ensureExternalDirectory, systemExternalDirectory } from "./external-directory.ts";
+import { externalDirectory } from "./external-directory.ts";
+import type { NativeChangeSet } from "./native-directory-scan.ts";
 import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot, sessionlessPrivateRoot } from "./snapshot-backend.ts";
 import { changesNeedFullCapture, prepareSettlementScope, reviewScope } from "./settlement-scope.ts";
 import { assertStoreReady, logicalPath } from "./platform-fs.ts";
@@ -115,28 +116,24 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	await assertStoreReady(privateRoot);
 	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries());
 	const recoveryDeadline = options.recoverForeignSessions ? options.lockDeadline?.() ?? Date.now() + COMMAND_LOCK_WAIT_MS : undefined;
-	const workspaceRegistryDir = await externalWorkspaceRegistryDirectory(
-		options.workspaceRegistryDir ?? join(getAgentDir(), "pi-undo-workspaces-v1"), context.cwd,
-	);
+	const agentDir = getAgentDir();
+	const configuredRegistry = options.workspaceRegistryDir ?? join(agentDir, "pi-undo-workspaces-v1");
+	const workspaceRegistryDir = await externalWorkspaceRegistryDirectory(configuredRegistry, context.cwd);
 	const ownership = await WorkspaceOwnership.open(
 		workspaceRegistryDir, context.cwd, privateRoot, recoveryDeadline,
 	);
-	const sessionsRoot = join(getAgentDir(), "sessions");
+	const sessionsRoot = join(agentDir, "sessions");
+	// 显式打开项目里的 JSONL 时，不能把同目录的普通项目文件一并排除。
 	const ignoredPaths = await internalWorkspaceExclusions(ownership.workspace, [
-		sessionsRoot,
-		manager.getSessionDir(),
-		sessionFile,
-		sessionFile === undefined ? undefined : dirname(sessionFile),
+		sessionsRoot, manager.getSessionDir(), sessionFile, configuredRegistry, join(agentDir, ".pi-undo"),
 	]);
 	const isIgnoredWorkspacePath = (path: string) => ignoredPaths.some((ignored) => path === ignored || path.startsWith(ignored + "/"));
-	const filterIgnoredChanges = <T extends { readonly files: readonly string[]; readonly directories: readonly string[] }>(
-		changes: T | undefined,
-	): T | undefined => {
-		if (changes === undefined) return undefined;
+	const filterIgnoredChanges = (changes: NativeChangeSet | undefined) => {
+		if (!changes || !ignoredPaths.length) return changes;
 		const files = changes.files.filter((path) => !isIgnoredWorkspacePath(path));
 		const directories = changes.directories.filter((path) => !isIgnoredWorkspacePath(path));
 		if (files.length === changes.files.length && directories.length === changes.directories.length) return changes;
-		return { ...changes, files, directories } as T;
+		return { ...changes, files, directories };
 	};
 	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
 	const emptyTopology = backend === "files" ? fileTopology(ownership.workspace) : emptyScopeTopology(ownership.workspace);
@@ -145,7 +142,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		await discovery.dispose();
 		throw new Error("workspace_identity_changed：登记与根发现期间工作区身份发生变化");
 	}
-	const ownedPaths = (paths: readonly string[]) => ownership.ownedPaths(paths);
+	const ownedPaths = (paths: readonly string[]) => ownership.ownedPaths(
+		ignoredPaths.length ? paths.filter((path) => !isIgnoredWorkspacePath(path)) : paths,
+	);
 	// 使用工具回执的宿主直到首次可写工具才扫描；其他宿主沿用启动拓扑和常驻缓存预热。
 	if (!options.deferRootDiscovery) discovery.warmScanCache(initialTopology.workspaceIdentity);
 	const store: SnapshotStore = discovery instanceof FilesystemDiscovery
@@ -1279,19 +1278,14 @@ async function externalWorkspaceRegistryDirectory(directory: string, cwd: string
 	const workspace = await realpath(cwd);
 	const candidate = await prospectiveCanonicalPath(directory);
 	if (!isWithin(fold(workspace), fold(candidate)) && !isWithin(fold(candidate), fold(workspace))) return directory;
-	const sibling = join(dirname(workspace), ".pi-undo-workspaces-v1");
-	if (await ensureExternalDirectory(sibling, workspace, { disjoint: true })) return sibling;
-	const external = await systemExternalDirectory(directory, workspace, "workspace-registry", { disjoint: true });
-	if (external !== undefined) return external;
-	throw new Error("无法在 workspace 外选择 workspace registry");
+	return externalDirectory(directory, workspace, "workspace-registry", join(dirname(workspace), ".pi-undo-workspaces-v1"));
 }
 
 /** 工作区内的 Pi 会话目录不进入快照，避免撤销会话文件或把其他窗口的会话写入算成项目改动。 */
-async function internalWorkspaceExclusions(workspace: string, paths: readonly (string | undefined)[]): Promise<string[]> {
-	const root = await realpath(workspace);
+async function internalWorkspaceExclusions(root: string, paths: readonly (string | undefined)[]): Promise<string[]> {
 	const found = new Set<string>();
 	for (const path of paths) {
-		if (path === undefined) continue;
+		if (!path) continue;
 		const canonical = await prospectiveCanonicalPath(path).catch(() => undefined);
 		if (canonical === undefined || canonical === root || !isWithin(root, canonical)) continue;
 		const relativePath = logicalPath(relative(root, canonical));

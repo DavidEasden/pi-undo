@@ -1,10 +1,11 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { lstat, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 
+import { systemExternalCandidatePaths } from "../src/external-directory.ts";
 import { JournalStore } from "../src/journal.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
@@ -28,6 +29,44 @@ import {
  */
 
 describe("真实 Pi SDK", () => {
+	it.for(["git", "files"])("%s 主目录工作区用默认会话路径，重启后仍能撤销与重做", async (backend, { onTestFinished }) => {
+		const { workspace, root } = await createTempRoot();
+		const agentDir = join(workspace, ".pi", "agent");
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+		onTestFinished(() => { vi.unstubAllEnvs(); });
+		const manager = SessionManager.create(workspace);
+		const sessionDir = manager.getSessionDir();
+		const store = join(sessionDir, ".pi-undo"), registry = join(agentDir, "pi-undo-workspaces-v1");
+		const external = [
+			...await systemExternalCandidatePaths(store, workspace, "store"),
+			...await systemExternalCandidatePaths(registry, workspace, "workspace-registry"),
+		];
+		onTestFinished(async () => {
+			for (const dir of external) await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+		});
+		const sibling = join(root, ".pi-undo-workspaces-v1");
+		await writeFile(sibling, "占位");
+		await writeFile(join(workspace, "value.txt"), "修改前");
+		let h = await createHarness({ workspace, agentDir, sessionManager: manager });
+		try {
+			setUpRun(h.faux, "value.txt", "修改后", "完成");
+			await h.session.prompt("修改文件");
+			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["value.txt"]);
+			const file = h.session.sessionFile!;
+			await closeHarness(h, sessionDir);
+			// 父目录恢复可写后也不能改用一个空的登记目录。
+			await rm(sibling);
+			h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.open(file) });
+			await h.session.prompt("/undo");
+			expect(await readValue(workspace)).toBe("修改前");
+			await h.session.prompt("/redo");
+			expect(await readValue(workspace)).toBe("修改后");
+			expect(await readFile(file, "utf8")).toContain('"pi-undo:cursor"');
+			for (const path of [store, registry, sibling]) await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally { await closeHarness(h, sessionDir); }
+	});
+
 	it("--no-session 重启后恢复历史并在新轮次继续撤销、重做", async ({ onTestFinished }) => {
 		const temp = await createTempRoot();
 		await writeFile(join(temp.workspace, "value.txt"), "before\n");

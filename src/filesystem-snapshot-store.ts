@@ -285,6 +285,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	override async patchFileImages(topology: RootTopology, baseline: SnapshotManifest,
 		images: ReadonlyMap<string, SnapshotImage>, mode?: "receipts"): Promise<SnapshotManifest> {
 		if (images.size === 0) return baseline;
+		if (this.ignoredPaths.length) this.assertOutsideIgnoredPaths([...images.keys()]);
 		SnapshotStore.validateManifest(this, baseline);
 		if (!coversPaths(baseline, images.keys()) || baseline.workspaceIdentity !== topology.workspaceIdentity ||
 			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据超出快照范围");
@@ -367,7 +368,8 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	override async assertMutablePaths(topology: RootTopology, paths: readonly SnapshotMutationPath[]): Promise<void> {
 		if (paths.length === 0) return;
 		const cwd = topology.workspaceIdentity;
-		const scan = await scanFileWorkspace(cwd, new FileScope(cwd, paths.map((item) => item.path)), new Set(), true);
+		await super.assertMutablePaths(topology, paths);
+		const scan = await scanFileWorkspace(cwd, new FileScope(cwd, paths.map((item) => item.path)), new Set(), true, this.ignoredDirectorySet(cwd));
 		await mapConcurrentOrdered(paths, FILE_IO, async ({ path, directory, removing, fileModes }) => {
 			if (scan.excludesTarget(path, directory) || ((removing || !directory) && sortedPathOverlaps(scan.ignored, path))) {
 				throw new Error(`现场忽略规则不允许修改：${path}`);

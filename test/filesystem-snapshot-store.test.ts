@@ -14,7 +14,7 @@ import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { bindSnapshotBackend, sessionPrivateRoot } from "../src/snapshot-backend.ts";
 import { isWithin, SnapshotStore } from "../src/snapshot-store.ts";
-import { writeFile as fixtureFile } from "./fixtures.ts";
+import { createNestedRepo, writeFile as fixtureFile } from "./fixtures.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -489,11 +489,45 @@ describe("文件快照后端", () => {
 		const privateRoot = await sessionPrivateRoot(file, sessionDir, cwd, identity);
 		try {
 			expect(isWithin(cwd, privateRoot)).toBe(false);
-			expect(await sessionPrivateRoot(file, sessionDir, cwd, identity)).toBe(privateRoot);
+			if (process.platform !== "win32") {
+				for (const path of [privateRoot, dirname(privateRoot)]) {
+					const stat = await lstat(path);
+					expect(stat.uid).toBe(process.getuid!());
+					expect(stat.mode & 0o777).toBe(0o700);
+				}
+			}
 			expect(await bindSnapshotBackend(privateRoot, cwd, identity, [], "files")).toBe("files");
+			expect(await sessionPrivateRoot(file, sessionDir, cwd, identity)).toBe(privateRoot);
 		} finally {
 			await rm(privateRoot, { recursive: true, force: true });
 		}
+	});
+
+	it("工作区内的配置目录仍能找回外部 JSONL 旁的旧历史", async () => {
+		const { root, cwd } = await fixture();
+		const dir = join(root, "另存会话"), file = join(dir, "会话.jsonl");
+		const identity = { path: file, headerChecksum: checksum("会话") };
+		const adjacent = join(dir, ".pi-undo");
+		await bindSnapshotBackend(adjacent, cwd, identity, [], "files");
+		expect(await sessionPrivateRoot(file, join(cwd, "sessions"), cwd, identity)).toBe(adjacent);
+	});
+
+	it.for(["git", "files"])("%s 会话目录内的嵌套仓库不进入快照，恢复和回执也不能接管会话文件", async (backend) => {
+		const { cwd, privateRoot, discovery } = await fixture();
+		const ignoredPaths = ["sessions"];
+		const store = backend === "files" ? new FilesystemSnapshotStore(privateRoot, discovery, undefined, ignoredPaths)
+			: new SnapshotStore({ storeRoot: privateRoot, ignoredPaths });
+		await createNestedRepo(cwd, "sessions/nested");
+		await fixtureFile(cwd, "sessions/current.jsonl", "会话");
+		await fixtureFile(cwd, "sessions-other/keep.txt", "普通文件");
+		const topology = await (backend === "files" ? discovery : new RootDiscovery()).discover(cwd);
+		const before = await store.capture(topology);
+		expect(await store.listVisibleLeafPaths(topology)).toEqual(["sessions-other/keep.txt"]);
+		await fixtureFile(cwd, "sessions/nested/README.md", "会话中写入");
+		expect((await store.capture(topology)).manifestId).toBe(before.manifestId);
+		const path = "sessions/current.jsonl";
+		await expect(store.assertMutablePaths(topology, [{ path, directory: false, removing: true, fileModes: [] }])).rejects.toThrow("Pi 会话");
+		await expect(store.patchFileImages(topology, before, new Map([[path, null]]))).rejects.toThrow("Pi 会话");
 	});
 
 	it("无会话模式在工作区兄弟目录不可用时仍选择工作区外目录", async () => {
