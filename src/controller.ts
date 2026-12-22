@@ -61,6 +61,7 @@ export interface ControllerDependencies {
 	readonly isDeferred?: (manifest: SnapshotManifest) => boolean;
 	readonly discardObservations?: () => Promise<void>;
 	readonly requiresToolProof?: () => boolean;
+	readonly scopedCaptureOnly?: boolean;
 	readonly getPhysicalLeafId?: () => string | null;
 	readonly archivedCheckpoints?: () => readonly CheckpointRecord[];
 	readonly reviewOpaque?: (before: SnapshotManifest, run: RunWrites) => Promise<{
@@ -562,6 +563,12 @@ export class UndoControllerImpl implements UndoController {
 	}
 
 	async prepareInput(text: string, context: InputContext): Promise<InputEventResult> {
+		// 同步输入宿主没有 message_end 钩子，限制范围时在这里固定对话边界。
+		if (this.dependencies.scopedCaptureOnly) {
+			const result = this.beginInput(text, context);
+			if (result.action === "continue") await this.commitCapturedInput();
+			return result;
+		}
 		if (this.disposed || this.unsafeExit || this.promptDeferralInFlight) return { action: "defer" };
 		if (this.locked) return { action: "continue" };
 		if (this.operationInFlight) return { action: "defer" };
@@ -708,7 +715,8 @@ export class UndoControllerImpl implements UndoController {
 
 	async beforeAgentStart(): Promise<void> {
 		if (this.runCompletion !== undefined) this.runCompletion.started = true;
-		if (this.deferAgentStartUntilMessageEnd) return;
+		// 同步输入可能已经写入 start，不能在首个文件工具到来前提前结束本轮。
+		if (this.deferAgentStartUntilMessageEnd || this.runCompletion?.inputBoundary) return;
 		await this.startAgentRun();
 	}
 

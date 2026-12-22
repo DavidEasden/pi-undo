@@ -15,6 +15,7 @@ import {
 	topologyFingerprint,
 } from "./encoding.ts";
 import { collectDurableCache } from "./durable-cache.ts";
+import type { HomeWorkspace } from "./external-directory.ts";
 import { encodeFileVersions } from "./file-history-index.ts";
 import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
 import { LARGE_BLOB } from "./git-object-analysis.ts";
@@ -276,6 +277,7 @@ export interface SnapshotStoreOptions {
 	readonly blobCacheMaxBytes?: number;
 	/** 持久忽略的工作区相对路径（目录按子树忽略，不进入快照、可见路径和恢复复核），用于 workspace 内的 Pi 会话文件。 */
 	readonly ignoredPaths?: readonly string[];
+	readonly home?: HomeWorkspace;
 	/** 仅供测试或受控调优：0 禁用 loose object 合并。 */
 	readonly compactMinLooseObjects?: number;
 	/** 阈值持续达到多久后才真正合并；默认 5 分钟。 */
@@ -422,6 +424,7 @@ export class SnapshotStore {
 	/** 仅供测试：固定证明路径，跳过自适应采样。 */
 	private readonly forcedIgnoredProofPath?: "git" | "partition";
 	protected readonly ignoredPaths: readonly string[];
+	protected readonly home?: HomeWorkspace;
 	/** check-ignore 探针结果缓存；同一进程内同一 cwd 只验证一次，失败不缓存。 */
 	private readonly validatedIgnoreQueries = new Set<string>();
 	private readonly leafCacheDirectoriesLoaded = new Set<string>();
@@ -432,6 +435,7 @@ export class SnapshotStore {
 
 	constructor(options: SnapshotStoreOptions = {}) {
 		this.ignoredPaths = options.ignoredPaths ?? [];
+		this.home = options.home;
 		this.storeRoot = resolve(options.storeRoot ?? join(tmpdir(), "pi-undo-snapshot-store"));
 		this.storesRoot = join(this.storeRoot, "stores");
 		this.dedup = new NativeObjectDedup(options.sessionsRoot);
@@ -459,6 +463,7 @@ export class SnapshotStore {
 
 	/** 旧快照和工具回执不能重新接管当前 Pi 会话文件。 */
 	protected assertOutsideIgnoredPaths(paths: readonly string[]): void {
+		this.home?.assertScope(paths);
 		if (pathSetsOverlap(this.ignoredPaths, paths)) throw new Error("不能修改 Pi 会话或私有状态路径");
 	}
 
@@ -543,6 +548,7 @@ export class SnapshotStore {
 		scope?: readonly string[],
 		options: CaptureOptions = {},
 	): Promise<SnapshotManifest> {
+		this.home?.assertScope(scope);
 		const diagnostic = createCaptureDiagnostic("full", topology.roots.length, topology.directoriesVisited ?? 0);
 		let reported = false;
 		try {
@@ -560,12 +566,13 @@ export class SnapshotStore {
 
 	/** 同轮的局部、扩展和完整观察共用临时库，不让候选文件或中间版本进入正式历史。 */
 	async observe(topology: RootTopology, scope: readonly string[] | undefined, options: CaptureOptions, baseline?: SnapshotManifest) {
+		this.home?.assertScope(scope);
 		const pending = this.observation ??= (async () => {
 			const base = await realpath(tmpdir());
 			const dir = await mkdtemp(join(isWithin(topology.workspaceIdentity, base) ? this.storeRoot : base, "pi-undo-observe-"));
 			return new SnapshotStore({
 				storeRoot: dir, discovery: this.discovery, git: this.git, compactMinLooseObjects: 0,
-				ignoredPaths: this.ignoredPaths,
+				ignoredPaths: this.ignoredPaths, home: this.home,
 			});
 		})();
 		// 创建失败不能把拒绝的 Promise 留给整轮。已建库的读取失败则必须保留先前的写前凭据。
@@ -763,7 +770,7 @@ export class SnapshotStore {
 		verifyChanges: () => Promise<void>, options: CaptureOptions = {},
 	): Promise<SnapshotManifest> {
 		SnapshotStore.validateManifest(this, baseline);
-		if (baseline.coverage !== COMPLETE_COVERAGE || baseline.workspaceIdentity !== topology.workspaceIdentity ||
+		if (this.home || baseline.coverage !== COMPLETE_COVERAGE || baseline.workspaceIdentity !== topology.workspaceIdentity ||
 			baseline.topologyFingerprint !== topology.fingerprint || scope.length === 0 ||
 			scope.some((path) => relativeSafePath(topology.workspaceIdentity, path) === "." ||
 				path.split("/").some((part) => part.toLowerCase() === ".git"))) {
@@ -924,6 +931,7 @@ export class SnapshotStore {
 		scope?: readonly string[],
 		options: CaptureOptions = {},
 	): Promise<SnapshotManifest> {
+		this.home?.assertScope(scope);
 		const diagnostic = createCaptureDiagnostic("baseline-check", topology.roots.length, topology.directoriesVisited ?? 0);
 		let reported = false;
 		try {
@@ -1168,6 +1176,7 @@ export class SnapshotStore {
 		topology: RootTopology,
 		options: VisibleLeafOptions = {},
 	): Promise<readonly string[]> {
+		this.home?.assertScope(options.includePaths);
 		await this.assertPrivateStore(topology.workspaceIdentity);
 		const lockIdentity = `snapshot-store:${await prospectiveCanonicalPath(this.storesRoot)}`;
 		return this.lock.withLock(lockIdentity, () => this.listVisibleLeafPathsLocked(topology, options));
@@ -1822,7 +1831,7 @@ export class SnapshotStore {
 		const finish = () => mode === "compact"
 			? (execute ? "已压缩 " : "预计可压缩 ") + count + " 份清单，节省 " + bytes(saved)
 			: sweep.finish(execute);
-		if (isWithin(workspace, stores)) throw new Error("快照目录位于工作区内");
+		if (isWithin(workspace, stores)) await this.assertPrivateStore(workspace);
 		return this.lock.withLock("snapshot-store:" + stores, async () => {
 			const base = await realpath(this.storeRoot).catch((e) => {
 				if (hasErrorCode(e, "ENOENT")) return undefined;
@@ -3597,6 +3606,16 @@ export class SnapshotStore {
 
 	private async assertPrivateStore(workspaceIdentity: string): Promise<void> {
 		const targets = [this.storeRoot, this.storesRoot];
+		if (this.home && isWithin(workspaceIdentity, this.storeRoot)) {
+			await this.home.check();
+			if (!this.home.coversStore(workspaceIdentity, this.storeRoot, this.ignoredPaths) ||
+				await prospectiveCanonicalPath(this.storesRoot) !== this.storesRoot) {
+				throw new SnapshotStoreError("capture_failed", "主目录私有库未隔离或已重定向", { retryable: false });
+			}
+			await mkdir(this.storesRoot, { recursive: true, mode: 0o700 });
+			if (await realpath(this.storesRoot) !== this.storesRoot) throw new Error("主目录私有库已重定向");
+			return;
+		}
 		if (targets.some((target) => isWithin(workspaceIdentity, target))) {
 			throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内", { retryable: false });
 		}

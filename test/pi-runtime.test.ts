@@ -39,6 +39,31 @@ afterEach(async () => {
 });
 
 describe("Pi runtime restart", () => {
+	it.skipIf(process.platform === "win32")("主目录同步输入不依赖 message_end，按写入回执建立撤销点", async () => {
+		const f = await liveOperationFixture({ sessionInsideWorkspace: true });
+		vi.stubEnv("HOME", f.workspace);
+		vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+		const runtime = await createRuntime(f.context as any, f.pi as any);
+		runtimes.push(runtime);
+		const { controller, toolWrites } = runtime;
+		expect(await controller.prepareInput("创建文件", { streaming: false })).toEqual({ action: "continue" });
+		await controller.beforeAgentStart();
+		const start = f.manager.getLeafId();
+		expect(f.manager.getEntry(start!)?.customType).toBe("pi-undo:start");
+		f.appendSessionEntry({ type: "message", id: "u", parentId: start, message: { role: "user", content: "创建文件" } });
+		const event = { type: "tool_call", toolName: "write", toolCallId: "create", input: { path: "created.txt", content: "正文" } } as const;
+		expect(await toolWrites!.before(event, true, undefined, undefined, [event.input.path])).toBeUndefined();
+		const file = join(f.workspace, event.input.path);
+		await writeFile(file, event.input.content);
+		await toolWrites!.result({ ...event, isError: false });
+		f.appendSessionEntry({ type: "message", id: "a", parentId: "u", message: { role: "assistant", content: [] } });
+		await controller.agentSettled();
+		expect(controller.listCheckpoints().at(-1)?.changedPaths).toEqual([event.input.path]);
+		runtime.setCommandContext(f.commandContext as any);
+		expect(await controller.undo()).toMatchObject({ code: "ok", changedFiles: 1 });
+		await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
 	it.for(["git", "files"])("%s 后端在 workspace 包含会话目录时仍能在工作区外初始化并撤销", async (backend) => {
 		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
 		const fixture = await liveOperationFixture({ sessionInsideWorkspace: true });

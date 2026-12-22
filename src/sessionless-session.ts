@@ -4,6 +4,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { fsyncDirectory, fsyncFile, writeBytesAtomic } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
+import type { HomeWorkspace } from "./external-directory.ts";
 import { assertNoSymlinkEscape } from "./path-safety.ts";
 import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 
@@ -143,14 +144,16 @@ export class SessionlessSession {
 		this.real = options.real;
 	}
 
-	static async open(privateRoot: string, cwd: string, real: ReadonlySessionManager): Promise<SessionlessSession> {
+	static async open(privateRoot: string, cwd: string, real: ReadonlySessionManager, home?: HomeWorkspace): Promise<SessionlessSession> {
 		const workspace = await realpath(cwd);
 		const root = await prospectiveCanonicalPath(privateRoot);
-		if (isWithin(workspace, root)) throw new Error("无会话私有 store 不能位于 workspace 内");
+		const internal = home?.allows(workspace, root);
+		if (isWithin(workspace, root) && !internal) throw new Error("无会话私有 store 不能位于 workspace 内");
 		const key = checksum(fold(workspace));
 		const relativePath = `sessionless-v1/${key}.jsonl`;
 		const path = join(root, "sessionless-v1", `${key}.jsonl`);
-		if (isWithin(workspace, await prospectiveCanonicalPath(path))) {
+		const canonical = await prospectiveCanonicalPath(path);
+		if (internal ? canonical !== path : isWithin(workspace, canonical)) {
 			throw new Error("无会话私有历史不能位于 workspace 内");
 		}
 		await assertNoSymlinkEscape(root, relativePath);

@@ -29,7 +29,7 @@ import {
  */
 
 describe("真实 Pi SDK", () => {
-	it.for(["git", "files"])("%s 主目录工作区用默认会话路径，重启后仍能撤销与重做", async (backend, { onTestFinished }) => {
+	it.for(["git", "files"])("%s 主目录安全模式重开外置历史，重启后仍能撤销与重做", async (backend, { onTestFinished }) => {
 		const { workspace, root } = await createTempRoot();
 		const agentDir = join(workspace, ".pi", "agent");
 		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
@@ -55,8 +55,9 @@ describe("真实 Pi SDK", () => {
 			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths).toEqual(["value.txt"]);
 			const file = h.session.sessionFile!;
 			await closeHarness(h, sessionDir);
-			// 父目录恢复可写后也不能改用一个空的登记目录。
+			// 模拟旧版已在外部创建历史；进入主目录安全模式后也不能改用一个空的登记目录。
 			await rm(sibling);
+			vi.stubEnv("HOME", workspace);
 			h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.open(file) });
 			await h.session.prompt("/undo");
 			expect(await readValue(workspace)).toBe("修改前");

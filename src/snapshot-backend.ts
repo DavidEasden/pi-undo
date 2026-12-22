@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
-import { externalDirectory } from "./external-directory.ts";
+import { externalDirectory, type HomeWorkspace } from "./external-directory.ts";
 import type { SessionFileIdentity } from "./model.ts";
 import { assertNoSymlinkEscape } from "./path-safety.ts";
 import type { SessionEntry } from "./session-state.ts";
@@ -34,19 +34,27 @@ export async function recordedSnapshotBackend(privateRoot: string, identity: Ses
 	}
 }
 
-/** 无会话模式没有会话目录，必须选一个工作区外的私有 store。 */
-export async function sessionlessPrivateRoot(sessionDir: string, workspace: string): Promise<string> {
+/** 无会话模式用工作区身份找回旧 JSONL，不能因主目录现在可写就另起空历史。 */
+export async function sessionlessPrivateRoot(sessionDir: string, workspace: string, home?: HomeWorkspace): Promise<string> {
 	const configured = join(sessionDir, ".pi-undo");
 	const root = await realpath(workspace);
 	const candidate = await prospectiveCanonicalPath(configured);
 	if (!isWithin(root, candidate)) return configured;
-	return externalDirectory(configured, root, "store", join(dirname(root), ".pi-undo-sessions"));
+	const key = checksum(root.normalize("NFC").toUpperCase().normalize("NFC"));
+	return externalDirectory(configured, root, "store", join(dirname(root), ".pi-undo-sessions"), home && (async (path) => {
+		const file = `sessionless-v1/${key}.jsonl`;
+		await assertNoSymlinkEscape(path, file);
+		return lstat(join(path, file)).then(() => true, (error) => {
+			if (error.code === "ENOENT") return false;
+			throw error;
+		});
+	}), home);
 }
 
 /** Pi 1.8 重开会话时 getSessionDir() 指向新会话目录，不一定是当前文件所属目录。 */
 export async function sessionPrivateRoot(sessionFile: string | undefined, sessionDir: string, workspace: string,
-	identity: SessionFileIdentity): Promise<string> {
-	if (!sessionFile) return sessionlessPrivateRoot(sessionDir, workspace);
+	identity: SessionFileIdentity, home?: HomeWorkspace): Promise<string> {
+	if (!sessionFile) return sessionlessPrivateRoot(sessionDir, workspace, home);
 	const configured = join(sessionDir, ".pi-undo");
 	const sibling = join(dirname(sessionFile), ".pi-undo");
 	const root = await realpath(workspace), legacy = await prospectiveCanonicalPath(configured);
@@ -54,7 +62,7 @@ export async function sessionPrivateRoot(sessionFile: string | undefined, sessio
 		// 先检查工作区边界，不能因为会话与配置同目录就直接返回工作区内的 store。
 		const adjacent = sibling === configured ? undefined : join(await prospectiveCanonicalPath(dirname(sessionFile)), ".pi-undo");
 		return externalDirectory(configured, root, "store", adjacent,
-			async (path) => await recordedSnapshotBackend(path, identity) !== undefined);
+			async (path) => await recordedSnapshotBackend(path, identity) !== undefined, home);
 	}
 	if (sibling === configured) return configured;
 	const adjacent = await prospectiveCanonicalPath(sibling);
@@ -69,10 +77,12 @@ export async function sessionPrivateRoot(sessionFile: string | undefined, sessio
 
 /** 会话固定一种格式。标记与首个 start 分别防止并发选择和重启时把旧历史猜成另一种格式。 */
 export async function bindSnapshotBackend(privateRoot: string, workspace: string, identity: SessionFileIdentity,
-	entries: readonly Pick<SessionEntry, "type" | "customType" | "data">[], requested = process.env.PI_UNDO_SNAPSHOT_BACKEND): Promise<SnapshotBackend> {
+	entries: readonly Pick<SessionEntry, "type" | "customType" | "data">[], requested = process.env.PI_UNDO_SNAPSHOT_BACKEND,
+	home?: HomeWorkspace): Promise<SnapshotBackend> {
 	const explicit = requested === undefined ? undefined : parse(requested);
 	const base = await prospectiveCanonicalPath(privateRoot);
-	if (isWithin(await realpath(workspace), base)) throw new Error("私有 store 不能位于 workspace 内");
+	const root = await realpath(workspace);
+	if (isWithin(root, base) && !home?.allows(root, base)) throw new Error("私有 store 不能位于 workspace 内");
 	const recorded = await recordedSnapshotBackend(base, identity);
 	const kinds = new Set<SnapshotBackend>();
 	let hasHistory = false;

@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { fsyncDirectory, stageJsonReplacement, writeContentAddressed, writeJsonAtomic } from "./atomic-fs.ts";
 import { follows, pairSlots, splitAppends, type BashLaunch, type BashProof, type BashSample, type BashSlot } from "./bash-handoff.ts";
+import type { HomeWorkspace } from "./external-directory.ts";
 import { FileVersions } from "./file-versions.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { operationHasUnconfirmedExit } from "./operation-context.ts";
@@ -99,7 +100,8 @@ export class WorkspaceOwnership {
 	private indexId?: string;
 	private claimed = false;
 
-	private constructor(private readonly directory: string, readonly workspace: string, private readonly identity: string) {
+	private constructor(private readonly directory: string, readonly workspace: string, private readonly identity: string,
+		private readonly home?: HomeWorkspace) {
 		this.locks = new WorkspaceLock({ lockRoot: join(directory, "locks") });
 		this.scopes = new WorkspaceLock({
 			lockRoot: join(directory, "tool-scopes-v1"), pathFor: scopeLockPath,
@@ -111,15 +113,15 @@ export class WorkspaceOwnership {
 		this.versions = new FileVersions(join(directory, "file-versions-v1"), workspace);
 	}
 
-	static async open(directory: string, cwd: string, privateRoot?: string, deadlineMs?: number): Promise<WorkspaceOwnership> {
+	static async open(directory: string, cwd: string, privateRoot?: string, deadlineMs?: number, home?: HomeWorkspace): Promise<WorkspaceOwnership> {
 		const workspace = await realpath(cwd), identity = await directoryIdentity(workspace);
 		if (identity === undefined) throw new Error("工作区不是目录");
 		const base = await prospectiveCanonicalPath(directory);
-		if (isWithin(fold(workspace), fold(base)) || isWithin(fold(base), fold(workspace))) {
+		if ((isWithin(fold(workspace), fold(base)) && !home?.allows(workspace, base, "workspace-registry")) || isWithin(fold(base), fold(workspace))) {
 			throw new Error("嵌套工作区登记目录必须独立于工作区");
 		}
 		await mkdir(base, { recursive: true, mode: 0o700 });
-		const owner = new WorkspaceOwnership(base, workspace, identity);
+		const owner = new WorkspaceOwnership(base, workspace, identity, home);
 		const binding = privateRoot === undefined ? undefined : join(privateRoot, `workspace-owner-${checksum(fold(workspace))}`);
 		const expected = binding === undefined ? undefined : await readFile(binding, "utf8").catch((error) => {
 			if (error.code === "ENOENT") return undefined;
@@ -140,6 +142,7 @@ export class WorkspaceOwnership {
 	}
 
 	async checkIdentity(): Promise<void> {
+		if (this.home) await this.home.check();
 		if (await directoryIdentity(this.workspace) !== this.identity) throw new Error("workspace_identity_changed：工作区目录已替换或移动");
 	}
 

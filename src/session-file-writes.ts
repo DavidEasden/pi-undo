@@ -6,6 +6,7 @@ import { createEditTool, createWriteTool, type EditToolInput, type ToolCallEvent
 import { follows, planBashWrite, type BashLaunch, type BashProof, type BashSample } from "./bash-handoff.ts";
 import { prepareBashOutputs, verifyBashOutput, type BashOutput } from "./bash-outputs.ts";
 import { canonicalJson, checksum, standaloneRootChanges } from "./encoding.ts";
+import type { HomeWorkspace } from "./external-directory.ts";
 import { readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
 import { MAX_MANUAL_PATHS, type ManifestId, type PathVersion, type SnapshotManifest } from "./model.ts";
 import { filePermissions, logicalPath } from "./platform-fs.ts";
@@ -113,9 +114,10 @@ export class SessionFileWrites {
 	private siblingProbe?: { root: string; lookup: Promise<SiblingCheckout | undefined> };
 	private runSiblingRoots?: Promise<ReadonlySet<string> | undefined>;
 	private retained = 0;
+	private readonly limitedPaths = new Set<string>();
 	private enabled = false;
 
-	constructor(private readonly ownership: WorkspaceOwnership, private readonly storage: { backend: "files" | "git"; exactModes: boolean },
+	constructor(private readonly ownership: WorkspaceOwnership, private readonly storage: { backend: "files" | "git"; exactModes: boolean; home?: HomeWorkspace },
 		private readonly snapshot: (paths?: readonly string[]) => Promise<SnapshotManifest>,
 		private readonly changed: (a: SnapshotManifest, b: SnapshotManifest) => Promise<readonly string[]>,
 		private readonly compareGap: (a: ManifestId, b: ManifestId, paths: readonly string[], excludedRoots: readonly string[]) => Promise<readonly string[]>,
@@ -161,7 +163,7 @@ export class SessionFileWrites {
 
 	/** 只信任宿主已核对的整批内置工具参数，不能用命令片段推断范围，也不缩小写入栅栏。 */
 	private async capturePaths(event: ToolCallEvent, builtin: boolean, scope?: ToolScope) {
-		if (!builtin || !scope || process.env.PI_UNDO_FULL_CAPTURE === "1") return;
+		if (!builtin || !scope || (!this.storage.home && process.env.PI_UNDO_FULL_CAPTURE === "1")) return;
 		const requested = "workspacePaths" in scope
 			? event.toolName === "bash" && !event.parentToolCallId && !scope.workspacePaths.length ? scope.captureTargets : undefined
 			: scope;
@@ -173,6 +175,12 @@ export class SessionFileWrites {
 		const targets = new Set(local);
 		if (process.platform === "darwin" && this.storage.backend === "git") {
 			for (const path of local) targets.add(path.normalize("NFC"));
+		}
+		if (this.storage.home) {
+			if (this.storage.home.overlaps([...targets])) return;
+			// controller 在并集合计超限时会退回整树；此处只放弃超限的批次。
+			if (new Set([...this.limitedPaths, ...targets]).size > 512) return;
+			for (const path of targets) this.limitedPaths.add(path);
 		}
 		return [...targets].sort();
 	}
@@ -193,6 +201,7 @@ export class SessionFileWrites {
 	begin(captureStats?: CaptureStats): void {
 		if (!this.enabled) return;
 		this.failedBatch = undefined;
+		this.limitedPaths.clear();
 		this.run = { files: new Map(), versions: new Map(), opaque: false, captureStats };
 		this.sibling = undefined;
 		this.siblingProbe = undefined;
@@ -310,7 +319,8 @@ export class SessionFileWrites {
 		// 不能先取工具栅栏再等输入快照的工作区锁：恢复事务使用相反的取锁顺序。
 		await this.resumeSibling;
 		const paths = await this.capturePaths(event, builtin, scope);
-		await this.beforeFileTool?.(signal, paths);
+		const skipCapture = !!this.storage.home && !paths;
+		if (!skipCapture) await this.beforeFileTool?.(signal, paths);
 		if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };
 		const run = this.run ?? { files: new Map(), versions: new Map(), opaque: false } as RunWrites;
 		if (this.calls.has(event.toolCallId) || this.nested.has(event.toolCallId)) {
@@ -337,7 +347,7 @@ export class SessionFileWrites {
 		}
 		const pending = independent ? this.nested : this.calls;
 		pending.set(event.toolCallId, call);
-		const preview = !checkout && !this.fence && Array.isArray(scope) && scope.length === 1 && builtin &&
+		const preview = !skipCapture && !checkout && !this.fence && Array.isArray(scope) && scope.length === 1 && builtin &&
 			(event.toolName === "write" || event.toolName === "edit") && scope[0] === event.input.path
 			? await this.preview(event, run, scope[0]).catch(() => undefined) : undefined;
 		let held: ToolFence;
@@ -380,6 +390,11 @@ export class SessionFileWrites {
 		if (signal?.aborted) {
 			await this.releaseCall(event.toolCallId);
 			return { block: true, reason: "pi-undo：本次工具调用已取消" };
+		}
+		// 仍持有原工具栅栏直至 result/end；不预读目标，也不让未知写入扩大已取得的快照范围。
+		if (skipCapture) {
+			run.uncaptured = (run.uncaptured ?? 0) + 1;
+			return;
 		}
 		// 快进候选仍要求单独执行的内置 Bash；合并路径由 Git 提交和文件回执证明。
 		if (builtin && event.toolName === "bash" && this.calls.size === 1) {

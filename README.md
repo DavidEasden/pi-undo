@@ -56,7 +56,7 @@ Input sent during an operation is queued and submitted in order only after full 
 ## How it works
 
 - **Conversation boundaries:** each successful round stores a logical boundary in the Pi session tree and a manifest describing the workspace snapshot. Chat-only rounds record only the boundary and an empty file scope.
-- **On-demand snapshots:** for verified local `write`/`edit` targets and simple default Bash commands such as `rm file` or `mv old new`, both backends capture the affected paths instead of backing up unrelated files. A later tool can expand the scope. Unknown commands, custom tools, changes to ignore rules or uncertain targets require full observation. A path alone is not proof of authorship.
+- **On-demand snapshots:** for verified local `write`/`edit` targets and simple default Bash commands such as `rm file` or `mv old new`, both backends capture the affected paths instead of backing up unrelated files. A later tool can expand the scope. In ordinary projects, unknown commands, custom tools, changes to ignore rules or uncertain targets require full observation. A path alone is not proof of authorship.
 - **Git history:** observations are temporary by default. Only net changes attributed to the round or awaiting review enter history. For eligible files, pi-undo saves a baseline and reversible edits, including text changes, binary blocks, executable bits, creates, deletes, moves and renames. It checks file fingerprints when replaying changes and never reruns a shell command. Large rewrites and unsupported files keep independent versions. `/tree` backs up only the paths in the checkpoints it crosses.
 - **New large files:** for a single verified creation of at least 32 MiB, pi-undo can defer saving the contents until the first undo. It verifies and backs up the file before removing it. If the file has changed or disappeared, undo stops; the creation record alone cannot recover it.
 - **Verifiable writes:** built-in `write`, `edit` and simple Bash redirects are recorded as continuous per-file versions. Simple assignments, finite loops, `printf`/`echo`/`rm` and similar commands can be verified byte-for-byte without re-running them. This also covers simple literal Python `Path.write_text` and Node.js `writeFileSync` calls through Bash or Codemode. For scripts with uncertain output, `/undo` asks you to choose the files instead of silently undoing only the conversation.
@@ -68,9 +68,11 @@ Input sent during an operation is queued and submitted in order only after full 
 
 ## Storage and recovery
 
-History normally lives in `<sessionDir>/.pi-undo/`. If you start Pi in your home directory, pi-undo keeps its snapshots and workspace registry outside the workspace and excludes Pi session files from snapshots. On macOS and Linux, the fallback uses a private per-user directory under `/var/tmp` or the system temporary directory. System cleanup may remove this history. For long-term storage, set `PI_CODING_AGENT_DIR` to a persistent directory outside the workspace before starting Pi.
+History normally lives in `<sessionDir>/.pi-undo/`. In your home directory or at a filesystem root, **home safe mode** limits both backends to verified file targets. It does not recursively search for repositories or fall back to a full snapshot. Built-in `write`, `edit` and simple Bash commands with known targets still support undo and redo. If a tool's scope is unknown, pi-undo warns you and leaves those changes on disk. Open the project directory for full observation.
 
-With `--no-session`, pi-undo keeps a workspace-scoped private history log and snapshots outside the workspace, so undo/redo history survives restarts. Pi does not persist the no-session conversation itself: older rounds restored after a restart update files only, while rounds created in the current process still undo their conversation. A durable cursor marker protects in-flight restores; if a crash leaves an operation pending, run `/undo-recover`.
+In safe mode, new sessions prefer private storage under the Pi agent directory. Snapshots and restores exclude Pi's internal state. Existing sessions keep using their original storage. On macOS and Linux, external fallback directories under `/var/tmp` or the system temporary directory may be removed by system cleanup.
+
+With `--no-session`, pi-undo keeps a workspace-scoped private history log and snapshots (normally in `<agentDir>/.pi-undo/`), so undo/redo history survives restarts. Pi does not persist the no-session conversation itself: older rounds restored after a restart update files only, while rounds created in the current process still undo their conversation. A durable cursor marker protects in-flight restores; if a crash leaves an operation pending, run `/undo-recover`.
 
 - `review_required`: in a terminal, choose the files or cancel. In non-interactive mode use `/undo <id> all`, `/undo <id> 1,3` or `/undo <id> none`. For default Bash candidates, `all` skips stale files. Use `/undo checkpoint` to review in advance.
 - `history_paused`: retry `/undo` after resolving snapshot or storage issues. Without valid receipts the previous round remains protected; the next successful round starts a fresh boundary.
@@ -95,7 +97,7 @@ Set these before starting Pi. See [Operations](docs/operations.md) for the compl
 | Variable | Purpose |
 | --- | --- |
 | `PI_UNDO_SNAPSHOT_BACKEND=files` | Use the filesystem snapshot backend for new sessions. |
-| `PI_UNDO_FULL_CAPTURE=1` | Use full workspace snapshots for new file-writing rounds instead of on-demand capture. |
+| `PI_UNDO_FULL_CAPTURE=1` | Use full snapshots for new file-writing rounds in ordinary projects. Does not override home safe mode. |
 | `PI_UNDO_BASH_REVIEW=1` | Prompt for confirmation on Bash changes instead of auto-confirming verifiable outputs. |
 | `PI_UNDO_TOOL_WAIT_MS` | Maximum wait for a tool write lock (default 60 seconds). |
 | `PI_UNDO_GIT_TIMEOUT_MS` | Per-Git-invocation timeout. |

@@ -11,7 +11,7 @@ import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { fileTopology, FilesystemDiscovery } from "./filesystem-workspace.ts";
-import { externalDirectory } from "./external-directory.ts";
+import { externalDirectory, HomeWorkspace } from "./external-directory.ts";
 import type { NativeChangeSet } from "./native-directory-scan.ts";
 import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot, sessionlessPrivateRoot } from "./snapshot-backend.ts";
 import { changesNeedFullCapture, prepareSettlementScope, reviewScope } from "./settlement-scope.ts";
@@ -87,6 +87,8 @@ export function createPiUndoRuntime(context: ExtensionContext, pi: ExtensionAPI,
 async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionAPI, options: PiUndoRecoveryOptions) {
 	const manager = context.sessionManager;
 	const reporter = new StatusReporter(context);
+	const agentDir = getAgentDir();
+	const home = await HomeWorkspace.detect(context.cwd, agentDir);
 	const sessionFile = manager.getSessionFile();
 	let session: ReadonlySessionManager = manager;
 	let sessionless: SessionlessSession | undefined;
@@ -94,8 +96,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	let privateRoot: string;
 	let sessionIdentity: SessionFileIdentity;
 	if (sessionFile === undefined) {
-		privateRoot = await sessionlessPrivateRoot(getAgentDir(), context.cwd);
-		sessionless = await SessionlessSession.open(privateRoot, context.cwd, manager);
+		privateRoot = await sessionlessPrivateRoot(agentDir, context.cwd, home);
+		sessionless = await SessionlessSession.open(privateRoot, context.cwd, manager, home);
 		session = sessionless as unknown as ReadonlySessionManager;
 		liveEntryIds = sessionless.realEntryIds();
 		const identity = await sessionStateFor(session).getSessionIdentity();
@@ -105,7 +107,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		const persistentSession = sessionStateFor(manager);
 		const persistentIdentity = await persistentSession.getSessionIdentity();
 		const identityForRoot = persistentIdentity ?? volatileSessionIdentity(manager, context.cwd);
-		privateRoot = await sessionPrivateRoot(sessionFile, manager.getSessionDir(), context.cwd, identityForRoot);
+		privateRoot = await sessionPrivateRoot(sessionFile, manager.getSessionDir(), context.cwd, identityForRoot, home);
 		sessionIdentity = persistentIdentity ?? volatileSessionIdentity(manager, context.cwd);
 	}
 	const sessionState = sessionStateFor(session);
@@ -114,20 +116,23 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		return current !== null && sameIdentity(current, sessionIdentity);
 	};
 	await assertStoreReady(privateRoot);
-	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries());
+	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries(), undefined, home);
 	const recoveryDeadline = options.recoverForeignSessions ? options.lockDeadline?.() ?? Date.now() + COMMAND_LOCK_WAIT_MS : undefined;
-	const agentDir = getAgentDir();
 	const configuredRegistry = options.workspaceRegistryDir ?? join(agentDir, "pi-undo-workspaces-v1");
-	const workspaceRegistryDir = await externalWorkspaceRegistryDirectory(configuredRegistry, context.cwd);
+	// 外置旧库的归属标记和文件版本仍绑定原登记目录，不能用新目录替换。
+	const localRegistry = home?.allows(home.root, privateRoot) && await home.directory(configuredRegistry, "workspace-registry", true);
+	const workspaceRegistryDir = localRegistry || await externalWorkspaceRegistryDirectory(configuredRegistry, context.cwd);
 	const ownership = await WorkspaceOwnership.open(
-		workspaceRegistryDir, context.cwd, privateRoot, recoveryDeadline,
+		workspaceRegistryDir, context.cwd, privateRoot, recoveryDeadline, home,
 	);
 	const sessionsRoot = join(agentDir, "sessions");
 	// 显式打开项目里的 JSONL 时，不能把同目录的普通项目文件一并排除。
 	const ignoredPaths = await internalWorkspaceExclusions(ownership.workspace, [
 		sessionsRoot, manager.getSessionDir(), sessionFile, configuredRegistry, join(agentDir, ".pi-undo"),
+		...(home ? [agentDir, privateRoot, workspaceRegistryDir] : []),
 	]);
-	const isIgnoredWorkspacePath = (path: string) => ignoredPaths.some((ignored) => path === ignored || path.startsWith(ignored + "/"));
+	home?.protect(ignoredPaths);
+	const isIgnoredWorkspacePath = (path: string) => home ? home.overlaps([path]) : ignoredPaths.some((ignored) => path === ignored || path.startsWith(ignored + "/"));
 	const filterIgnoredChanges = (changes: NativeChangeSet | undefined) => {
 		if (!changes || !ignoredPaths.length) return changes;
 		const files = changes.files.filter((path) => !isIgnoredWorkspacePath(path));
@@ -135,9 +140,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		if (files.length === changes.files.length && directories.length === changes.directories.length) return changes;
 		return { ...changes, files, directories };
 	};
-	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery();
+	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery(undefined, undefined, !!home);
 	const emptyTopology = backend === "files" ? fileTopology(ownership.workspace) : emptyScopeTopology(ownership.workspace);
-	const initialTopology = options.deferRootDiscovery ? emptyTopology : await discovery.discover(context.cwd);
+	const initialTopology = home || options.deferRootDiscovery ? emptyTopology : await discovery.discover(context.cwd);
 	if (initialTopology.workspaceIdentity !== ownership.workspace) {
 		await discovery.dispose();
 		throw new Error("workspace_identity_changed：登记与根发现期间工作区身份发生变化");
@@ -146,24 +151,26 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		ignoredPaths.length ? paths.filter((path) => !isIgnoredWorkspacePath(path)) : paths,
 	);
 	// 使用工具回执的宿主直到首次可写工具才扫描；其他宿主沿用启动拓扑和常驻缓存预热。
-	if (!options.deferRootDiscovery) discovery.warmScanCache(initialTopology.workspaceIdentity);
+	if (!home && !options.deferRootDiscovery) discovery.warmScanCache(initialTopology.workspaceIdentity);
 	const store: SnapshotStore = discovery instanceof FilesystemDiscovery
-		? new FilesystemSnapshotStore(privateRoot, discovery, sessionsRoot, ignoredPaths)
-		: new SnapshotStore({ storeRoot: privateRoot, discovery, sessionsRoot, ignoredPaths });
+		? new FilesystemSnapshotStore(privateRoot, discovery, sessionsRoot, ignoredPaths, home)
+		: new SnapshotStore({ storeRoot: privateRoot, discovery, sessionsRoot, ignoredPaths, home });
 	// 工具窗口内每侧的真实 HEAD 独立绑定快照，不能从当前 HEAD 或按拓扑 fingerprint 覆盖的缓存倒推。
 	const toolTopologies = new WeakMap<SnapshotManifest, RootTopology>();
 	const progress = sessionless ? undefined : new ToolProgress(await realpath(privateRoot), session, sessionIdentity, ownership, store.exactFileModes === true);
-	const writes = new SessionFileWrites(ownership, { backend, exactModes: store.exactFileModes === true }, (paths) => capture(paths, undefined, true),
+	const trackWorktrees = backend === "git" && !home;
+	const writes = new SessionFileWrites(ownership, { backend, exactModes: store.exactFileModes === true, home }, (paths) => capture(paths, undefined, true),
 		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths, excluded) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
 			return manualObservationConflicts(restore, left, right, paths, excluded);
-		}, (signal, paths) => controller!.beforeFileTool(signal, paths), backend === "git"
+		}, (signal, paths) => controller!.beforeFileTool(signal, paths), trackWorktrees
 			? (run, a, b, unknown, sibling) => verifyWorktreeMerge(discovery, store, ownership, run, a, b, toolTopologies.get(a), toolTopologies.get(b), unknown, sibling)
-			: undefined, backend === "git" ? discovery : undefined, backend === "git" ? {
+			: undefined, trackWorktrees ? discovery : undefined, trackWorktrees ? {
 			path: join(privateRoot, "worktree-receipts", checksum(canonicalJson(sessionIdentity)) + ".json"),
 			active: (id) => typeof id === "string" && controller?.listCheckpoints().at(-1)?.checkpointId === id,
 		} : undefined, manifest => toolTopologies.get(manifest)?.excludedWorktrees ?? [], progress?.save.bind(progress));
-	let proofEnabled = false;
+	let proofEnabled = !!home;
+	if (home) writes.enable();
 	const afterIndex = new AfterManifestIndex(privateRoot, store);
 	const restore = new RestoreEngine({ workspaceRoot: context.cwd, store, discovery });
 	const journal = new JournalStore({ transactionsRoot: join(privateRoot, "transactions") });
@@ -188,7 +195,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		}
 		return topology;
 	};
-	const useFileScope = () => backend === "git" && proofEnabled && process.env.PI_UNDO_FULL_CAPTURE !== "1";
+	const useFileScope = () => backend === "git" && proofEnabled && (!!home || process.env.PI_UNDO_FULL_CAPTURE !== "1");
 	const temporary = (topology: RootTopology) => useFileScope() &&
 		topology.roots.every(root => root.state !== "broken");
 	const discoverCapture = async (scopePaths: readonly string[] | undefined, observing: boolean) => {
@@ -202,6 +209,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		return topology;
 	};
 	const capture = async (scopePaths?: readonly string[], onWorkspaceObserved?: () => void, observing: boolean | "backup" = false, captureStats?: CaptureStats) => {
+		home?.assertScope(scopePaths);
 		const topology = await discoverCapture(scopePaths, !!observing);
 		const captureOptions = {
 			onWorkspaceObserved, captureStats, topologyAlreadyValidated: true, recordScope: true,
@@ -262,6 +270,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
 		const scope = onWorkspaceObserved ? undefined : baseline.scopePaths;
+		home?.assertScope(scope);
 		// 结算即使复用了旧的恢复基线，也不能绕开本轮临时库直接写入正式历史。
 		if (useFileScope()) topology = await discovery.mainWorktreeTopology(topology, scope);
 		rememberTopology(topology);
@@ -334,6 +343,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const mutationJournal = journal.mutationJournal(pending.descriptor.opId);
 			if (await hasDurablePack(mutationJournal)) {
 				const pack = await loadDurablePack(mutationJournal, pending.descriptor.planDigest, true);
+				home?.assertScope(pack.paths());
 				await ownership.assertOwned(pack.paths());
 				const result = await recoverPackedMutations({
 					exactFileModes: store.exactFileModes,
@@ -358,6 +368,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			try {
 				const loaded = await mutationJournal.load();
 				const scopePaths = pending.descriptor.scopePaths;
+				home?.assertScope(loaded.map((record) => record.path));
 				if (loaded.some((record) => !scopePaths.some((scope) =>
 					scope === "." || record.path === scope || record.path.startsWith(`${scope}/`)
 				))) {
@@ -508,6 +519,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const finalizePack = async (opId: string, persistVersions?: () => Promise<void>) => {
 		const mutationJournal = journal.mutationJournal(opId);
 		const pack = await loadDurablePack(mutationJournal, undefined, true);
+		home?.assertScope(pack.paths());
 		await ownership.assertOwned(pack.paths());
 		// 版本索引与文件验证/WAL 写在不同位置；两边都耐久后才可删除隔离材料、发布 COMMITTED。
 		await allCompleted([
@@ -654,6 +666,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			return run;
 		},
 		requiresToolProof: () => proofEnabled,
+		scopedCaptureOnly: !!home,
 		getPhysicalLeafId: () => session.getLeafId(),
 		archivedCheckpoints: () => {
 			const branch = physicalBranch(session, session.getLeafId());
@@ -979,6 +992,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		probeChanges: async (cursor) => filterIgnoredChanges(await discovery.changesSince(context.cwd, cursor)),
 		keepAlive: () => discovery.keepAlive(),
 		captureSafety: async (referenceManifestId, targetManifestId, scopePaths) => {
+			home?.assertScope(scopePaths);
 			const [reference, target] = await allCompleted([
 				store.loadManifest(referenceManifestId, { immutable: true }),
 				store.loadManifest(targetManifestId, { immutable: true }),
@@ -1092,6 +1106,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				const preview = controller?.manualPreview();
 				if (preview && !preview.files.length) context.ui.notify("本轮有无法核验的文件变化，未授予文件恢复权限。撤销时可选择仅撤对话。", "warning");
 				else if (preview) context.ui.notify(`本轮已记录 ${settlement.changedFiles ?? 0} 个文件，另有 ${preview.files.length} 个待确认。撤销时选择，或用 /undo checkpoint 提前确认。`, "info");
+			}
+			if (home && settlement.outcome === "ok" && settlement.unverifiedCount) {
+				context.ui.notify("主目录安全模式：未扫描整个工作区。无法核验的工具改动不会随对话撤销。", "warning");
 			}
 			if (settlement.outcome === "ok" && settlement.skippedNestedPaths !== undefined) {
 				context.ui.notify(`本轮有 ${settlement.skippedNestedPaths} 项涉及独立子工作区，未计入父会话的文件撤销。子窗口正常退出后可用 /undo reclaim <相对目录> 收回。`, "info");

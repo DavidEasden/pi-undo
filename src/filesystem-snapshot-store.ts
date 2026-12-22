@@ -4,6 +4,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum, coversPaths, ignoredPresentClosure, topologyFingerprint } from "./encoding.ts";
+import type { HomeWorkspace } from "./external-directory.ts";
 import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, captureWorkspaceLeaves, readWorkspaceLeaf, safeFilePath, scanFileWorkspace } from "./filesystem-workspace.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import { IDLE_MIN_BYTES } from "./native-object-dedup.ts";
@@ -109,8 +110,8 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	private readonly pendingBlobTrees = new Map<OperationContext | undefined, Map<ManifestId, Promise<BlobTree>>>();
 
 	constructor(private readonly privateRoot: string, private readonly workspace: FilesystemDiscovery, sessionsRoot?: string,
-		ignoredPaths?: readonly string[]) {
-		super({ storeRoot: join(privateRoot, "files-v1"), discovery: workspace, sessionsRoot, ignoredPaths });
+		ignoredPaths?: readonly string[], home?: HomeWorkspace) {
+		super({ storeRoot: join(privateRoot, "files-v1"), discovery: workspace, sessionsRoot, ignoredPaths, home });
 	}
 
 	private ignoredDirectorySet(cwd: string): ReadonlySet<string> {
@@ -126,7 +127,9 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	private async directory(topology: RootTopology | SnapshotManifest, create: boolean): Promise<string> {
 		const base = await realpath(this.privateRoot);
 		const local = relative(resolve(this.privateRoot), this.storeDirectory(topology)).split(sep).join("/");
-		if (isWithin(topology.workspaceIdentity, base)) throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内", { retryable: false });
+		if (isWithin(topology.workspaceIdentity, base) && !this.home?.coversStore(topology.workspaceIdentity, base, this.ignoredPaths)) {
+			throw new SnapshotStoreError("capture_failed", "私有 store 不能位于 workspace 内", { retryable: false });
+		}
 		const directory = join(base, local);
 		// 私有目录的子项不可被重定向到工作区；只允许 sessionDir 自身使用规范路径别名。
 		const names = ["blobs", "trees", "manifests", "pins"];
@@ -213,6 +216,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 
 	private async captureFiles(topology: RootTopology, scope: readonly string[] | undefined, options: CaptureOptions,
 		baseline?: SnapshotManifest): Promise<SnapshotManifest> {
+		this.home?.assertScope(scope);
 		const cwd = topology.workspaceIdentity;
 		await this.checkTopology(topology);
 		const selection = new FileScope(cwd, scope);
@@ -357,6 +361,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	}
 
 	override async listVisibleLeafPaths(topology: RootTopology, options: VisibleLeafOptions = {}): Promise<readonly string[]> {
+		this.home?.assertScope(options.includePaths);
 		await this.checkTopology(topology);
 		const cwd = topology.workspaceIdentity;
 		const scan = await scanFileWorkspace(cwd, new FileScope(cwd, options.includePaths),

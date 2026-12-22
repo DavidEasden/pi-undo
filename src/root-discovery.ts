@@ -110,7 +110,7 @@ export class RootDiscovery {
 	/** 共享盘 TypeScript 扫描的目录项缓存；ignored 扫描与恢复前后发现复用同一份。 */
 	readonly listingCache = new DirectoryListingCache();
 
-	constructor(git?: GitRunner, nativeScan: NativeDirectoryScanPort = new NativeDirectoryScanner()) {
+	constructor(git?: GitRunner, nativeScan: NativeDirectoryScanPort = new NativeDirectoryScanner(), private readonly rootOnly = false) {
 		this.git = git ?? new GitRunner();
 		this.useGitBatch = git === undefined;
 		this.nativeScan = nativeScan;
@@ -168,7 +168,8 @@ export class RootDiscovery {
 		// 子目录扫描不读取外层仓库信息；两项都结束后仍按外层优先的顺序解析 gitlink。
 		const [outerRepository] = await allCompleted([
 			this.inspectRepository(workspaceIdentity, workspaceIdentity),
-			this.scanDirectory(workspaceIdentity, workspaceIdentity, nestedRoots),
+			// 主目录只检查根本身；不能为了一个文件枚举所有子项目或建立递归监听。
+			this.rootOnly ? Promise.resolve() : this.scanDirectory(workspaceIdentity, workspaceIdentity, nestedRoots),
 		] as const);
 		if (outerRepository.kind === "active") {
 			activeRoots.set(
@@ -184,7 +185,7 @@ export class RootDiscovery {
 		for (const [path, root] of nestedRoots) activeRoots.set(path, root);
 		checkOperation();
 		reportOperationProgress("discover_gitlinks");
-		const gitlinkRoots = await this.discoverGitlinks(workspaceIdentity, activeRoots);
+		const gitlinkRoots = this.rootOnly ? new Map<string, DiscoveredRoot>() : await this.discoverGitlinks(workspaceIdentity, activeRoots);
 		checkOperation();
 		const roots = buildRoots([...activeRoots.values(), ...gitlinkRoots.values()]);
 		const topology: RootTopology = {
