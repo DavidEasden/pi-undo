@@ -3568,17 +3568,21 @@ export class SnapshotStore {
 	}
 
 	private async runGit(args: readonly string[], options: GitRunOptions = {}): Promise<string> {
-		const result = await this.git.run(args, injectOperationBudget(options));
+		const budgeted = injectOperationBudget(options);
+		const result = await this.git.run(args, budgeted);
 		if (result.killed) {
-			throw new OperationError(result.timedOut ? "operation_timeout" : "operation_cancelled", "Git 命令已停止");
+			throw new OperationError(result.timedOut ? "operation_timeout" : "operation_cancelled",
+				gitStoppedMessage(result.timedOut, budgeted.timeoutMs));
 		}
 		return result.stdout;
 	}
 
 	private async runGitBytes(args: readonly string[], options: GitRunOptions = {}): Promise<Uint8Array> {
-		const result = await this.git.run(args, injectOperationBudget(options));
+		const budgeted = injectOperationBudget(options);
+		const result = await this.git.run(args, budgeted);
 		if (result.killed) {
-			throw new OperationError(result.timedOut ? "operation_timeout" : "operation_cancelled", "Git 命令已停止");
+			throw new OperationError(result.timedOut ? "operation_timeout" : "operation_cancelled",
+				gitStoppedMessage(result.timedOut, budgeted.timeoutMs));
 		}
 		return result.stdoutBytes;
 	}
@@ -3975,6 +3979,12 @@ export function rootStoreId(root: RootTopologyIdentity): string {
 		sourceIdentity: root.sourceIdentity,
 		privateRepositoryId: root.privateRepositoryId,
 	}));
+}
+
+function gitStoppedMessage(timedOut: boolean, timeoutMs?: number): string {
+	if (!timedOut) return "Git 命令已取消";
+	const budget = timeoutMs === undefined ? "" : `（预算 ${timeoutMs}ms）`;
+	return `Git 命令超时${budget}；可调 PI_UNDO_GIT_TIMEOUT_MS / PI_UNDO_OPERATION_TIMEOUT_MS`;
 }
 
 /** 为 GitRunner 调用注入 operation 预算：调用方 budget 优先，否则取当前 context 的剩余预算。 */

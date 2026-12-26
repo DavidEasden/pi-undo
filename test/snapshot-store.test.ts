@@ -54,6 +54,19 @@ class FailingGitRunner extends GitRunner {
 	}
 }
 
+class StoppedGitRunner extends GitRunner {
+	constructor(private readonly timedOut: boolean) {
+		super();
+	}
+
+	override async run(): Promise<GitRunResult> {
+		return {
+			stdout: "", stdoutBytes: Buffer.alloc(0), stderr: "", code: null, killed: true,
+			timedOut: this.timedOut, aborted: !this.timedOut,
+		};
+	}
+}
+
 class ChangingDiscovery extends RootDiscovery {
 	private calls = 0;
 
@@ -554,6 +567,22 @@ describe("SnapshotStore", () => {
 			async () => {}, { topologyAlreadyValidated: true });
 		const entries = await store.listTree(after.manifestId, ".");
 		expect(entries.map((entry) => entry.relativePath)).toEqual(["README.md", "nested", "nested/new.txt", "outside.txt"]);
+	});
+
+	it.each([
+		{ timedOut: true, message: "Git 命令超时", code: "operation_timeout" },
+		{ timedOut: false, message: "Git 命令已取消", code: "operation_cancelled" },
+	])("Git 捕获失败会区分超时与取消（超时=$timedOut）", async ({ timedOut, message, code }) => {
+		const workspace = await temporaryRoot("pi-undo-snapshot-");
+		await writeFixtureFile(workspace, "a.txt", "内容A\n");
+		const topology = await new RootDiscovery().discover(workspace);
+		const store = new SnapshotStore({
+			storeRoot: await temporaryRoot("pi-undo-store-"),
+			git: new StoppedGitRunner(timedOut),
+		});
+
+		await expect(store.capture(topology, undefined, { topologyAlreadyValidated: true, skipPostTopologyCheck: true }))
+			.rejects.toMatchObject({ code: "capture_failed", message: expect.stringContaining(message), cause: { code } });
 	});
 
 	it("capture 内的 Git 调用注入 operation 默认预算与取消信号", async () => {
