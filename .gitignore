@@ -8,3 +8,4 @@ resources/
 native/pi-undo-fs/target/
 .pi/
 .pi-subagents/
+.winc/
