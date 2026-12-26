@@ -156,6 +156,7 @@ export function createTreeCursor(
 		rollbackManifestId: descriptor.rollbackManifestId,
 		undoHead: undoStack.at(-1)?.checkpointId ?? null,
 		redoStack: [],
+		...projectedFrontier(undoStack, []),
 		descriptorChecksum: descriptor.checksum,
 	};
 	return { ...payload, checksum: checksum(canonicalJson(payload)) };

@@ -245,6 +245,109 @@ describe("真实 Pi SDK", () => {
 			await closeHarness(harness, temp.sessionDir);
 		}
 	});
+	describe.each(["files", "git"])("%s 重做后的逻辑历史", (backend) => {
+		it.for(["重启", "/undo-recover"])("连续两轮重做后%s仍可撤回到最初状态", async (mode, { onTestFinished }) => {
+			vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+			onTestFinished(() => { vi.unstubAllEnvs(); });
+			const { temp, harness } = await createFreshHarness();
+			let h = harness;
+			const restart = async () => {
+				const file = h.session.sessionFile!;
+				await closeHarness(h, temp.sessionDir);
+				h = await createHarness({ ...temp, sessionManager: SessionManager.open(file) });
+			};
+			try {
+				for (const value of ["A", "B"]) {
+					setUpRun(h.faux, "value.txt", value, "完成");
+					await h.session.prompt(value);
+					await h.session.prompt("/undo");
+					await h.session.prompt("/redo");
+					expect(await readValue(temp.workspace)).toBe(value);
+				}
+				const before = h.runtime().controller.listCheckpoints();
+				expect(before.map(cp => cp.rawPrompt)).toEqual(["A", "B"]);
+				if (mode === "重启") await restart();
+				else await h.session.prompt(mode);
+				expect(h.runtime().controller.listCheckpoints()).toEqual(before);
+				await h.session.prompt("/undo");
+				expect(await readValue(temp.workspace)).toBe("A");
+				await restart();
+				expect(h.runtime().controller.history()).toEqual({ undoCount: 1, redoCount: 1, locked: false });
+				await h.session.prompt("/undo");
+				expect(await readValue(temp.workspace)).toBe("before\n");
+				expect(h.session.messages.filter(m => m.role === "user")).toHaveLength(0);
+				await restart();
+				for (const value of ["A", "B"]) {
+					await h.session.prompt("/redo");
+					expect(await readValue(temp.workspace)).toBe(value);
+				}
+				expect(h.session.messages.filter(m => m.role === "user")).toHaveLength(2);
+			} finally { await closeHarness(h, temp.sessionDir); }
+		});
+
+		it("部分撤回后跨对话重做，tree 游标在重启后保留路径子集和新对话", async ({ onTestFinished }) => {
+			vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+			onTestFinished(() => { vi.unstubAllEnvs(); });
+			const { temp, harness } = await createFreshHarness();
+			let h = harness;
+			try {
+				const writes = ["value.txt", "owned.txt"].map(path => fauxToolCall("write", { path, content: "原轮次" }));
+				h.faux.setResponses([fauxAssistantMessage(writes, { stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+				await h.session.prompt("写两个文件");
+				await writeFile(join(temp.workspace, "value.txt"), "手动改动");
+				await h.session.prompt("/undo partial");
+				h.faux.setResponses([fauxAssistantMessage("新对话")]);
+				await h.session.prompt("解释修改");
+				await h.session.prompt("/redo");
+				const expected = h.runtime().controller.listCheckpoints();
+				expect(expected).toMatchObject([{ changedPaths: [] }, { changedPaths: ["owned.txt"], filesOnly: true }]);
+				setUpRun(h.faux, "owned.txt", "后续", "完成");
+				await h.session.prompt("再次写入");
+				const last = h.runtime().controller.listCheckpoints().at(-1)!;
+				expect((await h.session.navigateTree(last.userEntryId, { summarize: false })).cancelled).toBe(false);
+				expect(await readFile(join(temp.workspace, "owned.txt"), "utf8")).toBe("原轮次");
+				const file = h.session.sessionFile!;
+				await closeHarness(h, temp.sessionDir);
+				h = await createHarness({ ...temp, sessionManager: SessionManager.open(file) });
+				expect(h.runtime().controller.listCheckpoints()).toEqual(expected);
+				await h.session.prompt("/undo");
+				await expect(readFile(join(temp.workspace, "owned.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+				expect(await readValue(temp.workspace)).toBe("手动改动");
+				expect(h.session.sessionManager.getBranch().some(e => e.id === expected[0]!.endLeafId)).toBe(true);
+			} finally { await closeHarness(h, temp.sessionDir); }
+		});
+
+		it.for(["other.txt", "value.txt"])("tree 往返第二轮输入和结束节点，仅切换第二轮对 %s 的修改", async (path, { onTestFinished }) => {
+			vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+			onTestFinished(() => { vi.unstubAllEnvs(); });
+			const { temp, harness: h } = await createFreshHarness();
+			const { session, faux } = h;
+			try {
+				setUpRun(faux, "value.txt", "A", "完成");
+				await session.prompt("第一轮");
+				await session.prompt("/undo");
+				await session.prompt("/redo");
+				setUpRun(faux, path, "B", "完成");
+				await session.prompt("第二轮");
+				const [a, b] = h.runtime().controller.listCheckpoints();
+				expect((await session.navigateTree(b!.userEntryId, { summarize: false })).cancelled).toBe(false);
+				expect(await readValue(temp.workspace)).toBe("A");
+				if (path !== "value.txt") await expect(readFile(join(temp.workspace, path))).rejects.toMatchObject({ code: "ENOENT" });
+				expect(session.sessionManager.getBranch().filter(e => e.type === "message" && e.message.role === "user").map(e => e.id))
+					.toEqual([a!.userEntryId]);
+				expect(h.runtime().controller.listCheckpoints()).toEqual([a]);
+				const entries = await readSessionEntries(session.sessionFile!);
+				expect(entries.get(session.sessionManager.getLeafId()!)).toMatchObject({ customType: "pi-undo:cursor",
+					data: { action: "tree", undoHead: a!.checkpointId, toLogicalLeaf: a!.endLeafId, redoStack: [] } });
+				expect((await session.navigateTree(b!.endLeafId, { summarize: false })).cancelled).toBe(false);
+				expect(await readFile(join(temp.workspace, path), "utf8")).toBe("B");
+				expect(h.runtime().controller.listCheckpoints()).toEqual([a, b]);
+				await session.prompt("/undo");
+				expect(await readValue(temp.workspace)).toBe("A");
+			} finally { await closeHarness(h, temp.sessionDir); }
+		});
+	});
+
 	it("普通 undo / redo / 重启后重建历史保持文件与会话一致", async () => {
 		const { temp, harness } = await createFreshHarness();
 		const { session } = harness;

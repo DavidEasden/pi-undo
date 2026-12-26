@@ -238,13 +238,19 @@ describe("Pi runtime restart", () => {
 		expect(secondRuntime.controller.history()).toMatchObject({ undoCount: 2, redoCount: 0, locked: false });
 	});
 
-	it("400 轮历史只读取常数次条目，脱离分支的损坏记录不能覆盖可信检查点", async () => {
+	it.each([false, true])("400 轮历史只读取常数次条目，脱离分支的损坏记录不能覆盖可信检查点，交错重做=%s", async (detached) => {
 		const { context, pi } = await runtimeFixture("checkpoint");
 		const manager = context.sessionManager;
 		const identity = sessionIdentity(manager.getSessionFile(), manager.getHeader());
 		const entries = manager.getEntries();
 		for (let i = 2; i <= 400; i++) {
 			const cp = checkpointRecord(identity, i);
+			if (detached) {
+				const prior = entries.at(-1).data;
+				entries.push({ type: "custom", id: "redo-" + i, parentId: prior.endLeafId, customType: "pi-undo:cursor",
+					data: cursorState(identity, { opId: "redo-operation-" + i, action: "redo", toLogicalLeaf: prior.endLeafId,
+						undoHead: prior.checkpointId, redoStack: [], rollbackManifestId: prior.beforeManifestId }) });
+			}
 			entries.push(
 				{ type: "custom", id: cp.startEntryId, parentId: entries.at(-1).id, customType: "pi-undo:start",
 					data: { sourceLogicalLeaf: "assistant-" + (i - 1) } },
@@ -257,7 +263,8 @@ describe("Pi runtime restart", () => {
 		manager.getLeafId = () => "cp-400";
 		const reads = vi.spyOn(manager, "getEntries");
 		const runtime = await createPiUndoRuntime(context as any, pi as any, { deferRootDiscovery: true });
-		expect(runtime.controller.history().undoCount).toBe(400);
+		expect(runtime.controller.listCheckpoints().map(cp => cp.checkpointId))
+			.toEqual(Array.from({ length: 400 }, (_, i) => "checkpoint-" + (i + 1)));
 		expect(reads.mock.calls.length).toBeLessThan(25);
 		reads.mockClear();
 		entries.push({ type: "message", id: "follow-up", parentId: "user-400", message: { role: "user" } });
@@ -270,6 +277,17 @@ describe("Pi runtime restart", () => {
 		const entries = context.sessionManager.getEntries();
 		entries.push({ ...entries[3], id: "duplicate" });
 		await expect(createPiUndoRuntime(context as any, pi as any)).rejects.toThrow("cursor checkpoint 不可信");
+	});
+
+	it("物理父链无环但旧游标反向引用后续检查点时拒绝循环历史", async () => {
+		const { context, pi } = await runtimeFixture("redo-cursor-then-run");
+		const manager = context.sessionManager;
+		const cursor = manager.getEntry("redo-cursor-entry");
+		cursor.data = cursorState(sessionIdentity(manager.getSessionFile(), manager.getHeader()), {
+			opId: "redo-operation-1", action: "redo", toLogicalLeaf: "assistant-1",
+			undoHead: "checkpoint-2", redoStack: [], rollbackManifestId: "d".repeat(64) as ManifestId,
+		});
+		await expect(createPiUndoRuntime(context as any, pi as any)).rejects.toThrow("会话逻辑历史存在循环");
 	});
 
 	it.each(["checkpoint", "two-cursors", "redo-cursor-then-run", "barrier", "pending-input"] as const)(

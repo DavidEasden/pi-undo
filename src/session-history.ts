@@ -3,7 +3,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isCheckpointAfterPending, type ControllerInitialState } from "./controller.ts";
 import { assertCursor, canonicalJson, checksum } from "./encoding.ts";
 import { asFileRedo, preservesFileRedo, projectHistory } from "./history-projection.ts";
-import type { CheckpointRecord, ManifestId, SessionFileIdentity } from "./model.ts";
+import type { CheckpointRecord, HistoryProjection, ManifestId, SessionFileIdentity } from "./model.ts";
 import { SessionState, type SessionEntrySource } from "./session-state.ts";
 
 type ReadonlySessionManager = ExtensionContext["sessionManager"];
@@ -12,88 +12,46 @@ export function rebuildControllerState(
 	manager: ReadonlySessionManager,
 	identity: SessionFileIdentity,
 ): ControllerInitialState {
-	const state = sessionStateFor(manager);
-	const branch = physicalBranch(manager, manager.getLeafId());
+	const leaf = manager.getLeafId();
+	const branch = physicalBranch(manager, leaf);
 	const index = new CheckpointIndex(manager, identity);
-	const checkpoints = checkpointFrontierAfterDetachedRun(
-		index,
-		branch,
-		state.getCheckpoints(identity),
-	);
-	// 新一轮的 start 会遮住 getCursor()。仅从当前物理分支的最近游标延续；屏障、缺失检查点和
-	// 未结算输入都不能接回旧分支。保留有序投影，避免重启后把部分撤回扩大到整轮。
-	const current = state.getCursor(identity);
-	const previous = findLastIndex(branch, (e) => e.type === "custom" &&
-		(e.customType === "pi-undo:cursor" || e.customType === "pi-undo:barrier"));
-	const boundary = branch[previous];
-	const tail = current === null && boundary?.customType === "pi-undo:cursor" ? branch.slice(previous + 1) : [];
-	const byStart = new Map(checkpoints.map((cp) => [cp.startEntryId, cp]));
-	const next = tail.filter((e) => e.type === "custom" && e.customType === "pi-undo:start").map((e) => byStart.get(e.id as string));
-	const completed = next.filter((cp): cp is CheckpointRecord => cp !== undefined);
-	const cursor = current ?? (completed.length && completed.length === next.length ? sessionStateFor(manager, boundary!.id as string).getCursor(identity) : null);
-	const projections = new Map(cursor?.projections?.map((p) => [p.checkpointId, p]));
-	const byId = new Map(checkpoints.map((cp) => [cp.checkpointId, cp]));
-	const loadStep = (id: string) => {
-		const checkpoint = byId.get(id) ?? index.find(id);
-		if (!checkpoint) throw new Error("cursor checkpoint 不可信");
-		const projection = projections.get(id);
-		return projection ? projectHistory(checkpoint, projection) : checkpoint;
-	};
-	let undoStack = [...checkpoints];
-	if (cursor !== null) {
-		const inherited = cursor.undoIds?.map(loadStep) ?? (cursor.undoHead === null ? [] : index.frontier(cursor.undoHead));
-		undoStack = [...inherited, ...completed];
-	}
-	const inheritRedo = cursor !== null && cursor.redoStack.length > 0 && completed.every(preservesFileRedo);
-	const sources = inheritRedo ? validCursors(manager, identity).reverse() : [];
-	const redoStack = !inheritRedo ? [] : cursor.redoStack.flatMap((checkpointId, index) => {
-		const step = loadStep(checkpointId);
-		const checkpoint = completed.length ? asFileRedo(step) : step;
-		if (!checkpoint) return [];
-		const prefix = cursor.redoStack.slice(0, index + 1);
-		const sourceCursor = sources.find((candidate) => candidate.action === "undo" &&
-			(checkpoint.filesOnly ? candidate.redoStack.at(-1) === checkpointId : sameStrings(candidate.redoStack, prefix)));
-		if (sourceCursor === undefined) throw new Error("cursor redo safety manifest 缺失");
-		return [{ checkpoint, targetManifestId: sourceCursor.rollbackManifestId }];
-	});
-	const lastBarrier = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:barrier");
-	const trustedIds = new Set(checkpoints.map((c) => c.checkpointId));
-	const lastCheckpoint = findLastIndex(branch, (entry) => entry.type === "custom" && entry.customType === "pi-undo:checkpoint" &&
-		isRecord(entry.data) && typeof entry.data.checkpointId === "string" && trustedIds.has(entry.data.checkpointId));
-	// 已接受的输入若未结算就退出（包括基线或版本索引仍在落盘），不能恢复成可撤回上一轮。
-	// 只检查最后可信边界之后的输入：redo 的 checkpoint 可能不在物理 branch 上，
-	// 后续成功 run 的 checkpoint 也已经重新建立了安全基线。
-	const lastCursor = cursor === null ? -1 : findLastIndex(branch, (entry) => entry.type === "custom" &&
-		entry.customType === "pi-undo:cursor" && isRecord(entry.data) && entry.data.opId === cursor.opId);
-	const lastBoundary = Math.max(lastCheckpoint, lastCursor);
+	const lastBarrier = findLastIndex(branch, e => e.type === "custom" && e.customType === "pi-undo:barrier");
+	const lastCheckpoint = findLastIndex(branch, e => e.type === "custom" && e.customType === "pi-undo:checkpoint" &&
+		typeof e.id === "string" && index.checkpointAt(e.id) !== undefined);
+	const lastCursor = findLastIndex(branch, e => e.type === "custom" && e.customType === "pi-undo:cursor");
+	const cursor = lastCursor > lastBarrier ? index.cursorAt(branch[lastCursor]!.id as string) : null;
+	// 已接受但未结算的输入不能借用上一轮的撤销点。重做时检查点可能不在这条物理分支上。
+	const lastBoundary = Math.max(lastCheckpoint, cursor ? lastCursor : -1);
 	const userParents = new Set(branch.filter((e) => e.type === "message" && isRecord(e.message) && e.message.role === "user")
 		.map((e) => e.parentId));
 	const incompleteInput = branch.some((entry, index) => index > lastBoundary &&
 		entry.type === "custom" && entry.customType === "pi-undo:start" &&
 		isRecord(entry.data) && (entry.data.inputCapturePending === true || typeof entry.data.beforeManifestId === "string") &&
 		typeof entry.id === "string" && userParents.has(entry.id));
-	const historyPaused = lastBarrier > lastCheckpoint || incompleteInput;
-	return historyPaused ? { undoStack: [], redoStack: [], historyPaused } : { undoStack, redoStack };
-}
+	if (lastBarrier > lastCheckpoint || incompleteInput) return { undoStack: [], redoStack: [], historyPaused: true };
 
-/**
- * redo 或树导航后的新 run 会挂在 cursor 后面，使前一个 checkpoint 脱离当前物理 branch。
- * start entry 保存了 run 前的逻辑叶，利用它恢复可信的 checkpoint frontier，再接上当前 branch。
- */
-function checkpointFrontierAfterDetachedRun(
-	index: CheckpointIndex,
-	branch: readonly Record<string, unknown>[],
-	current: readonly CheckpointRecord[],
-): CheckpointRecord[] {
-	const start = [...branch].reverse().find((entry) => entry.type === "custom" && entry.customType === "pi-undo:start");
-	if (start === undefined || !isRecord(start.data)) return [...current];
-	const sourceLogicalLeaf = start.data.sourceLogicalLeaf;
-	if (typeof sourceLogicalLeaf !== "string" || current.some((cp) => cp.endLeafId === sourceLogicalLeaf)) return [...current];
-	const sourceCheckpoint = index.end(sourceLogicalLeaf);
-	if (sourceCheckpoint === undefined) return [...current];
-	const inherited = index.frontier(sourceCheckpoint.checkpointId);
-	const ids = new Set(inherited.map((cp) => cp.checkpointId));
-	return [...inherited, ...current.filter((cp) => !ids.has(cp.checkpointId))];
+	const undoStack = index.frontier(leaf);
+	// 只从当前物理分支的最近游标继承重做；追溯 undoHead 时遇到的更早游标不代表当前重做栈。
+	if (!cursor?.redoStack.length) return { undoStack, redoStack: [] };
+	const byStart = new Map(undoStack.map(cp => [cp.startEntryId, cp]));
+	const subsequent = branch.slice(lastCursor + 1).filter(e => e.type === "custom" && e.customType === "pi-undo:start");
+	for (const start of subsequent) {
+		const checkpoint = byStart.get(start.id as string);
+		if (!checkpoint || !preservesFileRedo(checkpoint)) return { undoStack, redoStack: [] };
+	}
+	const projections = new Map(cursor.projections?.map(p => [p.checkpointId, p]));
+	const sources = validCursors(manager, identity).reverse();
+	const redoStack = cursor.redoStack.flatMap((checkpointId, position) => {
+		const step = index.step(checkpointId, projections);
+		const checkpoint = subsequent.length ? asFileRedo(step) : step;
+		if (!checkpoint) return [];
+		const prefix = cursor.redoStack.slice(0, position + 1);
+		const sourceCursor = sources.find((candidate) => candidate.action === "undo" &&
+			(checkpoint.filesOnly ? candidate.redoStack.at(-1) === checkpointId : sameStrings(candidate.redoStack, prefix)));
+		if (sourceCursor === undefined) throw new Error("cursor redo safety manifest 缺失");
+		return [{ checkpoint, targetManifestId: sourceCursor.rollbackManifestId }];
+	});
+	return { undoStack, redoStack };
 }
 
 /** 索引只在一次重建或导航内有效。原始字段只用于缩小候选范围，不能替代分支和校验和验证。 */
@@ -101,10 +59,11 @@ class CheckpointIndex {
 	private readonly byId = new Map<string, string[]>();
 	private readonly byEnd = new Map<string, string[]>();
 	private readonly byUser = new Map<string, string[]>();
-	private readonly verified = new Map<string, CheckpointRecord>();
+	private readonly reader: ReturnType<SessionState["checkpointReader"]>;
 
-	constructor(private readonly manager: ReadonlySessionManager, private readonly identity: SessionFileIdentity) {
-		for (const entry of manager.getEntries()) {
+	constructor(manager: ReadonlySessionManager, private readonly identity: SessionFileIdentity) {
+		this.reader = sessionStateFor(manager).checkpointReader(identity);
+		for (const entry of this.reader.entries.values()) {
 			if (entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint" || !isRecord(entry.data)) continue;
 			const add = (map: Map<string, string[]>, key: unknown) => {
 				if (typeof key !== "string") return;
@@ -118,48 +77,87 @@ class CheckpointIndex {
 		}
 	}
 
+	checkpointAt(entryId: string) {
+		return this.reader.read(entryId);
+	}
+
+	cursorAt(entryId: string) {
+		const entry = this.reader.entries.get(entryId);
+		if (entry?.type !== "custom" || entry.customType !== "pi-undo:cursor") return null;
+		const cursor = assertCursor(entry.data);
+		if (!sameIdentity(cursor.sessionIdentity, this.identity)) return null;
+		if (this.reader.logicalLeaf(entry.parentId) !== cursor.toLogicalLeaf) throw new Error("cursor 逻辑叶不匹配");
+		return cursor;
+	}
+
 	private *matches(entries: string[] | undefined) {
 		for (const id of entries ?? []) {
-			const entry = this.manager.getEntry(id);
-			if (entry?.type !== "custom" || !isRecord(entry.data)) continue;
-			const checkpointId = entry.data.checkpointId;
-			if (typeof checkpointId !== "string" || this.byId.get(checkpointId)?.length !== 1) continue;
-			const branch = sessionStateFor(this.manager, id).getCheckpoints(this.identity);
-			const index = branch.findIndex((cp) => cp.checkpointId === checkpointId);
-			if (index >= 0) yield { checkpoint: branch[index]!, branch, index };
+			const checkpoint = this.reader.read(id);
+			if (checkpoint && this.byId.get(checkpoint.checkpointId)?.length === 1) yield checkpoint;
 		}
 	}
 
-	frontier(id: string, resolvedAfter?: ReadonlyMap<string, ManifestId>): CheckpointRecord[] {
-		for (const match of this.matches(this.byId.get(id))) {
-			return match.branch.slice(0, match.index + 1).map((cp) => applyResolvedAfter(cp, resolvedAfter));
-		}
-		throw new Error("cursor undoHead 不在可信 checkpoint branch");
+	private checkpointEntry(id: string): string {
+		const ids = this.byId.get(id);
+		if (ids?.length !== 1 || !this.reader.read(ids[0]!)) throw new Error("cursor checkpoint 不可信");
+		return ids[0]!;
 	}
 
-	find(id: string) {
-		if (!this.verified.has(id)) {
-			const match = this.matches(this.byId.get(id)).next().value;
-			if (!match) return;
-			// 连续撤销的多条记录往往来自同一条已验证分支。全局重号仍不能作为游标依据。
-			for (const cp of match.branch) {
-				if (this.byId.get(cp.checkpointId)?.length === 1) this.verified.set(cp.checkpointId, cp);
+	step(id: string, projections: ReadonlyMap<string, HistoryProjection>) {
+		const checkpoint = this.reader.read(this.checkpointEntry(id))!;
+		const projection = projections.get(id);
+		return projection ? projectHistory(checkpoint, projection) : checkpoint;
+	}
+
+	/** 从目标往前走。普通游标只记录栈顶，必须跳回该检查点的原始分支继续追溯；
+	 * 显式投影已给出完整顺序，不能再从物理祖先补回被排除的轮次或文件。 */
+	frontier(leafId: string | null, resolvedAfter?: ReadonlyMap<string, ManifestId>) {
+		const reversed: CheckpointRecord[] = [];
+		const visited = new Set<string>();
+		let current = leafId;
+		while (current !== null) {
+			if (visited.has(current)) throw new Error("会话逻辑历史存在循环");
+			visited.add(current);
+			const entry = this.reader.entries.get(current);
+			if (!entry) throw new Error("session parent 缺失");
+			current = entry.parentId;
+			if (entry.type !== "custom") continue;
+			if (entry.customType === "pi-undo:barrier") break;
+			if (entry.customType === "pi-undo:checkpoint") {
+				const checkpoint = this.reader.read(entry.id);
+				if (checkpoint) reversed.push(checkpoint);
+			} else if (entry.customType === "pi-undo:cursor") {
+				const cursor = this.cursorAt(entry.id);
+				if (!cursor) continue;
+				if (cursor.undoIds) {
+					const projections = new Map(cursor.projections?.map(p => [p.checkpointId, p]));
+					for (let i = cursor.undoIds.length - 1; i >= 0; i--) reversed.push(this.step(cursor.undoIds[i]!, projections));
+					break;
+				}
+				current = cursor.undoHead === null ? null : this.checkpointEntry(cursor.undoHead);
+			} else if (entry.customType === "pi-undo:start" && current !== null && isRecord(entry.data) &&
+				entry.data.sourceLogicalLeaf === current) {
+				// 兼容直接接在消息下的旧轮次，不允许用 sourceLogicalLeaf 跨越控制条目或屏障。
+				const previous = this.end(current);
+				if (previous) current = this.checkpointEntry(previous.checkpointId);
 			}
 		}
-		return this.verified.get(id);
+		if (new Set(reversed.map(cp => cp.checkpointId)).size !== reversed.length) throw new Error("会话逻辑历史包含重复检查点");
+		return reversed.reverse().map(cp => applyResolvedAfter(cp, resolvedAfter));
+	}
+
+	after(id: string, resolvedAfter?: ReadonlyMap<string, ManifestId>) {
+		return this.frontier(this.checkpointEntry(id), resolvedAfter);
 	}
 
 	user(id: string) {
-		for (const { checkpoint } of this.matches(this.byUser.get(id))) {
-			if (checkpoint.userEntryId === id) return checkpoint;
-		}
+		return this.matches(this.byUser.get(id)).next().value;
 	}
 
 	end(id: string | null, resolvedAfter?: ReadonlyMap<string, ManifestId>) {
 		if (id === null) return;
 		let found: CheckpointRecord | undefined;
-		for (const { checkpoint } of this.matches(this.byEnd.get(id))) {
-			if (checkpoint.endLeafId !== id) continue;
+		for (const checkpoint of this.matches(this.byEnd.get(id))) {
 			if (found) return;
 			found = applyResolvedAfter(checkpoint, resolvedAfter);
 		}
@@ -300,15 +298,7 @@ export async function resolveTreeTarget(
 		return {
 			logicalLeafId,
 			targetManifestId: checkpoint.beforeManifestId,
-			undoStack: sessionStateFor(manager, physicalLeaf).getCheckpoints(identity),
-		};
-	}
-	const exact = index.end(logicalLeafId, resolvedAfter);
-	if (exact !== undefined && !isCheckpointAfterPending(exact)) {
-		return {
-			logicalLeafId,
-			targetManifestId: exact.afterManifestId,
-			undoStack: index.frontier(exact.checkpointId, resolvedAfter),
+			undoStack: index.frontier(physicalLeaf, resolvedAfter),
 		};
 	}
 	// cursor 可以证明 summary/撤回后逻辑边界对应的文件状态；不能退回任意旧栈顶。
@@ -317,7 +307,15 @@ export async function resolveTreeTarget(
 		return {
 			logicalLeafId,
 			targetManifestId: cursor.targetManifestId,
-			undoStack: cursor.undoHead === null ? [] : index.frontier(cursor.undoHead, resolvedAfter),
+			undoStack: index.frontier(physicalLeaf, resolvedAfter),
+		};
+	}
+	const exact = index.end(logicalLeafId, resolvedAfter);
+	if (exact !== undefined && !isCheckpointAfterPending(exact)) {
+		return {
+			logicalLeafId,
+			targetManifestId: exact.afterManifestId,
+			undoStack: index.after(exact.checkpointId, resolvedAfter),
 		};
 	}
 	if (exact !== undefined) throw new Error("tree target after snapshot pending");
@@ -333,7 +331,7 @@ export async function resolveTreeTarget(
 		return {
 			logicalLeafId,
 			targetManifestId: boundary.checkpoint.beforeManifestId,
-			undoStack: sessionStateFor(manager, boundary.physicalLeaf).getCheckpoints(identity),
+			undoStack: index.frontier(boundary.physicalLeaf, resolvedAfter),
 		};
 	}
 	throw new Error("tree target 缺少精确的 checkpoint 边界");

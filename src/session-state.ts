@@ -47,12 +47,23 @@ export class SessionState {
 	 * 调用方必须传入由 getSessionIdentity() 读取并核验的当前 identity。
 	 */
 	getCheckpoints(sessionIdentity: SessionFileIdentity): readonly CheckpointRecord[] {
+		const { entries, read } = this.checkpointReader(sessionIdentity);
+		const candidates: CheckpointRecord[] = [];
+		for (const entry of this.physicalBranch(entries)) {
+			const checkpoint = read(entry.id);
+			if (checkpoint) candidates.push(checkpoint);
+		}
+		const counts = new Map<string, number>();
+		for (const checkpoint of candidates) {
+			counts.set(checkpoint.checkpointId, (counts.get(checkpoint.checkpointId) ?? 0) + 1);
+		}
+		return candidates.filter((checkpoint) => counts.get(checkpoint.checkpointId) === 1);
+	}
+
+	/** 单次查询共享父链和复核决定。游标可以引用兄弟分支，但每个检查点仍须在自己的父链上通过核验。 */
+	checkpointReader(sessionIdentity: SessionFileIdentity) {
 		assertSessionFileIdentity(sessionIdentity);
 		const all = this.entryIndex();
-		const branch = this.physicalBranch(all);
-		const positions = new Map(branch.map((entry, index) => [entry.id, index]));
-		const entries = new Map(branch.map((entry) => [entry.id, entry]));
-		const candidates: CheckpointRecord[] = [];
 		// 撤销后决定可脱离物理分支。按原检查点一次建索引，重复决定一律不生效。
 		const decisions = new Map<string, SessionEntry | null>();
 		for (const entry of all.values()) {
@@ -60,23 +71,34 @@ export class SessionState {
 			const id = entry.data.checkpointId;
 			if (typeof id === "string") decisions.set(id, decisions.has(id) ? null : entry);
 		}
-		for (const entry of branch) {
-			if (entry.type !== "custom" || entry.customType !== "pi-undo:checkpoint") continue;
+		const rooted = new Set<string>();
+		const verified = new Map<string, CheckpointRecord>();
+		const read = (id: string): CheckpointRecord | undefined => {
+			const entry = all.get(id);
+			if (entry?.type !== "custom" || entry.customType !== "pi-undo:checkpoint") return;
+			if (verified.has(id)) return verified.get(id);
 			try {
 				const checkpoint = checkpointFromEntry(entry, sessionIdentity);
-				if (!isCheckpointChainTrusted(checkpoint, entry.id, positions, entries)) continue;
+				// 必须沿真实父链经过本轮起点，再与已核验的祖先相接，不能用 JSONL 行号代替分支顺序。
+				let reachedStart = false;
+				const branch = this.physicalBranch(all, id, (ancestor) => {
+					reachedStart ||= ancestor === checkpoint.startEntryId;
+					return reachedStart && rooted.has(ancestor);
+				});
+				const positions = new Map(branch.map((e, i) => [e.id, i]));
+				for (const e of branch) rooted.add(e.id);
+				if (!isCheckpointChainTrusted(checkpoint, id, positions, all)) return;
 				const decision = checkpoint.review && decisions.get(checkpoint.checkpointId);
-				candidates.push(decision && logicalLeafFrom(all, decision.parentId) === checkpoint.endLeafId
-					? applyDecision(checkpoint, decision.data) : checkpoint);
+				const result = decision && logicalLeafFrom(all, decision.parentId) === checkpoint.endLeafId
+					? applyDecision(checkpoint, decision.data) : checkpoint;
+				verified.set(id, result);
+				return result;
 			} catch {
 				// Session 历史是外部持久化输入；无效 checkpoint 只能被排除。
+				return;
 			}
-		}
-		const counts = new Map<string, number>();
-		for (const checkpoint of candidates) {
-			counts.set(checkpoint.checkpointId, (counts.get(checkpoint.checkpointId) ?? 0) + 1);
-		}
-		return candidates.filter((checkpoint) => counts.get(checkpoint.checkpointId) === 1);
+		};
+		return { entries: all, read, logicalLeaf: (id: string | null) => logicalLeafFrom(all, id) };
 	}
 
 	async getSessionIdentity(): Promise<SessionFileIdentity | null> {
@@ -157,9 +179,9 @@ export class SessionState {
 		return checkpoint.afterManifestId;
 	}
 
-	private physicalBranch(entries = this.entryIndex()): readonly SessionEntry[] {
+	private physicalBranch(entries = this.entryIndex(), leafId = this.source.getLeafId(), stopAt?: (id: string) => boolean): readonly SessionEntry[] {
 		const result: SessionEntry[] = [];
-		let current = this.source.getLeafId();
+		let current = leafId;
 		const visited = new Set<string>();
 		while (current !== null) {
 			if (visited.has(current)) throw new Error("session parent cycle");
@@ -167,6 +189,7 @@ export class SessionState {
 			const entry = entries.get(current);
 			if (entry === undefined) throw new Error("session parent 缺失");
 			result.push(entry);
+			if (stopAt?.(current)) break;
 			current = entry.parentId;
 		}
 		return result.reverse();
