@@ -64,7 +64,7 @@ async function versions(size: number, filename = "data.bin") {
 		cmd(["index-pack", "--verify", join(pack, "pack-" + hash + ".pack")]);
 		await unlink(loosePath(objects, id));
 	};
-	return { ...temp, a, b, trees, objects, file, previous, current, ids, pack, discovery, fresh, cmd, list, run, makePack };
+	return { ...temp, storeRoot, a, b, trees, objects, file, previous, current, ids, pack, discovery, fresh, cmd, list, run, makePack };
 }
 
 async function canPack() {
@@ -357,6 +357,29 @@ it("包含大文件、树和孤立对象的混合包在预算内重组，保留�
 	const plan = await engine.plan(f.b, f.a, ["data.bin"]);
 	expect((await engine.apply(plan, f.a)).code).toBe("ok");
 	expect((await readFile(f.file)).equals(f.previous)).toBe(true);
+}, 120_000);
+
+it("旧 Git 大文件按路径流式转存后，禁用助手与 Git 仍能独立核验已转存正文", async (ctx) => {
+	const temp = await createTempRoot();
+	if (!await gitHelper(temp.root)) return ctx.skip();
+	const f = await versions(33 * MiB);
+	ctx.onTestFinished(() => f.discovery.dispose());
+	const options = { storeRoot: f.storeRoot, migrateGitHistory: true };
+	await new SnapshotStore(options).assertComplete(f.a.manifestId, ["data.bin"]);
+	vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1"); vi.stubEnv("PATH", "");
+	const reader = new SnapshotStore(options);
+	await reader.assertComplete(f.a.manifestId, ["data.bin"]);
+	const [entry] = await reader.listTree(f.a.manifestId, ".");
+	const blob = await reader.streamBlob(f.a.manifestId, ".", entry!);
+	let at = 0;
+	try {
+		for await (const chunk of blob!.chunks()) {
+			expect(chunk.equals(f.previous.subarray(at, at + chunk.length))).toBe(true);
+			at += chunk.length;
+		}
+	} finally { await blob?.close(); }
+	expect(at).toBe(f.previous.length);
+	await expect(reader.assertComplete(f.b.manifestId, ["data.bin"])).rejects.toThrow();
 }, 120_000);
 
 it("能流式读取 Git 自身生成的旧式双对象差量包，禁用助手时仍能走原始 Git 读取", async (ctx) => {

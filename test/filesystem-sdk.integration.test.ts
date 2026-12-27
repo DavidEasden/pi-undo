@@ -1,5 +1,6 @@
-import { chmod, lstat, mkdir, readdir, readFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -154,6 +155,37 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 			}
 		} finally { await closeHarness(h, sessionDir); }
 	});
+
+	it("files-git 在流式阈值删除文件，重启后核验、恢复和重做不使用私有 Git 库", async () => {
+		const { workspace, agentDir, sessionDir } = await createTempRoot();
+		await createGitRepo(workspace);
+		const path = join(workspace, "data.bin"), size = 32 * 1024 ** 2;
+		const file = await open(path, "wx");
+		try { await file.write(Buffer.of(123), 0, 1, size - 1); } finally { await file.close(); }
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "files-git");
+		const git = vi.spyOn(GitRunner.prototype, "run");
+		const options = { workspace, agentDir, tools: ["bash"] };
+		let h = await createHarness({ ...options, sessionManager: SessionManager.create(workspace, sessionDir) });
+		try {
+			h.faux.setResponses([fauxAssistantMessage(fauxToolCall("bash", { command: "rm data.bin" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("已删除")]);
+			await h.session.prompt("删除文件");
+			expect(h.runtime().controller.listCheckpoints().at(-1)?.changedPaths, JSON.stringify(h.notices)).toEqual(["data.bin"]);
+			const session = h.session.sessionFile!;
+			await closeHarness(h, sessionDir);
+			h = await createHarness({ ...options, sessionManager: SessionManager.open(session) });
+			await h.session.prompt("/diff");
+			expect(h.notices.at(-1)?.text).toContain("data.bin (≥32 MiB)");
+			await h.session.prompt("/undo");
+			expect((await lstat(path)).size).toBe(size);
+			const restored = await open(path, "r");
+			try { expect((await restored.read(Buffer.alloc(1), 0, 1, size - 1)).buffer[0]).toBe(123); }
+			finally { await restored.close(); }
+			await h.session.prompt("/redo");
+			await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(git.mock.calls.every(([args]) => args.includes("ls-files") || args.includes("check-ignore"))).toBe(true);
+		} finally { await closeHarness(h, sessionDir); }
+	}, 120_000);
 
 	it("新文件会话不会隐藏或用错误格式重放 Git 会话的未完成事务", async () => {
 		const temp = await createTempRoot();

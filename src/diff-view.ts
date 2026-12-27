@@ -1,14 +1,16 @@
 import { isUtf8 } from "node:buffer";
 
 import { compareDiffText } from "./diff-text.ts";
-import type { ManifestId, RestorePath, SnapshotManifest } from "./model.ts";
+import { LARGE_BLOB } from "./file-stream.ts";
+import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest } from "./model.ts";
 import { SnapshotStore, type SnapshotBlobRequest } from "./snapshot-store.ts";
 
 /** /diff 只从快照读取，不接触工作区文件。 */
 export type DiffSource = Pick<SnapshotStore, "loadManifest" | "listTree" | "readBlob">;
 
 export type FileDiffStatus = "added" | "deleted" | "modified";
-export type FileDiffKind = "text" | "binary" | "symlink";
+export type FileDiffKind = "text" | "binary" | "symlink" | "large";
+export const LARGE_FILE_LABEL = `≥${LARGE_BLOB / 1024 ** 2} MiB`;
 
 export interface FileDiff {
 	readonly path: string;
@@ -46,8 +48,11 @@ interface ChangedFile {
 export async function prepareCheckpointDiff(source: DiffSource, request: CheckpointDiffRequest) {
 	const paths = new Set(request.changedPaths);
 	const [before, after] = await Promise.all([request.beforeManifestId, request.afterManifestId].map(async (id) => {
+		const migrated = paths.size > 0 && source instanceof SnapshotStore && await source.prepareHistoryRead(id);
 		const manifest = await source.loadManifest(id);
-		return { leaves: await readLeafEntries(source, manifest, paths), deferred: source instanceof SnapshotStore && source.isDeferred(manifest) };
+		return { leaves: await readLeafEntries(source, manifest, paths),
+			files: migrated || manifest.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY,
+			deferred: source instanceof SnapshotStore && source.isDeferred(manifest) };
 	}));
 	const files: ChangedFile[] = [];
 	for (const path of request.changedPaths) {
@@ -59,6 +64,13 @@ export async function prepareCheckpointDiff(source: DiffSource, request: Checkpo
 	}
 
 	const loadBatch = async (batch: readonly ChangedFile[], includeBody: boolean): Promise<FileDiff[]> => {
+		// 达到流式阈值的单文件已独占一批；任一端超限都不把另一端误算成整份新增或删除。
+		if ((before.files || after.files) && batch.length === 1) {
+			const { path, status, before: a, after: b } = batch[0]!;
+			if (Math.max(a?.entry.size ?? 0, b?.entry.size ?? 0) >= LARGE_BLOB) {
+				return [{ path, status, kind: "large", additions: 0, deletions: 0, diff: "" }];
+			}
+		}
 		const [oldTexts, newTexts] = await Promise.all([
 			before.deferred ? batch.map(() => null) : readTexts(source, request.beforeManifestId, batch.map((file) => file.before)),
 			after.deferred ? batch.map(() => null) : readTexts(source, request.afterManifestId, batch.map((file) => file.after)),
@@ -188,7 +200,7 @@ const STATUS_CHAR: Record<FileDiffStatus, string> = { added: "A", deleted: "D", 
 export function buildFileLabel(diff: Pick<FileDiff, "path" | "status"> | FileDiff): string {
 	const prefix = `${STATUS_CHAR[diff.status]} ${sanitizeDisplayText(diff.path, 240)}`;
 	if (!("kind" in diff)) return prefix;
-	const stats = diff.kind === "binary"
+	const stats = diff.kind === "large" ? `(${LARGE_FILE_LABEL})` : diff.kind === "binary"
 		? "(binary)"
 		: diff.additions === 0 && diff.deletions === 0 ? "(no textual change)" : `+${diff.additions} -${diff.deletions}`;
 	return `${prefix}  ${stats}${diff.simplified ? " (block replacement)" : ""}`;
@@ -202,10 +214,11 @@ export function formatDiffSummary(diffs: readonly FileDiff[]): string {
 		additions += diff.additions;
 		deletions += diff.deletions;
 	}
-	const paths = diffs.map((diff) => sanitizeDisplayText(diff.path, 160)).join(", ");
+	const paths = diffs.map((diff) => sanitizeDisplayText(diff.path, 160) + (diff.kind === "large" ? ` (${LARGE_FILE_LABEL})` : "")).join(", ");
 	const simplified = diffs.filter((diff) => diff.simplified).length;
 	const note = simplified ? ` (${simplified} block replacement${simplified === 1 ? "" : "s"})` : "";
-	return sanitizeDisplayText(`${diffs.length} file(s), +${additions} -${deletions}${note}: ${paths}`, 500);
+	const totals = diffs.length && diffs.every(diff => diff.kind === "large") ? "" : `, +${additions} -${deletions}${note}`;
+	return sanitizeDisplayText(`${diffs.length} file(s)${totals}: ${paths}`, 500);
 }
 
 /** 清理可能进入终端 UI 的外部文本，避免 ANSI/控制序列注入。 */

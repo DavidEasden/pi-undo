@@ -5,7 +5,8 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { assertManifest, canonicalJson, checksum, coversPaths, ignoredPresentClosure, sameWorkspaceSnapshot, topologyFingerprint } from "./encoding.ts";
 import type { HomeWorkspace } from "./external-directory.ts";
-import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, captureWorkspaceLeaves, readWorkspaceLeaf, safeFilePath } from "./filesystem-workspace.ts";
+import { fileChunks, LARGE_BLOB, openFileBlob, publishFileStream, streamDigest } from "./file-stream.ts";
+import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, captureWorkspaceLeaves, safeFilePath } from "./filesystem-workspace.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import { IDLE_MIN_BYTES } from "./native-object-dedup.ts";
 import { NativeSmallObjectPublisher } from "./native-small-objects.ts";
@@ -23,6 +24,7 @@ import {
 
 type FileLeaf = Omit<RestorePath, "rootHash" | "kind" | "blobId"> & { kind: "file" | "symlink"; blobId: string };
 interface BlobTree {
+	readonly directory: string;
 	readonly manifest: SnapshotManifest;
 	readonly read: (leaf: FileLeaf) => Promise<Buffer>;
 	readonly byPath: ReadonlyMap<string, FileLeaf>;
@@ -85,7 +87,7 @@ function validateLeaves(value: unknown, cwd: string): FileLeaf[] {
 	for (const entry of value) {
 		if (entry === null || typeof entry !== "object" || typeof entry.relativePath !== "string" ||
 			safeFilePath(cwd, entry.relativePath) <= previous || typeof entry.blobId !== "string" || !DIGEST.test(entry.blobId) ||
-			!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > MAX_FILE_BYTES) fail("文件树叶子无效");
+			!Number.isSafeInteger(entry.size) || entry.size < 0) fail("文件树叶子无效");
 		if (entry.kind === "symlink") {
 			if (entry.mode !== 0o120000 || typeof entry.linkText !== "string" || !entry.linkText || entry.linkText.includes("\0") ||
 				Buffer.byteLength(entry.linkText) !== entry.size || checksum(entry.linkText) !== entry.blobId) fail("符号链接对象无效");
@@ -112,6 +114,11 @@ async function readObject(path: string, digest: string, size?: number): Promise<
 		if (bytes.length !== stat.size || checksum(bytes) !== digest) fail("文件快照对象摘要不匹配");
 		return bytes;
 	} finally { await handle.close(); }
+}
+
+async function verifyObject(blobs: string, blobId: string, size: number) {
+	if (size < LARGE_BLOB) await readObject(join(blobs, blobId), blobId, size);
+	else await (await openFileBlob(blobs, blobId, size)).close();
 }
 
 /** 调用方一次同步同目录中的所有名字；函数返回前，新 inode 自身已独立刷盘。 */
@@ -261,17 +268,21 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			const writer = this.blobWriter(blobsReady);
 			const [blobs, { scan, leaves }] = await allCompleted([blobsReady, (async () => {
 				const scan = await this.workspace.scan(cwd, selection, excluded, true, ignoredPaths);
-				const leaves = await captureWorkspaceLeaves(cwd, scan.visible, FILE_IO, async ({ path, symlink }, { bytes, stat }): Promise<FileLeaf> => {
-					if (!symlink && this.exactFileModes && (stat.mode & 0o7000n) !== 0n) {
+				const modeOf = (path: string, mode: bigint) => {
+					if (this.exactFileModes && (mode & 0o7000n) !== 0n) {
 						throw new SnapshotStoreError("capture_failed", `文件具有不受支持的特殊权限位：${path}`, { retryable: false });
 					}
-					const blobId = checksum(bytes);
+					return 0o100000 | filePermissions(Number(mode), this.exactFileModes);
+				};
+				const leaves = await captureWorkspaceLeaves<FileLeaf>(cwd, scan.visible, FILE_IO, async ({ path, symlink }, { bytes, stat }) => {
+					const mode = symlink ? 0o120000 : modeOf(path, stat.mode), blobId = checksum(bytes);
 					await writer.add(blobId, bytes);
-					return {
-						relativePath: path, kind: symlink ? "symlink" : "file",
-						mode: symlink ? 0o120000 : 0o100000 | filePermissions(Number(stat.mode), this.exactFileModes),
-						size: bytes.length, blobId, ...(symlink ? { linkText: bytes.toString("utf8") } : {}),
-					};
+					return { relativePath: path, kind: symlink ? "symlink" : "file", mode,
+						size: bytes.length, blobId, ...(symlink ? { linkText: bytes.toString("utf8") } : {}) };
+				}, async ({ path }, handle, stat) => {
+					const mode = modeOf(path, stat.mode), size = Number(stat.size);
+					const blobId = await publishFileStream(await blobsReady, fileChunks(handle, size), size);
+					return { relativePath: path, kind: "file", mode, size, blobId };
 				});
 				return { scan, leaves };
 			})()]);
@@ -283,7 +294,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			const tree = Buffer.from(canonicalJson(leaves));
 			if (tree.length > MAX_FILE_BYTES) fail("文件树超过读取上限");
 			const treeId = checksum(tree);
-			// 扫描、绑定复核和全部现场读取都已结束。后续落盘只消费独立 Buffer，不再读取工作区。
+			// 扫描、绑定复核和全部现场读取都已结束。大文件已独立落盘，后续不再读取工作区。
 			options.onWorkspaceObserved?.();
 			const retry = options.onWorkspaceObserved ? options : undefined;
 			const persistObjects = async () => {
@@ -357,7 +368,10 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				const log = options.base && paths.length ? await this.fileLog(options.base, manifest, target, paths, projected, from) : undefined;
 				const objects = uniqueBlobs(log ? projected.filter(e => !log.virtual.has(e.relativePath)) : projected);
 				await mapConcurrentOrdered([...objects], objectReadConcurrency(objects), async ([blobId, size]) => {
-					await writer.add(blobId, await readObject(join(from, "blobs", blobId), blobId, size));
+					if (size < LARGE_BLOB) return writer.add(blobId, await readObject(join(from, "blobs", blobId), blobId, size));
+					const source = await openFileBlob(join(from, "blobs"), blobId, size);
+					try { await publishFileStream(join(directory, "blobs"), source.chunks(), size, blobId); }
+					finally { await source.close(); }
 				});
 				return this.publishLeaves(topology, proof, directory, projected, writer, paths, log);
 			});
@@ -423,7 +437,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				if (image === null) { result.delete(path); continue; }
 				if ("blobId" in image) {
 					if (!DIGEST.test(image.blobId)) fail("文件对象摘要无效");
-					await readObject(join(blobs, image.blobId), image.blobId, image.size);
+					await verifyObject(blobs, image.blobId, image.size);
 					result.set(path, { relativePath: path, kind: "file", mode: image.mode, size: image.size, blobId: image.blobId });
 					continue;
 				}
@@ -571,7 +585,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		const { manifest, directory, leaves } = await this.tree(id);
 		const byPath = new Map<string, FileLeaf>(), byId = new Map<string, FileLeaf>();
 		for (const leaf of leaves) { byPath.set(leaf.relativePath, leaf); byId.set(leaf.blobId, leaf); }
-		return { manifest, read: await this.fileReader(manifest, directory), byPath, byId };
+		return { manifest, directory, read: await this.fileReader(manifest, directory), byPath, byId };
 	}
 
 	/** 只合并磁盘读取尚未开始的请求。读前摘队，不把前一批完成或在途的证明交给后来者。 */
@@ -606,7 +620,11 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			selected.set(this.readKey(manifest, leaf), leaf);
 		}
 		await mapConcurrentOrdered([...selected.values()], this.isOperation(manifest) ? FILE_IO : objectReadConcurrency(uniqueBlobs(leaves, scope)),
-			async leaf => { await read(leaf); });
+			async leaf => {
+				if (leaf.size >= LARGE_BLOB && !this.needsReplay(manifest, leaf.relativePath)) {
+					await verifyObject(join(directory, "blobs"), leaf.blobId, leaf.size);
+				} else await read(leaf);
+			});
 	}
 
 	override async listTree(id: ManifestId, rootPath: string, rootScopePaths?: readonly string[]): Promise<readonly RestorePath[]> {
@@ -625,9 +643,18 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		return result.sort((a, b) => a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0);
 	}
 
-	protected override async readBlobOperation(id: ManifestId, requests: readonly SnapshotBlobRequest[],
-		revalidateManifest: boolean): Promise<readonly Uint8Array[]> {
-		const { manifest, read, byPath, byId } = await (revalidateManifest ? this.indexedBlobTree(id) : this.nextBlobTree(id));
+	override async streamBlob(id: ManifestId, rootPath: string, entry: RestorePath) {
+		if (!SnapshotStore.streamCandidate(this, entry.size) || entry.kind !== "file" || !entry.blobId) return;
+		const { manifest, directory, byPath } = await this.indexedBlobTree(id);
+		const leaf = byPath.get(entry.relativePath);
+		if (rootPath !== "." || leaf?.kind !== "file" || leaf.blobId !== entry.blobId || leaf.mode !== entry.mode ||
+			leaf.size !== entry.size || entry.rootHash !== fileRoot(manifest).treeId || this.needsReplay(manifest, entry.relativePath)) {
+			fail("大文件不属于指定清单路径");
+		}
+		return openFileBlob(join(directory, "blobs"), leaf.blobId, leaf.size);
+	}
+
+	private selectBlobs({ manifest, byPath, byId }: BlobTree, requests: readonly SnapshotBlobRequest[]) {
 		const selected = new Map<string, FileLeaf>();
 		const keys = requests.map(({ rootPath, relativePath, blobId }) => {
 			if (rootPath !== "." || !DIGEST.test(blobId)) fail("文件快照对象引用无效");
@@ -637,6 +664,13 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 			selected.set(key, leaf);
 			return key;
 		});
+		return { keys, selected };
+	}
+
+	protected override async readBlobOperation(id: ManifestId, requests: readonly SnapshotBlobRequest[],
+		revalidateManifest: boolean): Promise<readonly Uint8Array[]> {
+		const tree = await (revalidateManifest ? this.indexedBlobTree(id) : this.nextBlobTree(id));
+		const { manifest, read } = tree, { keys, selected } = this.selectBlobs(tree, requests);
 		const concurrency = this.isOperation(manifest) ? FILE_IO : objectReadConcurrency(uniqueBlobs([...selected.values()]));
 		const bytes = new Map(await mapConcurrentOrdered([...selected], concurrency, async ([key, leaf]) => [key, await read(leaf)] as const));
 		if (revalidateManifest) await this.loadManifest(id, { immutable: true });
@@ -645,10 +679,18 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 
 	override async prefetchBlobs(id: ManifestId, requests: readonly SnapshotBlobRequest[]): Promise<void> {
 		if (requests.some((request) => request.relativePath === undefined)) fail("预取对象必须有成员路径");
-		if (requests.length > 0) await this.readBlobOperation(id, requests, true);
+		if (!requests.length) return;
+		const tree = await this.indexedBlobTree(id);
+		const { selected } = this.selectBlobs(tree, requests);
+		await mapConcurrentOrdered([...selected.values()], FILE_IO, async leaf => {
+			if (this.needsReplay(tree.manifest, leaf.relativePath)) await tree.read(leaf);
+			else await verifyObject(join(tree.directory, "blobs"), leaf.blobId, leaf.size);
+		});
+		await this.loadManifest(id, { immutable: true });
 	}
 
 	override async hashWorkspaceFiles(cwd: string, relativePaths: readonly string[]): Promise<readonly string[]> {
-		return mapConcurrentOrdered(relativePaths, FILE_IO, async (path) => checksum((await readWorkspaceLeaf(cwd, path, false)).bytes));
+		return captureWorkspaceLeaves(cwd, relativePaths.map(path => ({ path, symlink: false })), FILE_IO,
+			async (_, { bytes }) => checksum(bytes), (_, handle, stat) => streamDigest(fileChunks(handle, Number(stat.size))));
 	}
 }

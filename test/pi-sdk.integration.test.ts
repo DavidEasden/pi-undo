@@ -1,4 +1,4 @@
-import { lstat, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -6,6 +6,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 
 import { systemExternalCandidatePaths } from "../src/external-directory.ts";
+import { GitRunner } from "../src/git-runner.ts";
 import { JournalStore } from "../src/journal.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
@@ -66,6 +67,37 @@ describe("真实 Pi SDK", () => {
 			expect(await readFile(file, "utf8")).toContain('"pi-undo:cursor"');
 			for (const path of [store, registry, sibling]) await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
 		} finally { await closeHarness(h, sessionDir); }
+	});
+
+	it("旧 Git 会话开启按需转存，跨重启复用已查看的历史并完成撤销、重做", async ({ onTestFinished }) => {
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+		onTestFinished(() => { vi.unstubAllEnvs(); });
+		const { temp, harness } = await createFreshHarness();
+		let file: string;
+		try {
+			setUpRun(harness.faux, "value.txt", "after\n", "完成");
+			await harness.session.prompt("改写文件");
+			file = harness.session.sessionFile!;
+		} finally { await closeHarness(harness, temp.sessionDir); }
+		vi.stubEnv("PI_UNDO_MIGRATE_GIT_HISTORY", "1");
+		for (const reopened of [false, true]) {
+			const h = await createHarness({ workspace: temp.workspace, agentDir: temp.agentDir, sessionManager: SessionManager.open(file) });
+			try {
+				const git = vi.spyOn(GitRunner.prototype, "run");
+				try {
+					await h.session.prompt("/diff");
+					expect(h.notices.at(-1)?.text).toContain("+1 -1");
+					if (reopened) expect(git.mock.calls.filter(([args]) => args.includes("ls-tree") || args.includes("cat-file"))).toEqual([]);
+				} finally { git.mockRestore(); }
+				const archive = join(temp.sessionDir, ".pi-undo", "files-v1", "git-history-v1");
+				expect(await readdir(join(archive, (await readdir(archive))[0]!, "blobs"))).toHaveLength(2);
+				if (!reopened) continue;
+				await h.session.prompt("/undo");
+				expect(await readValue(temp.workspace)).toBe("before\n");
+				await h.session.prompt("/redo");
+				expect(await readValue(temp.workspace)).toBe("after\n");
+			} finally { await closeHarness(h, temp.sessionDir); }
+		}
 	});
 
 	it("--no-session 重启后恢复历史并在新轮次继续撤销、重做", async ({ onTestFinished }) => {

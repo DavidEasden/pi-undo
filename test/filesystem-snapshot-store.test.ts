@@ -1,9 +1,11 @@
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as atomic from "../src/atomic-fs.ts";
+import { computeCheckpointDiff } from "../src/diff-view.ts";
+import { publishFileStream } from "../src/file-stream.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { captureWorkspaceLeaves, FileScope, FilesystemDiscovery } from "../src/filesystem-workspace.ts";
@@ -532,6 +534,70 @@ describe("文件快照后端", () => {
 		await expect(reopened.loadManifest(m.manifestId)).rejects.toMatchObject({ code: "manifest_not_found" });
 		expect((await reopened.loadManifest(kept.manifestId)).scopePaths).toEqual(["a"]);
 		expect(Buffer.from(await reopened.readBlob(kept.manifestId, ".", checksum("原文"), "a")).toString()).toBe("原文");
+	});
+
+	it("超过 256 MiB 的普通文件冻结后按块发布，重启后可无 Git 撤销、重做、校验和查看状态", async () => {
+		vi.stubEnv("PATH", ""); vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1");
+		const { cwd, topology, privateRoot, store, discovery } = await fixture();
+		const path = join(cwd, "large"), scope = ["large"], size = 256 * 1024 ** 2 + 1;
+		const file = await open(path, "wx", 0o600);
+		try { await file.write(Buffer.of(7), 0, 1, size - 1); } finally { await file.close(); }
+		const [original] = await store.hashWorkspaceFiles(cwd, scope);
+		const observed = await store.observe(topology, scope, {});
+		await writeFile(path, "小文件");
+		const before = await store.persistObservation(observed, scope);
+		await store.discardObservations();
+		const after = await store.capture(topology, scope, { recordScope: true });
+		const reopened = new FilesystemSnapshotStore(privateRoot, discovery);
+		const engine = new RestoreEngine({ workspaceRoot: cwd, discovery, store: reopened });
+		const [entry] = await reopened.listTree(before.manifestId, ".");
+		expect(entry).toMatchObject({ blobId: original, size });
+		await expect(reopened.streamBlob(before.manifestId, ".", { ...entry!, relativePath: "other" })).rejects.toThrow("不属于");
+		await reopened.prefetchBlobs(before.manifestId, [{ rootPath: ".", relativePath: "large", blobId: original! }]);
+		const diffs = await computeCheckpointDiff(reopened, { beforeManifestId: before.manifestId, afterManifestId: after.manifestId, changedPaths: scope });
+		expect(diffs).toMatchObject([{ status: "modified", kind: "large", diff: "" }]);
+		expect((await engine.apply(await engine.plan(after, before, scope), before)).code).toBe("ok");
+		expect(await reopened.hashWorkspaceFiles(cwd, scope)).toEqual([original]);
+		if (process.platform !== "win32") expect((await lstat(path)).mode & 0o777).toBe(0o600);
+		expect((await engine.apply(await engine.plan(before, after, scope), after)).code).toBe("ok");
+		expect(await readFile(path, "utf8")).toBe("小文件");
+	}, 120_000);
+
+	it("流式采集在回调结束后复核原句柄，文件被截断时拒绝这次观察", async () => {
+		const { cwd } = await fixture(), path = join(cwd, "a");
+		const file = await open(path, "wx");
+		try { await file.truncate(32 * 1024 ** 2); } finally { await file.close(); }
+		await expect(captureWorkspaceLeaves(cwd, [{ path: "a", symlink: false }], 1,
+			async () => { throw new Error("不应整块读取大文件"); }, async () => { await writeFile(path, "短"); }))
+			.rejects.toMatchObject({ code: "capture_failed", message: "文件读取期间发生变化：a" });
+	});
+
+	it("流式发布中断不会留下临时对象，已有对象损坏不能覆盖，打开后改写不能通过二次校验", async () => {
+		const { root, cwd, topology, store, privateRoot } = await fixture();
+		async function* interrupted() { yield Buffer.from("部分"); throw new Error("中断"); }
+		await expect(publishFileStream(root, interrupted(), 100)).rejects.toThrow("中断");
+		const operation = createOperationScope({});
+		async function* cancelled() { yield Buffer.of(1); operation.cancel(); yield Buffer.of(2); }
+		try {
+			await expect(runWithOperationContext(operation.context, () => publishFileStream(root, cancelled(), 2)))
+				.rejects.toMatchObject({ code: "operation_cancelled" });
+		} finally { operation.dispose(); }
+		expect(await readdir(root)).toEqual(["workspace"]);
+		const path = join(cwd, "a"), file = await open(path, "wx");
+		try { await file.truncate(32 * 1024 ** 2); } finally { await file.close(); }
+		const m = await store.capture(topology), [entry] = await store.listTree(m.manifestId, ".");
+		const stores = join(privateRoot, "files-v1", "stores");
+		const object = join(stores, (await readdir(stores))[0]!, "blobs", entry!.blobId!);
+		const blob = await store.streamBlob(m.manifestId, ".", entry!);
+		try {
+			const tamper = await open(object, "r+");
+			try { await tamper.write(Buffer.of(1)); } finally { await tamper.close(); }
+			const consume = async () => { for await (const chunk of blob!.chunks()) expect(chunk.length).toBeLessThanOrEqual(1024 ** 2); };
+			await expect(consume()).rejects.toThrow("摘要不匹配");
+		} finally { await blob?.close(); }
+		await expect(store.assertComplete(m.manifestId)).rejects.toThrow("摘要不匹配");
+		await expect(store.capture(topology)).rejects.toThrow("摘要不匹配");
+		expect(await readdir(dirname(object))).toEqual([entry!.blobId]);
 	});
 
 	it("文件增量按路径校验两端，保留权限，损坏的补丁或基线不能靠缓存通过", async () => {

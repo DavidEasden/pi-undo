@@ -160,7 +160,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	if (!home && !options.deferRootDiscovery) repositories?.warmScanCache(initialTopology.workspaceIdentity);
 	const store: SnapshotStore = discovery instanceof FilesystemDiscovery
 		? new FilesystemSnapshotStore(privateRoot, discovery, sessionsRoot, ignoredPaths, home)
-		: new SnapshotStore({ storeRoot: privateRoot, discovery, sessionsRoot, ignoredPaths, home });
+		: new SnapshotStore({ storeRoot: privateRoot, discovery, sessionsRoot, ignoredPaths, home,
+			migrateGitHistory: process.env.PI_UNDO_MIGRATE_GIT_HISTORY === "1" });
 	// 工具窗口内每侧的真实 HEAD 独立绑定快照，不能从当前 HEAD 或按拓扑 fingerprint 覆盖的缓存倒推。
 	const toolTopologies = new WeakMap<SnapshotManifest, RootTopology>();
 	const progress = sessionless ? undefined : new ToolProgress(await realpath(privateRoot), session, sessionIdentity, ownership, store.exactFileModes === true);

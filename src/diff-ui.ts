@@ -2,7 +2,7 @@ import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-a
 import { renderDiff } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 
-import { buildFileLabel, type CheckpointDiff, type FileDiff, sanitizeDisplayText } from "./diff-view.ts";
+import { buildFileLabel, type CheckpointDiff, type FileDiff, LARGE_FILE_LABEL, sanitizeDisplayText } from "./diff-view.ts";
 
 const CLOSE_LABEL = "← Close";
 
@@ -65,6 +65,7 @@ class DiffViewer implements Component {
 	invalidate(): void {}
 
 	private buildLines(): string[] {
+		if (this.diff.kind === "large") return [this.theme.fg("dim", "大文件，仅显示变更状态。")];
 		if (this.diff.kind === "binary") return [this.theme.fg("dim", "Binary file changed; line-by-line diff unavailable.")];
 		if (this.diff.diff === "") return [this.theme.fg("dim", "No textual change (mode or type only).")];
 		return (this.colorVisibleLines ? this.diff.diff : renderDiff(this.diff.diff)).split("\n");
@@ -101,7 +102,7 @@ class DiffViewer implements Component {
 		const rows = this.viewportRows();
 		// 终端 resize 会改变 viewportRows，重绘时必须重新夹紧滚动位置。
 		this.offset = Math.max(0, Math.min(this.maxOffset(), this.offset));
-		const stats = this.diff.kind === "binary"
+		const stats = this.diff.kind === "large" ? LARGE_FILE_LABEL : this.diff.kind === "binary"
 			? "binary"
 			: `+${this.diff.additions} -${this.diff.deletions}${this.diff.simplified ? " (block replacement)" : ""}`;
 		const safePath = sanitizeDisplayText(this.diff.path, 240);

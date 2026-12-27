@@ -8,7 +8,7 @@ import { managedSlot } from "./object-pool.ts";
 import { directoryNames, regularFile } from "./storage-maintenance.ts";
 
 export const MiB = 1024 ** 2;
-export const LARGE_BLOB = 32 * MiB;
+export { LARGE_BLOB } from "./file-stream.ts";
 const EMPTY_TREE = hash("sha1", "tree 0\0");
 export const OID = /^[a-f0-9]{40}$/;
 const PACK = /^pack-([a-f0-9]{40})\.(pack|idx|rev)$/;

@@ -9,6 +9,7 @@ import * as atomicFs from "../src/atomic-fs.ts";
 import * as ignoredDirectoryScan from "../src/ignored-directory-scan.ts";
 import { canonicalJson, checksum, ignoredPresentClosure } from "../src/encoding.ts";
 import { AfterManifestIndex } from "../src/after-manifest-index.ts";
+import { computeCheckpointDiff, prepareCheckpointDiff } from "../src/diff-view.ts";
 import { GitRunError, GitRunner, type GitRunOptions, type GitRunResult } from "../src/git-runner.ts";
 import type { CheckpointRecord, ManifestId, SessionFileIdentity, SnapshotManifest } from "../src/model.ts";
 import { createOperationScope, runWithOperationContext } from "../src/operation-context.ts";
@@ -446,6 +447,94 @@ describe("SnapshotStore", () => {
 				await expect(reopened.loadManifest(id, { immutable: true })).rejects.toMatchObject({ code: "manifest_invalid" });
 			}
 		} finally { await store.discardObservations(); }
+	});
+
+	it.each([false, true])("旧 Git 历史只转存请求的正文，重启后不调用 Git 读差异和按路径规划，操作日志=%s", async (operations) => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		const discovery = new RootDiscovery(), topology = await discovery.discover(root);
+		const storeRoot = await temporaryRoot("pi-undo-history-files-");
+		const old = new SnapshotStore({ storeRoot }), paths = ["README.md", "other"];
+		const capture = async (base?: SnapshotManifest) => {
+			if (!operations) return old.capture(topology);
+			try { return await old.persistObservation(await old.observe(topology, paths, {}), paths, { base }); }
+			finally { await old.discardObservations(); }
+		};
+		const prefix = "不变内容\n".repeat(512);
+		await writeFixtureFile(root, "other", "不转存");
+		await writeFixtureFile(root, "README.md", prefix + "原文\n");
+		const a = await capture();
+		await writeFixtureFile(root, "README.md", prefix + "修改\n");
+		const b = await capture(a);
+		if (operations) expect(old.isOperation(await old.loadManifest(b.manifestId))).toBe(true);
+		const request = { beforeManifestId: a.manifestId, afterManifestId: b.manifestId, changedPaths: ["README.md"] };
+		const expected = await computeCheckpointDiff(old, request);
+		const archive = join(storeRoot, "files-v1", "git-history-v1");
+		expect(existsSync(archive)).toBe(false);
+		const first = new SnapshotStore({ storeRoot, migrateGitHistory: true });
+		const diff = await prepareCheckpointDiff(first, request);
+		const directory = join(archive, (await readdir(archive))[0]!);
+		expect(await readdir(join(directory, "blobs"))).toEqual([]);
+		expect(await diff.loadAll()).toEqual(expected);
+		expect((await readdir(join(directory, "blobs"))).sort()).toEqual([checksum(prefix + "原文\n"), checksum(prefix + "修改\n")].sort());
+		const fail = vi.fn(() => true), git = new FailingGitRunner(fail);
+		const store = new SnapshotStore({ storeRoot, git, migrateGitHistory: true });
+		const engine = new RestoreEngine({ workspaceRoot: root, discovery, store });
+		expect((await engine.plan(b, a, request.changedPaths)).writePaths).toEqual(request.changedPaths);
+		expect(await computeCheckpointDiff(new SnapshotStore({ storeRoot, git, migrateGitHistory: true }), request)).toEqual(expected);
+		const [entry] = await store.listTree(a.manifestId, ".", ["README.md"]);
+		await expect(store.readBlob(a.manifestId, ".", entry!.blobId!, "other")).rejects.toMatchObject({ code: "object_missing" });
+		expect(fail).not.toHaveBeenCalled();
+		// 即使两份正文都存在且等长，交换 OID 到文件摘要的映射也不能把错误正文交给恢复引擎。
+		await writeFile(join(directory, "links", entry!.blobId!), checksum(prefix + "修改\n"));
+		await expect(store.assertComplete(a.manifestId, request.changedPaths)).rejects.toMatchObject({ code: "object_missing" });
+		expect(fail).toHaveBeenCalled();
+		expect(await computeCheckpointDiff(first, request)).toEqual(expected);
+		expect(await computeCheckpointDiff(new SnapshotStore({ storeRoot }), request)).toEqual(expected);
+		await discovery.dispose();
+	});
+
+	it("转存失败时仍能读取原 Git，取消时不降级，受损索引不能替代原树", async ctx => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		const discovery = new RootDiscovery(), topology = await discovery.discover(root);
+		ctx.onTestFinished(() => discovery.dispose());
+		const storeRoot = await temporaryRoot("pi-undo-history-retry-");
+		const old = new SnapshotStore({ storeRoot }), a = await old.capture(topology);
+		const fresh = () => new SnapshotStore({ storeRoot, migrateGitHistory: true });
+		const scope = ["README.md"], op = createOperationScope({});
+		const write = vi.spyOn(atomicFs, "writeContentAddressed");
+		try {
+			write.mockRejectedValueOnce(Object.assign(new Error("写满"), { code: "ENOSPC" }));
+			await fresh().assertComplete(a.manifestId, scope);
+			expect(write).toHaveBeenCalledOnce();
+			write.mockImplementationOnce(async () => { op.cancel(); throw new Error("已取消"); });
+			await expect(runWithOperationContext(op.context, () => fresh().assertComplete(a.manifestId, scope)))
+				.rejects.toMatchObject({ code: "operation_cancelled" });
+		} finally { write.mockRestore(); op.dispose(); }
+		await fresh().assertComplete(a.manifestId, scope);
+		const archive = join(storeRoot, "files-v1", "git-history-v1");
+		const tree = join(archive, (await readdir(archive))[0]!, "trees", a.roots[0]!.objectClosure!);
+		await writeFile(tree, JSON.stringify({ treeId: a.roots[0]!.treeId, entries: [] }));
+		const reader = fresh();
+		await reader.assertComplete(a.manifestId, scope);
+		expect(await reader.listTree(a.manifestId, ".")).toEqual(await old.listTree(a.manifestId, "."));
+	});
+
+	it("可选转存目录重定向时只读原 Git，不在链接目标创建私有文件", async () => {
+		const { root } = await createGitRepo();
+		temporaryRoots.push(root);
+		const topology = await new RootDiscovery().discover(root);
+		const storeRoot = await temporaryRoot("pi-undo-history-link-");
+		const old = new SnapshotStore({ storeRoot }), a = await old.capture(topology);
+		await writeFixtureFile(root, "README.md", "新正文");
+		const b = await old.capture(topology);
+		const other = await temporaryRoot("pi-undo-other-");
+		await symlink(other, join(storeRoot, "files-v1"), process.platform === "win32" ? "junction" : "dir");
+		const request = { beforeManifestId: a.manifestId, afterManifestId: b.manifestId, changedPaths: ["README.md"] };
+		const store = new SnapshotStore({ storeRoot, migrateGitHistory: true });
+		expect(await computeCheckpointDiff(store, request)).toEqual(await computeCheckpointDiff(old, request));
+		expect(await readdir(other)).toEqual([]);
 	});
 
 	it("完整 after 索引绑定原 checkpoint checksum 并验证 manifest", async () => {

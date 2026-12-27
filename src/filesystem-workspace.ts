@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import ignore from "ignore";
 
 import { checksum, topologyFingerprint } from "./encoding.ts";
+import { LARGE_BLOB } from "./file-stream.ts";
 import type { DiscoveryRoot } from "./model.ts";
 import { checkOperation, currentOperationContext } from "./operation-context.ts";
 import { relativeSafePath } from "./path-safety.ts";
@@ -12,7 +13,7 @@ import type { RootTopology, WorkspaceDiscovery } from "./root-discovery.ts";
 import { mapConcurrentOrdered, SnapshotStoreError } from "./snapshot-store.ts";
 
 const IO_CONCURRENCY = 8;
-/** 与现有有界对象读取一样，超限时报错，不发布缺少文件的检查点。 */
+/** 仅限制需要整块读取的元数据、忽略规则和工具回执；普通文件捕获可走流式路径。 */
 export const MAX_FILE_BYTES = 256 * 1024 * 1024;
 
 export function fileTopology(workspaceIdentity: string, gitBacked = false): RootTopology {
@@ -124,17 +125,26 @@ function scanRace(error: unknown): never {
 
 /** 用真实 lstat 划分小批次，打开前后仍复核同一 inode；混有大文件时不扩大原来的在途字节预算。 */
 export async function captureWorkspaceLeaves<T>(cwd: string, candidates: readonly FileCandidate[], fileIO: number,
-	consume: (candidate: FileCandidate, leaf: LeafBytes) => Promise<T>): Promise<T[]> {
+	consume: (candidate: FileCandidate, leaf: LeafBytes) => Promise<T>,
+	stream?: (candidate: FileCandidate, handle: FileHandle, stat: BigIntStats) => Promise<T>): Promise<T[]> {
+	const capture = async (c: FileCandidate, binding: Awaited<ReturnType<typeof inspectLeaf>>, small = false) => {
+		const { stat, absolute } = binding;
+		if (stream && !c.symlink && stat.isFile() && stat.size >= BigInt(LARGE_BLOB)) {
+			const result = await withBoundFile(binding, c.path, handle => stream(c, handle, stat)).catch(scanRace);
+			await verifyLeaf(absolute, c.path, stat).catch(scanRace);
+			return result;
+		}
+		return consume(c, await readInspectedLeaf(binding, c.path, c.symlink, MAX_FILE_BYTES, small).catch(scanRace));
+	};
 	if (candidates.length < SMALL_LEAF_BATCH) {
-		return mapConcurrentOrdered(candidates, fileIO, async (c) => consume(c, await readWorkspaceLeaf(cwd, c.path, c.symlink).catch(scanRace)));
+		return mapConcurrentOrdered(candidates, fileIO, async c => capture(c, await inspectLeaf(cwd, c.path).catch(scanRace)));
 	}
 	const results: T[] = [];
 	for (let i = 0; i < candidates.length; i += SMALL_LEAF_BATCH) {
 		const batch = candidates.slice(i, i + SMALL_LEAF_BATCH);
 		const inspected = await mapConcurrentOrdered(batch, SMALL_LEAF_BATCH, async (c) => ({ c, binding: await inspectLeaf(cwd, c.path).catch(scanRace) }));
 		const small = inspected.every(({ c, binding }) => !c.symlink && binding.stat.isFile() && binding.stat.size <= BigInt(SMALL_LEAF_BYTES));
-		results.push(...await mapConcurrentOrdered(inspected, small ? SMALL_LEAF_BATCH : fileIO, async ({ c, binding }) =>
-			consume(c, await readInspectedLeaf(binding, c.path, c.symlink, MAX_FILE_BYTES, small).catch(scanRace))));
+		results.push(...await mapConcurrentOrdered(inspected, small ? SMALL_LEAF_BATCH : fileIO, ({ c, binding }) => capture(c, binding, small)));
 	}
 	return results;
 }
@@ -151,6 +161,23 @@ async function readBounded(handle: FileHandle, size: number): Promise<Buffer> {
 	return bytes.subarray(0, offset);
 }
 
+async function withBoundFile<T>({ absolute, stat }: { absolute: string; stat: BigIntStats }, path: string,
+	read: (handle: FileHandle) => Promise<T>): Promise<T> {
+	checkOperation();
+	const handle = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+	try {
+		if (!sameBinding(stat, await handle.stat({ bigint: true }))) throw new SnapshotStoreError("capture_failed", `文件打开期间发生变化：${path}`);
+		const result = await read(handle);
+		if (!sameBinding(stat, await handle.stat({ bigint: true }))) throw new SnapshotStoreError("capture_failed", `文件读取期间发生变化：${path}`);
+		return result;
+	} finally { await handle.close(); }
+}
+
+async function verifyLeaf(absolute: string, path: string, stat: BigIntStats) {
+	const [, current] = await Promise.all([assertParentBound(absolute), lstat(absolute, { bigint: true })]);
+	if (!sameBinding(stat, current)) throw new SnapshotStoreError("capture_failed", `文件读取后绑定变化：${path}`);
+}
+
 async function readInspectedLeaf({ absolute, stat }: { absolute: string; stat: BigIntStats }, path: string, symlink: boolean,
 	maxBytes: number, bounded = false): Promise<LeafBytes> {
 	checkOperation();
@@ -161,17 +188,11 @@ async function readInspectedLeaf({ absolute, stat }: { absolute: string; stat: B
 		if (!isUtf8(bytes)) throw new Error(`符号链接目标不是 UTF-8：${path}`);
 	} else {
 		if (!stat.isFile() || stat.size > BigInt(Math.min(MAX_FILE_BYTES, maxBytes))) throw new Error(`文件类型或大小不支持快照：${path}`);
-		const handle = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-		try {
-			if (!sameBinding(stat, await handle.stat({ bigint: true }))) throw new SnapshotStoreError("capture_failed", `文件打开期间发生变化：${path}`);
-			bytes = bounded ? await readBounded(handle, Number(stat.size)) : await handle.readFile({ signal: currentOperationContext()?.signal });
-			if (BigInt(bytes.length) !== stat.size || !sameBinding(stat, await handle.stat({ bigint: true }))) {
-				throw new SnapshotStoreError("capture_failed", `文件读取期间发生变化：${path}`);
-			}
-		} finally { await handle.close(); }
+		bytes = await withBoundFile({ absolute, stat }, path, handle => bounded
+			? readBounded(handle, Number(stat.size)) : handle.readFile({ signal: currentOperationContext()?.signal }));
+		if (BigInt(bytes.length) !== stat.size) throw new SnapshotStoreError("capture_failed", `文件读取期间发生变化：${path}`);
 	}
-	const [, current] = await Promise.all([assertParentBound(absolute), lstat(absolute, { bigint: true })]);
-	if (!sameBinding(stat, current)) throw new SnapshotStoreError("capture_failed", `文件读取后绑定变化：${path}`);
+	await verifyLeaf(absolute, path, stat);
 	return { bytes, stat };
 }
 

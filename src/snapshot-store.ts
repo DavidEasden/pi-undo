@@ -17,13 +17,14 @@ import {
 import { collectDurableCache } from "./durable-cache.ts";
 import type { HomeWorkspace } from "./external-directory.ts";
 import { encodeFileVersions } from "./file-history-index.ts";
+import { GitFileHistory, legacyFallback } from "./git-file-history.ts";
 import { GitRunError, GitRunner, type GitRunOptions } from "./git-runner.ts";
 import { LARGE_BLOB } from "./git-object-analysis.ts";
 import { GitObjectCompactor } from "./git-object-compactor.ts";
 import { repackPending } from "./git-repack-transaction.ts";
 import { addRepackStats, repackGit, repackStats, type RootReport } from "./git-repack.ts";
 import { transferBlobs } from "./observation-blobs.ts";
-import { MAX_DELTA_FILE, replay, type Image } from "./operation-delta.ts";
+import { checkImage, MAX_DELTA_FILE, replay, type Image } from "./operation-delta.ts";
 import { encodeOperations, MAX_DEPTH, needsReplay, type Operations, type Step } from "./operation-history.ts";
 import { projectTree, publishTrees, treeObjectClosure, type Projection } from "./path-snapshot.ts";
 import { DELTA_PENDING } from "./delta-migration.ts";
@@ -265,6 +266,8 @@ function publishCaptureDiagnostic(
 
 export interface SnapshotStoreOptions {
 	readonly storeRoot?: string;
+	/** 只在用户查看历史或按路径恢复时转存；临时观察和维护实例不继承。 */
+	readonly migrateGitHistory?: boolean;
 	readonly sessionsRoot?: string;
 	readonly git?: GitRunner;
 	readonly discovery?: RootDiscovery;
@@ -386,6 +389,7 @@ export interface SnapshotStore {
 export class SnapshotStore {
 	private readonly storeRoot: string;
 	private readonly storesRoot: string;
+	private readonly history?: Map<ManifestId, GitFileHistory>;
 	protected readonly usesGitObjects: boolean = true;
 	private gitRunner?: GitRunner;
 	private gitDiscovery?: RootDiscovery;
@@ -443,6 +447,7 @@ export class SnapshotStore {
 		this.home = options.home;
 		this.storeRoot = resolve(options.storeRoot ?? join(tmpdir(), "pi-undo-snapshot-store"));
 		this.storesRoot = join(this.storeRoot, "stores");
+		if (options.migrateGitHistory) this.history = new Map();
 		this.dedup = new NativeObjectDedup(options.sessionsRoot);
 		this.gitRunner = options.git;
 		// 分区扫描是可选快路径，是否真的更快由 ignoredProofCost 的实测结果收敛；
@@ -484,7 +489,7 @@ export class SnapshotStore {
 
 	static streamCandidate(store: SnapshotStore, size: number) {
 		return size >= LARGE_BLOB && SnapshotStore.supportsValidatedBlobBatch(store) &&
-			store.readBlobOperation === SnapshotStore.prototype.readBlobOperation;
+			(store.readBlobOperation === SnapshotStore.prototype.readBlobOperation || !store.usesGitObjects);
 	}
 
 	async streamBlob(id: ManifestId, rootPath: string, entry: RestorePath) {
@@ -495,6 +500,21 @@ export class SnapshotStore {
 		if (root?.state !== "active" || !root.treeId) throw new SnapshotStoreError("object_missing", "大文件根树缺失");
 		const git = this.rootGitDirectory(dirname(dirname(path)), root);
 		await this.assertNoAlternates(git);
+		const history = this.historyFor(id, manifest);
+		if (history) {
+			const member = history.member({ rootPath, relativePath: entry.relativePath, blobId: entry.blobId });
+			if (member.mode !== entry.mode || member.size !== entry.size || root.treeId !== entry.rootHash) {
+				throw new SnapshotStoreError("object_missing", "大文件与历史版本不符");
+			}
+			const copy = await history.stream(member).catch(legacyFallback);
+			if (copy) return copy;
+			const source = await stagedBlob(git, entry.blobId, entry.size);
+			if (source) {
+				try { await history.saveStream(member, source).catch(legacyFallback); }
+				catch (error) { await source.close(); throw error; }
+			}
+			return source;
+		}
 		const items = await this.versionEntries(git, root, [relativeSafePath("/", entry.relativePath)]);
 		if (!items.some((v) => v.relativePath === entry.relativePath && v.objectId === entry.blobId && v.size === entry.size &&
 			v.mode === entry.mode)) throw new SnapshotStoreError("object_missing", "大文件不属于指定清单路径");
@@ -1425,11 +1445,61 @@ export class SnapshotStore {
 		return bytes;
 	}
 
+	/** 不修改旧清单或会话绑定。只对单根普通文件树启用可验证的第二读取来源。 */
+	async prepareHistoryRead(id: ManifestId) {
+		if (!this.history || await this.isObservation(id)) return;
+		const manifest = await this.loadManifest(id, { immutable: true });
+		const root = manifest.roots[0];
+		if (this.historyFor(id, manifest)) return true;
+		if (manifest.roots.length !== 1 || root?.relativeRoot !== "." ||
+			root.state !== "active" || !root.treeId || !isGitIgnorePolicy(root.ignorePolicy) || this.isDeferred(manifest)) return;
+		try {
+			const directory = this.storeDirectory(manifest);
+			if (directory !== dirname(dirname(await this.findManifestPath(id)))) return;
+			await this.assertPrivateStore(manifest.workspaceIdentity);
+			const git = this.rootGitDirectory(directory, root);
+			await this.assertNoAlternates(git);
+			const history = await GitFileHistory.prepare(this.storeRoot, basename(directory), root, () => this.versionEntries(git, root));
+			if (!history) return;
+			this.history.set(id, history);
+			while (this.history.size > 4) this.history.delete(this.history.keys().next().value!);
+			return true;
+		} catch (error) { legacyFallback(error); }
+	}
+
+	private historyFor(id: ManifestId, manifest: SnapshotManifest) {
+		const history = this.history?.get(id);
+		return history && history.closure === manifest.roots[0]?.objectClosure && !this.isDeferred(manifest) ? history : undefined;
+	}
+
+	private async verifyHistory(id: ManifestId, root: SnapshotRoot, entries: readonly CapturedTreeEntry[]) {
+		for (const batch of blobReadBatches(entries)) {
+			checkOperation();
+			const first = batch[0]!;
+			if (first.size >= LARGE_BLOB) {
+				const blob = await this.streamBlob(id, ".", { ...first, blobId: first.objectId, kind: "file", rootHash: root.treeId! });
+				if (!blob) return false;
+				await blob.close();
+			} else await this.readBlobsValidated(id, batch.map(e => ({ rootPath: ".", relativePath: e.relativePath, blobId: e.objectId })));
+		}
+		return true;
+	}
+
 	async assertComplete(id: ManifestId, scopePaths?: readonly string[]): Promise<void> {
 		const manifestPath = await this.findManifestPath(id);
 		const manifest = await this.loadManifest(id, { immutable: true });
 		const storeDirectory = dirname(dirname(manifestPath));
 		try {
+			if (this.history && scopePaths?.length) {
+				await this.prepareHistoryRead(id);
+				const history = this.historyFor(id, manifest);
+				if (history) {
+					const root = manifest.roots[0]!;
+					await this.assertNoAlternates(this.rootGitDirectory(storeDirectory, root));
+					const scope = new Set(scopePaths.map(path => relativeSafePath("/", path)));
+					if (await this.verifyHistory(id, root, history.entries.filter(e => treeScopeContains(scope, e.relativePath)))) return;
+				}
+			}
 			const log = this.operations.get(manifest);
 			const base = log && await this.operationBase(manifest, log);
 			const checkRoot = async (root: SnapshotRoot) => {
@@ -1488,6 +1558,7 @@ export class SnapshotStore {
 			if (error instanceof SnapshotStoreError) {
 				throw error;
 			}
+			rethrowOperationFailure(error);
 			throw new SnapshotStoreError("object_missing", "manifest 引用的 Git 对象不完整", { cause: error });
 		}
 	}
@@ -1511,7 +1582,10 @@ export class SnapshotStore {
 		const storeDirectory = dirname(dirname(manifestPath));
 		const gitDirectory = this.rootGitDirectory(storeDirectory, root);
 		try {
-			const treeEntries = await this.versionEntries(gitDirectory, root, rootScopePaths);
+			const history = this.historyFor(id, manifest);
+			const scope = history && rootScopePaths && new Set(rootScopePaths.map(path => relativeSafePath("/", path)));
+			const treeEntries = history ? history.entries.filter(e => !scope || treeScopeContains(scope, e.relativePath))
+				: await this.versionEntries(gitDirectory, root, rootScopePaths);
 			const directories = treeDirectoryPaths(treeEntries);
 			const symlinkEntries = treeEntries.filter((entry) => entry.mode === 0o120000);
 			if (symlinkEntries.length > 0) await this.preloadBlobBytes(gitDirectory, symlinkEntries);
@@ -1577,6 +1651,8 @@ export class SnapshotStore {
 			byRoot.set(request.rootPath, grouped);
 		}
 		try {
+			const history = this.historyFor(id, manifest);
+			if (history && await this.verifyHistory(id, manifest.roots[0]!, requests.map(r => history.member(r)))) return;
 			const grouped = new Map<string, Map<string, CapturedTreeEntry>>();
 			for (const [rootPath, rootRequests] of byRoot) {
 				const root = roots.get(rootPath);
@@ -1607,6 +1683,7 @@ export class SnapshotStore {
 			}
 		} catch (error) {
 			if (error instanceof SnapshotStoreError) throw error;
+			rethrowOperationFailure(error);
 			throw new SnapshotStoreError("object_missing", "blob 无法预取", { cause: error });
 		}
 	}
@@ -1622,6 +1699,7 @@ export class SnapshotStore {
 		id: ManifestId,
 		requests: readonly SnapshotBlobRequest[],
 		revalidateManifest: boolean,
+		gitOnly = false,
 	): Promise<readonly Uint8Array[]> {
 		for (const request of requests) {
 			relativeSafePath("/", request.rootPath);
@@ -1636,6 +1714,23 @@ export class SnapshotStore {
 		const roots = new Map(manifest.roots.map((root) => [root.relativeRoot, root]));
 		const storeDirectory = dirname(dirname(manifestPath));
 		try {
+			const history = !gitOnly && this.historyFor(id, manifest);
+			if (history) {
+				const members = requests.map(request => history.member(request));
+				const result: (Uint8Array | undefined)[] = await mapConcurrentOrdered(members, 4, entry => history.read(entry).catch(legacyFallback));
+				const missing = members.flatMap((_, i) => result[i] ? [] : [i]);
+				if (missing.length) {
+					const source = await this.readBlobOperation(id, missing.map(i => requests[i]!), true, true);
+					await mapConcurrentOrdered([...missing.entries()], 4, async ([i, index]) => {
+						const entry = members[index]!, bytes = source[i]!;
+						checkImage(entry, bytes);
+						await history.save(entry, bytes).catch(legacyFallback);
+						result[index] = bytes;
+					});
+				}
+				if (revalidateManifest) await this.loadManifestFromPath(id, manifestPath);
+				return result.map(bytes => bytes!);
+			}
 			// 先完成全部 membership 校验，再按 gitDirectory 分组；同一个私有 ODB 的多个 blob
 			// 合并成一次 cat-file --batch，省掉每次进程启动的固定开销。
 			const pending: { readonly gitDirectory: string; readonly objectId: string; bytes?: Buffer }[] = [];
@@ -1708,7 +1803,7 @@ export class SnapshotStore {
 				const step = log && local && log.steps.get(workspacePath(root.relativeRoot, local));
 				if (log && local && step && needsReplay(step)) {
 					base ??= await this.operationBase(manifest, log);
-					const bytes = await this.replayStep(base, root.relativeRoot, local, step);
+					const bytes = await this.replayStep(base, root.relativeRoot, local, step, gitOnly);
 					pending.push({ gitDirectory, objectId: request.blobId, bytes });
 				} else pending.push({ gitDirectory, objectId: request.blobId });
 			}
@@ -1726,7 +1821,7 @@ export class SnapshotStore {
 			}
 			for (const [gitDirectory, objectIds] of byGitDirectory) {
 				for (const objectId of objectIds) {
-					const cached = this.blobCache.get(blobCacheKey(gitDirectory, objectId));
+					const cached = gitOnly ? undefined : this.blobCache.get(blobCacheKey(gitDirectory, objectId));
 					if (cached === undefined) continue;
 					bytesById.set(objectId, await cached.promise);
 				}
@@ -1756,6 +1851,7 @@ export class SnapshotStore {
 			if (error instanceof SnapshotStoreError) {
 				throw error;
 			}
+			rethrowOperationFailure(error);
 			throw new SnapshotStoreError("object_missing", "blob 无法读取", { cause: error });
 		}
 	}

@@ -26,7 +26,7 @@ function category(path: string): Category {
 	if (head === "transactions") return "transactions";
 	if (head === "recovery-backup") return "backups";
 	if (/^(files-v1\/)?durable-cache\//.test(path) || path.endsWith("/leaf-cache.json")) return "cache";
-	if (/^(files-v1\/)?stores\//.test(path)) return "snapshots";
+	if (/^(files-v1\/)?stores\//.test(path) || path.startsWith("files-v1/git-history-v1/")) return "snapshots";
 	return "other";
 }
 
