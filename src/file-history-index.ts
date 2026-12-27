@@ -28,14 +28,31 @@ export function encodeFileVersions(manifest: SnapshotManifest, byRoot: ReadonlyM
 	return Buffer.from(canonicalJson({ format: FILE_VERSIONS, metadata, versions }));
 }
 
+/** 只允许最近的仓库根解释文件路径，根目录本身不是叶子。 */
+export function fileOwner(roots: { has(key: string): boolean }, path: string) {
+	if (roots.has(path)) throw new Error("文件范围包含仓库根");
+	let split = path.lastIndexOf("/");
+	while (split > 0 && !roots.has(path.slice(0, split))) split = path.lastIndexOf("/", split - 1);
+	return split > 0 ? path.slice(0, split) : ".";
+}
+
+/** 文件对象库按根保存局部路径，操作日志和工具回执始终使用工作区路径。 */
+export function localFileTrees<T extends { relativePath: string }>(roots: readonly { relativeRoot: string }[], leaves: readonly T[]) {
+	if (roots.length === 1 && roots[0]?.relativeRoot === ".") return new Map([[".", leaves]]);
+	const trees = new Map(roots.map(root => [root.relativeRoot, [] as T[]]));
+	for (const leaf of leaves) {
+		const root = fileOwner(trees, leaf.relativePath);
+		trees.get(root)!.push(root === "." ? leaf : { ...leaf, relativePath: leaf.relativePath.slice(root.length + 1) });
+	}
+	return trees;
+}
+
 /** 多根各自保存对象。父库不能代替子库证明某路径缺失，也不能把仓库根解释为文件。 */
 export function fileScopes(roots: readonly SnapshotRoot[], paths: readonly string[]) {
 	const scopes = new Map(roots.map(root => [root.relativeRoot, [] as string[]]));
 	for (const path of paths) {
-		if (scopes.has(path)) throw new Error("文件范围包含仓库根");
-		let split = path.lastIndexOf("/");
-		while (split > 0 && !scopes.has(path.slice(0, split))) split = path.lastIndexOf("/", split - 1);
-		scopes.get(split > 0 ? path.slice(0, split) : ".")!.push(path.slice(split + 1));
+		const owner = fileOwner(scopes, path);
+		scopes.get(owner)!.push(owner === "." ? path : path.slice(owner.length + 1));
 	}
 	return scopes;
 }

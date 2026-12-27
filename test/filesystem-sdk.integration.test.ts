@@ -9,7 +9,7 @@ import { fileChunks, streamDigest } from "../src/file-stream.ts";
 import { FILE_OPERATIONS } from "../src/operation-history.ts";
 import { GitRunner } from "../src/git-runner.ts";
 import { JournalStore } from "../src/journal.ts";
-import { createGitRepo, createNestedRepo, readGitMetadata, runGit, writeFile } from "./fixtures.ts";
+import { createGitRepo, createLocalSubmodule, createNestedRepo, readGitMetadata, runGit, writeFile } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, readValue, setUpRun, waitForRecoveryDrain } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
@@ -105,6 +105,55 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 			expect(git.mock.calls.map(([args]) => args)).toEqual(marker ? [["--version"]] : []);
 		} finally { await closeHarness(h, sessionDir); }
 	});
+
+	it.each(["auto", "files-git"])("%s 跨嵌套仓库、子模块和关联工作树保存增量，重启后撤销重做不改 Git 元数据", async profile => {
+		const { root, workspace, agentDir, sessionDir } = await createTempRoot();
+		await createGitRepo(workspace);
+		await createNestedRepo(workspace, "nested");
+		await createLocalSubmodule(workspace, "module", await createGitRepo(join(root, "source")));
+		await runGit(workspace, ["worktree", "add", "--detach", "linked"]);
+		await writeFile(workspace, ".gitignore", "nested/\nlinked/\n");
+		const dirs = [".", "linked", "module", "nested"];
+		const paths = dirs.map(dir => dir === "." ? "value.txt" : dir + "/value.txt");
+		const body = "0123456789abcdef".repeat(1024) + "\n";
+		for (const path of paths) await writeFile(workspace, path, body);
+		const metadata = () => Promise.all(dirs.map(dir => readGitMetadata(join(workspace, dir))));
+		const initial = await metadata();
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", profile);
+		vi.stubEnv("PI_UNDO_FULL_CAPTURE", "0");
+		const git = vi.spyOn(GitRunner.prototype, "run");
+		let h = await createHarness({ workspace, agentDir, tokensPerSecond: 0, sessionManager: SessionManager.create(workspace, sessionDir) });
+		try {
+			h.faux.setResponses([fauxAssistantMessage(paths.map(path => fauxToolCall("write", { path, content: body + path })),
+				{ stopReason: "toolUse" }), fauxAssistantMessage("完成")]);
+			await h.session.prompt("同时修改四个检出的文件");
+			const cp = h.runtime().controller.listCheckpoints().at(-1);
+			expect(cp?.changedPaths, JSON.stringify(h.notices)).toEqual([...paths].sort());
+			const privateRoot = join(sessionDir, ".pi-undo"), stores = join(privateRoot, "files-v1", "stores");
+			expect(await readdir(privateRoot)).not.toContain("stores");
+			const dir = join(stores, (await readdir(stores))[0]!);
+			const delta = JSON.parse(await readFile(join(dir, "manifests", cp!.afterManifestId + ".json"), "utf8"));
+			expect(delta.format).toBe(FILE_OPERATIONS);
+			expect(delta.metadata.roots.map((r: { relativeRoot: string }) => r.relativeRoot)).toEqual([...dirs, "linked/module"].sort());
+			expect(delta.metadata.roots[2]).toMatchObject({ state: "uninitialized", treeId: null });
+			expect(delta.steps.map((s: { path: string }) => s.path)).toEqual([...paths].sort());
+			expect(await readdir(join(dir, "blobs"))).toEqual([checksum(body)]);
+			const file = h.session.sessionFile!;
+			await closeHarness(h, sessionDir);
+			delete process.env.PI_UNDO_SNAPSHOT_BACKEND;
+			h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.open(file) });
+			const beforeDiff = git.mock.calls.length;
+			await h.session.prompt("/diff");
+			expect(git).toHaveBeenCalledTimes(beforeDiff);
+			for (const cmd of ["/undo", "/redo"]) {
+				await h.session.prompt(cmd);
+				for (const path of paths) expect((await readFile(join(workspace, path), "utf8")) === body + (cmd === "/redo" ? path : ""),
+					JSON.stringify(h.notices).slice(-600)).toBe(true);
+			}
+			expect(git.mock.calls.some(([args]) => args.some(a => ["hash-object", "cat-file", "write-tree", "init"].includes(a)))).toBe(false);
+			expect(await metadata()).toEqual(initial);
+		} finally { await closeHarness(h, sessionDir); }
+	}, 60_000);
 
 	it.each(["files", "files-git", "auto"])("%s 连续小改动只存一份正文，重启跨轮撤销重做，不用 Git 存取历史", async profile => {
 		const { workspace, agentDir, sessionDir } = await createTempRoot();

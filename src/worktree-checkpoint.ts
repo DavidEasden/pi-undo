@@ -2,13 +2,14 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { readScopedEntries } from "./diff-view.ts";
 import { checksum } from "./encoding.ts";
+import { LARGE_BLOB } from "./file-stream.ts";
 import { fileStamp } from "./manual-checkpoint.ts";
-import type { PathVersion, SnapshotManifest } from "./model.ts";
+import { FILES_IGNORE_POLICY, type PathVersion, type SnapshotManifest } from "./model.ts";
 import { allCompleted } from "./operation-context.ts";
 import { sortedPathOverlaps, sortedStartsWith } from "./path-safety.ts";
 import type { RootDiscovery, RootTopology } from "./root-discovery.ts";
 import type { MergeReceipt, RunWrites } from "./session-file-writes.ts";
-import type { SiblingMerge } from "./sibling-worktree.ts";
+import { gitImageId, type SiblingMerge } from "./sibling-worktree.ts";
 import type { SnapshotStore } from "./snapshot-store.ts";
 import type { WorkspaceOwnership } from "./workspace-ownership.ts";
 import { matches, settleToolWrites } from "./write-checkpoint.ts";
@@ -40,19 +41,25 @@ export async function verifyWorktreeMerge(discovery: RootDiscovery, store: Snaps
 	const [a, b, c] = await allCompleted([readScopedEntries(store, before, targets, true),
 		readScopedEntries(store, after, targets, true), root ? readScopedEntries(store, after, source, true) : undefined] as const);
 	const receipts = new Map<string, MergeReceipt>();
+	const fileObjects = before.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY;
+	const read = async (manifest: SnapshotManifest, leaf: ReturnType<typeof a.get>) => leaf?.entry.kind === "file" && leaf.entry.blobId
+		? Buffer.from(await store.readBlob(manifest.manifestId, leaf.rootPath, leaf.entry.blobId, leaf.entry.relativePath)) : undefined;
 	for (const [p, change] of files) {
 		const write = root ? run.files.get(root + "/" + p) : undefined, x = a.get(p), y = b.get(p), z = c?.get(root + "/" + p);
 		const proof = sibling?.files.get(p);
 		if (proof && (proof.after.blob !== change.newId || proof.after.mode !== change.newMode ||
 			(!(sibling?.includeCommittedOutputs && proof.scriptBase) &&
 				(proof.before ? proof.before.blob !== change.oldId || proof.before.mode !== change.oldMode : change.oldMode !== 0)))) return;
-		if ((x && x.rootPath !== ".") || (root && (z?.rootPath !== root || (write && !matches(write.after, z.entry, false)))) ||
-			(x ? x.entry.kind !== "file" || x.entry.mode !== change.oldMode || x.entry.blobId !== change.oldId : change.oldMode !== 0) ||
-			(y ? y.rootPath !== "." || y.entry.kind !== "file" || y.entry.mode !== change.newMode || y.entry.blobId !== change.newId
-				: change.newMode !== 0) ||
-			(write && (!matches(write.before, x?.entry, false) || !matches(write.after, y?.entry, false)))) return;
-		const oldBytes = x?.entry.kind === "file" && x.entry.blobId
-			? Buffer.from(await store.readBlob(before.manifestId, x.rootPath, x.entry.blobId, x.entry.relativePath)) : undefined;
+		if ((root && (z?.rootPath !== root || (write && !matches(write.after, z.entry, fileObjects)))) ||
+			(x ? x.rootPath !== "." || x.entry.kind !== "file" || x.entry.mode !== change.oldMode : change.oldMode !== 0) ||
+			(y ? y.rootPath !== "." || y.entry.kind !== "file" || y.entry.mode !== change.newMode : change.newMode !== 0) ||
+			(write && (!matches(write.before, x?.entry, fileObjects) || !matches(write.after, y?.entry, fileObjects)))) return;
+		// 文件库保存原文摘要；快进凭据必须另外核对带 Git 对象头的提交摘要。
+		if (fileObjects && Math.max(x?.entry.size ?? 0, y?.entry.size ?? 0) >= LARGE_BLOB) return;
+		const oldBytes = await read(before, x);
+		const newBytes = fileObjects ? await read(after, y) : undefined;
+		if ((x && (oldBytes && fileObjects ? gitImageId({ bytes: oldBytes, mode: x.entry.mode }, change.oldId.length).blob : x.entry.blobId) !== change.oldId) ||
+			(y && (newBytes ? gitImageId({ bytes: newBytes, mode: y.entry.mode }, change.newId.length).blob : y.entry.blobId) !== change.newId)) return;
 		const stamp = await fileStamp(ownership.workspace, p, y !== undefined);
 		if (!stamp) continue;
 		receipts.set(p, { base: write ? (write.before ? checksum(write.before.bytes) : "absent")

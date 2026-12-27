@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { JournalStore } from "../src/journal.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
-import { createGitRepo, createNestedRepo } from "./fixtures.ts";
+import { createGitRepo, createLocalSubmodule, createNestedRepo, runGit } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, waitForRecoveryDrain } from "./pi-sdk.fixture.ts";
 
 /** 大工作区基准按需运行，常规 CI 通过 performance.test.ts 断言调用次数。 */
@@ -25,8 +25,14 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 		expect(Number.isSafeInteger(roots) && roots > 0).toBe(true);
 		const gitBacked = process.env.PI_UNDO_BENCH_GIT === "1" || roots > 1;
 		if (gitBacked) await createGitRepo(temp.workspace);
+		const mixed = process.env.PI_UNDO_BENCH_MIXED_ROOTS === "1";
+		if (mixed) expect(roots).toBeGreaterThanOrEqual(4);
 		for (let index = 1; index < roots; index += 1) {
-			await createNestedRepo(temp.workspace, `repositories/root-${index}`);
+			const path = `repositories/root-${index}`;
+			// 先创建工作树，避免其检出额外带入一个未初始化的子模块根。
+			if (mixed && index === 1) await runGit(temp.workspace, ["worktree", "add", "--detach", path]);
+			else if (mixed && index === 2) await createLocalSubmodule(temp.workspace, path, await createGitRepo(join(temp.root, "source")));
+			else await createNestedRepo(temp.workspace, path);
 		}
 		await writeFile(join(temp.workspace, ".gitignore"), "node_modules/\n");
 		const paths = Array.from({ length: changedFiles }, (_, index) => {
@@ -52,11 +58,13 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 		if (!existingFiles) await createVisibleFiles();
 		// 独立诊断组：仅去掉离线模型逐块的定时器，仍发送同样的工具参数和 SDK 事件。
 		const modelDelayDisabled = process.env.PI_UNDO_BENCH_NO_MODEL_DELAY === "1";
+		const startup = performance.now();
 		const harness = await createHarness({
 			...(modelDelayDisabled ? { tokensPerSecond: 0 } : {}),
 			workspace: temp.workspace, agentDir: temp.agentDir,
 			sessionManager: SessionManager.create(temp.workspace, temp.sessionDir),
 		});
+		const startupMs = Math.round(performance.now() - startup);
 		try {
 			harness.faux.setResponses([
 				fauxAssistantMessage(paths.map((path) => fauxToolCall("write", { path, content: contents(path, "after") })), { stopReason: "toolUse" }),
@@ -160,7 +168,7 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			// 直接 source 核验跳过 safety capture；原生保留 restore-pre/restore-post，
 			// TypeScript 回退的异步 settled baseline 至多再做一次完整发现。
 			const snapshotBackend = process.env.PI_UNDO_SNAPSHOT_BACKEND ?? "git";
-			// 此计数器只观察 Git 根发现；文件后端仍复核 workspace 身份，但不应做任何 Git 根发现。
+			// 此计数器只观察 Git 根发现；纯文件模式不需要，多根 files-git 仍复核恢复前后拓扑。
 			const maxScans = snapshotBackend === "files" ? 0 : process.env.PI_UNDO_DISABLE_NATIVE === "1" ? 3 : 2;
 			const minScans = snapshotBackend === "files" ? 0 : 2;
 			for (const scan of scans) {
@@ -168,7 +176,7 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 				expect(scan).toBeLessThanOrEqual(maxScans);
 			}
 			const report = JSON.stringify({
-				packages, changedFiles, roots, existingFiles, distinctContents, gitBacked, snapshotBackend, modelDelayDisabled, firstToolStartMs,
+				packages, changedFiles, roots, mixed, existingFiles, distinctContents, gitBacked, snapshotBackend, modelDelayDisabled, startupMs, firstToolStartMs,
 				userBoundaryMs, assistantToToolMs, cursorToCommittedMs, delayMs, promptMs, inputToUndoMs,
 				inputToFinalizedMs: Math.round(inputToFinalizedMs!), checkpointMs,
 				timingsMs: timings, finalizedTimingsMs: finalizedTimings, redoTimingsMs: redoTimings, scans,

@@ -592,8 +592,8 @@ it("合并、脚本删除和独立输出按文件确认，无关路径或同字�
 	} finally { await t.dispose(); }
 });
 
-it("旁置工作树的新增文件只在合并后归入主目录，未合并的工作树不会随撤销变化", async () => {
-	const t = await setup("git"), source = join(t.root, "side"), path = "新目录/新文件";
+it.each(["git", "files-git"])("%s 旁置工作树的新增文件只在合并后归入主目录，未合并的工作树不会随撤销变化", async backend => {
+	const t = await setup(backend), source = join(t.root, "side"), path = "新目录/新文件";
 	try {
 		await createGitRepo(t.workspace); await runGit(t.workspace, ["worktree", "add", "-b", "feature", source]);
 		const h = await t.open();
@@ -1262,8 +1262,8 @@ it.each(["替换来源", "附加文件", "非快进"])("项目内工作树跨轮
 	} finally { await t.dispose(); }
 });
 
-it("既有被忽略的 linked worktree 内部变化不触发父工作区未归属告警", async () => {
-	const t = await setup("git"), child = ".worktrees/direct-map-drawings/Landslides_System";
+it.each(["git", "auto"])("%s 既有被忽略的 linked worktree 内部变化不触发父工作区未归属告警", async backend => {
+	const t = await setup(backend), child = ".worktrees/direct-map-drawings/Landslides_System";
 	try {
 		await createGitRepo(t.workspace);
 		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");

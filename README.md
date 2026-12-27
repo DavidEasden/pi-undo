@@ -33,9 +33,9 @@ To try a workspace without Git, start a new session with the filesystem backend:
 PI_UNDO_SNAPSHOT_BACKEND=files pi
 ```
 
-For automatic selection, start a new session with `PI_UNDO_SNAPSHOT_BACKEND=auto pi`. Small plain directories use `files` without launching Git. A verified single-worktree repository at its root uses `files-git`. Nested repositories, submodules, linked worktrees and inconclusive scans keep the Git backend. If the executable is missing, `auto` uses `files` and warns about ignore rules. Leaving the variable unset keeps the Git default.
+For automatic selection, start a new session with `PI_UNDO_SNAPSHOT_BACKEND=auto pi`. Small plain directories use `files` without launching Git. Verified Git workspaces use `files-git`, including nested repositories, submodules and linked worktrees. Inconclusive scans keep the Git backend. If the executable is missing, `auto` uses `files` and warns about ignore rules. Leaving the variable unset keeps the Git default.
 
-For a single Git worktree, start a new session at its root with `PI_UNDO_SNAPSHOT_BACKEND=files-git pi`. Git identifies tracked and ignored paths; pi-undo stores history in files, without a private Git repository. Nested repositories and submodules stay outside the snapshot. Use the default Git backend for multi-root restores.
+To select file storage explicitly, start a new session with `PI_UNDO_SNAPSHOT_BACKEND=files-git pi`. Git identifies each checkout and its tracked and ignored paths. pi-undo stores history in files, without a private Git repository. One undo can span multiple repositories. Uninitialized submodules stay untouched. Existing single-root sessions keep their scope; start a new session to include newly added repositories.
 
 The choice is fixed per session. Plain `files` only reads `.gitignore` files inside the workspace, so check your ignore rules before exposing sensitive files. See [Operations](docs/operations.md) for the scope and limitations of both backends.
 
@@ -72,7 +72,7 @@ Input sent during an operation is queued and submitted in order only after full 
 - **Interrupted rounds:** a failed tool snapshot no longer discards independent verified writes. In a persistent session, retry `/undo` before starting another round, even after a restart. Recovery uses saved pre-write bytes and checks the latest file identity, contents and version. Files replaced or deleted externally are not restored.
 - **Crash safety:** restores use a write-ahead log and no-clobber file installation, verify content fingerprints and inodes, and leave external replacements untouched. Pending transactions can be replayed with `/undo-recover`.
 - **Parallel windows:** file tools acquire per-target leases and release them after the write; built-in Bash batches coordinate through shared observations and version handoffs. Unrecognized tools and out-of-workspace paths use non-blocking independent observation leases. Independent edits and in-place formatting can be preserved when the changes align uniquely and the reverse merge reproduces the live file exactly. Ambiguous conflicts are not overwritten.
-- **Sub-workspaces and worktrees:** a parent session does not claim files owned by a child workspace or a separate Git worktree it has observed. With the default Git backend settings, verified linked checkouts under `.worktrees/` can stay out of the parent's snapshots. For a worktree created in this session, pi-undo can follow built-in edits across rounds and a restart, then record the files brought into the parent by a verified fast-forward merge. Undo and redo change those files, not Git history, and do not recreate a removed checkout. Independent repositories, submodules and overlapping scopes keep the usual multi-root checks.
+- **Sub-workspaces and worktrees:** a parent session does not claim files owned by a child workspace or a separate Git worktree it has observed. With `git` or multi-root `files-git`, verified linked checkouts under `.worktrees/` can stay out of the parent's snapshots. For a worktree created in this session, pi-undo can follow built-in edits across rounds and a restart, then record the files brought into the parent by a verified fast-forward merge. Undo and redo change those files, not Git history, and do not recreate a removed checkout. Independent repositories, submodules and overlapping scopes keep the usual multi-root checks.
 
 ## Storage and recovery
 
@@ -106,7 +106,7 @@ Set these before starting Pi. See [Operations](docs/operations.md) for the compl
 | --- | --- |
 | `PI_UNDO_SNAPSHOT_BACKEND=auto` | Choose a backend once for each new session. |
 | `PI_UNDO_SNAPSHOT_BACKEND=files` | Store snapshots without calling Git. |
-| `PI_UNDO_SNAPSHOT_BACKEND=files-git` | Use Git for workspace visibility only and store history in files. |
+| `PI_UNDO_SNAPSHOT_BACKEND=files-git` | Use Git to verify checkout boundaries and file visibility; store history in files. |
 | `PI_UNDO_MIGRATE_GIT_HISTORY=1` | Copy eligible Git history to file storage as you read it. Uses extra disk space; the session still needs Git. |
 | `PI_UNDO_FULL_CAPTURE=1` | Use full snapshots for new file-writing rounds in ordinary projects. Does not override home safe mode. |
 | `PI_UNDO_BASH_REVIEW=1` | Prompt for confirmation on Bash changes instead of auto-confirming verifiable outputs. |

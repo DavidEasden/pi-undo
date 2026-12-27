@@ -1,7 +1,7 @@
 import { dirname } from "node:path/posix";
 
 import { assertManifest, canonicalJson, checksum } from "./encoding.ts";
-import { decodeFileVersions } from "./file-history-index.ts";
+import { decodeFileVersions, localFileTrees } from "./file-history-index.ts";
 import { LARGE_BLOB } from "./git-object-analysis.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type SnapshotManifest } from "./model.ts";
 import { checkOperation } from "./operation-context.ts";
@@ -142,7 +142,10 @@ function decodeFileTree(metadata: SnapshotManifest, steps: Step[]) {
 	const value = assertManifest({ ...metadata, scopePaths: steps.map(s => s.path) });
 	const leaves = steps.flatMap(({ path, after }) => after ? [{ relativePath: path, kind: "file", mode: after.mode,
 		blobId: after.objectId, size: after.size }] : []);
-	if (metadata.scopePaths !== undefined || value.roots.length !== 1 || value.roots[0]!.ignoredPresentPaths.length ||
-		value.roots[0]!.treeId !== checksum(canonicalJson(leaves))) throw new Error("操作与文件树不匹配");
+	const trees = localFileTrees(value.roots, leaves);
+	if (metadata.scopePaths !== undefined || value.roots.some(root => {
+		const tree = trees.get(root.relativeRoot)!;
+		return root.ignoredPresentPaths.length || (root.state !== "active" ? tree.length : root.treeId !== checksum(canonicalJson(tree)));
+	})) throw new Error("操作与文件树不匹配");
 	return { value, index: undefined, stamps: undefined };
 }

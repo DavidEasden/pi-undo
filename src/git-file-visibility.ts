@@ -39,7 +39,7 @@ async function indexProof(cwd: string) {
 }
 
 /** 仅读源仓库的索引和忽略规则。显式指定 .git，根消失时不能向上搜索到另一个仓库。 */
-export async function gitFileVisibility(cwd: string, scope: FileScope): Promise<FileVisibility> {
+export async function gitFileVisibility(cwd: string, scope: FileScope, gitlinks?: ReadonlyMap<string, string>): Promise<FileVisibility> {
 	const git = new GitRunner();
 	const env = { ...cleanGitEnvironment(), GIT_TERMINAL_PROMPT: "0", GIT_LITERAL_PATHSPECS: undefined,
 		GIT_GLOB_PATHSPECS: undefined, GIT_NOGLOB_PATHSPECS: undefined, GIT_ICASE_PATHSPECS: undefined };
@@ -75,12 +75,18 @@ export async function gitFileVisibility(cwd: string, scope: FileScope): Promise<
 		if (tab < 0 || !path || !/^(100644|100755|120000|160000) [a-f0-9]{40,64} [0-3]$/.test(record.slice(0, tab))) {
 			throw new Error("无法识别 Git 索引项");
 		}
-		if (record.startsWith("160000 ")) links.add(fold(path));
+		if (record.startsWith("160000 ")) {
+			if (gitlinks && (gitlinks.get(path) !== record.split(" ", 2)[1] || !record.slice(0, tab).endsWith(" 0"))) {
+				throw new Error("子模块与工作区拓扑不一致");
+			}
+			links.add(fold(path));
+		}
 		if (!scope.intersects(path)) continue;
 		if (!record.startsWith("160000 ")) tracked.add(path);
 		// 被忽略的目录中也可能有强制纳入索引的文件，不能把整棵子树提前剪掉。
 		for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) tracked.add(path.slice(0, i + 1));
 	}
+	if (gitlinks && links.size !== gitlinks.size) throw new Error("子模块与工作区拓扑不一致");
 	const decisions = new Map<string, boolean>();
 	const check = async (names: string[]) => {
 		const ignored = new Set<string>();

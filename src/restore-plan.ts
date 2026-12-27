@@ -111,6 +111,9 @@ export function assertCompatibleManifests(
 		current.roots[0]?.sourceIdentity !== target.roots[0]?.sourceIdentity) {
 		throw new Error("不能跨工作区可见性规则恢复文件快照");
 	}
+	if (current.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY && current.topologyFingerprint !== target.topologyFingerprint) {
+		throw new Error("文件快照不能跨仓库根或子模块边界恢复");
+	}
 	if (current.roots.some((root) => root.state === "broken") || target.roots.some((root) => root.state === "broken")) {
 		const brokenRoots = [...current.roots, ...target.roots]
 			.filter((root, index, all) => root.state === "broken" && all.findIndex((candidate) => candidate.relativeRoot === root.relativeRoot) === index)

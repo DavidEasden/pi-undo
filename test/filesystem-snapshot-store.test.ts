@@ -10,6 +10,7 @@ import { openFileBlob, publishFileStream, publishFrozenBlob } from "../src/file-
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { captureWorkspaceLeaves, FileScope, FilesystemDiscovery } from "../src/filesystem-workspace.ts";
+import { GitFilesDiscovery } from "../src/git-files-workspace.ts";
 import { gitFileVisibility } from "../src/git-file-visibility.ts";
 import { GitRunError, GitRunner } from "../src/git-runner.ts";
 import type { SnapshotManifest } from "../src/model.ts";
@@ -18,7 +19,7 @@ import { createOperationScope, runWithOperationContext } from "../src/operation-
 import { FILE_OPERATIONS, MAX_DEPTH } from "../src/operation-history.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
-import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot } from "../src/snapshot-backend.ts";
+import { bindSnapshotBackend, recordedSnapshotBackend, recordedSnapshotSelection, sessionPrivateRoot } from "../src/snapshot-backend.ts";
 import { isWithin, SnapshotStore } from "../src/snapshot-store.ts";
 import { createGitRepo, createNestedRepo, runGit, writeFile as fixtureFile } from "./fixtures.ts";
 
@@ -464,10 +465,10 @@ describe("文件快照后端", () => {
 		for (const [i, path] of [cwd, join(cwd, "nested"), join(cwd, "nested", "src")].entries()) {
 			expect(await bindSnapshotBackend(privateRoot, path, id(i + 3), [], "auto")).toBe("git");
 		}
-		expect(git.mock.calls.map(([args]) => args)).toEqual(Array(3).fill(["--version"]));
+		expect(git.mock.calls.filter(([args]) => args.includes("--version"))).toHaveLength(3);
 	});
 
-	it("auto 仅为普通 Git 根绑定 files-git，重启、旧历史和未设置时不改选", async () => {
+	it("auto 可为内外仓库绑定 files-git，旧单根会话重启后仍沿用原边界", async () => {
 		const { cwd, privateRoot } = await fixture();
 		await createGitRepo(cwd);
 		const id = (path: string) => ({ path: join(privateRoot, path), headerChecksum: checksum(path) });
@@ -480,11 +481,20 @@ describe("文件快照后端", () => {
 		const git = vi.spyOn(GitRunner.prototype, "run");
 		expect(await bindSnapshotBackend(privateRoot, cwd, id("普通"), [], "auto")).toBe("files-git");
 		expect(git).not.toHaveBeenCalled();
-		expect(await bindSnapshotBackend(privateRoot, cwd, id("外层"), [], "auto")).toBe("git");
-		expect(await bindSnapshotBackend(privateRoot, join(cwd, "nested"), id("内层"), [], "auto")).toBe("git");
+		expect(await recordedSnapshotSelection(privateRoot, id("普通"))).toBe("files-git");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("外层"), [], "auto")).toBe("files-git");
+		expect(await recordedSnapshotSelection(privateRoot, id("外层"))).toBe("files-git-v2");
+		expect(await bindSnapshotBackend(privateRoot, join(cwd, "nested"), id("内层"), [], "auto")).toBe("files-git");
+		const start = { type: "custom", customType: "pi-undo:start", data: { snapshotBackend: "files-git" } };
+		await expect(bindSnapshotBackend(privateRoot, cwd, id("外层"), [start], "auto")).rejects.toThrow("不同格式");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("旧单根"), [start], "auto")).toBe("files-git");
+		expect(await recordedSnapshotSelection(privateRoot, id("旧单根"))).toBe("files-git");
+		const multi = { ...start, data: { ...start.data, snapshotRoots: "files-git-v2" } };
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("重建"), [multi], "files-git")).toBe("files-git");
+		expect(await recordedSnapshotSelection(privateRoot, id("重建"))).toBe("files-git-v2");
 	});
 
-	it.each(["未检出子模块", "旁置工作树", "稀疏检出", "无效仓库"])("auto 为%s保留 Git 后端", async kind => {
+	it.each(["未检出子模块", "旁置工作树", "稀疏检出", "无效仓库"])("auto 核验工作区：%s", async kind => {
 		const { cwd, root, privateRoot } = await fixture();
 		const bind = (path: string) => bindSnapshotBackend(privateRoot, path, { path, headerChecksum: checksum(path) }, [], "auto");
 		if (kind === "无效仓库") await mkdir(join(cwd, ".git"));
@@ -494,9 +504,30 @@ describe("文件快照后端", () => {
 		} else if (kind === "旁置工作树") {
 			const sibling = join(root, "checkout");
 			await runGit(cwd, ["worktree", "add", "--detach", sibling]);
-			expect(await bind(sibling)).toBe("git");
+			expect(await bind(sibling)).toBe("files-git");
 		} else if (kind === "稀疏检出") await fixtureFile(cwd, ".git/info/sparse-checkout", "/*\n");
-		expect(await bind(cwd)).toBe("git");
+		expect(await bind(cwd)).toBe(kind === "稀疏检出" || kind === "无效仓库" ? "git" : "files-git");
+	});
+
+	it("普通父目录内的独立仓库也使用多根；旧选择不能在外层仓库出现或消失时切换规则", async () => {
+		const { cwd, privateRoot } = await fixture();
+		const id = { path: join(privateRoot, "混合"), headerChecksum: checksum("混合") };
+		const inner = await createNestedRepo(cwd, "projects/app");
+		await fixtureFile(cwd, ".gitignore", "projects/\n");
+		await fixtureFile(cwd, "projects/other", "忽略");
+		await fixtureFile(inner.root, "app.txt", "可见");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id, [], "auto")).toBe("files-git");
+		expect(await recordedSnapshotSelection(privateRoot, id)).toBe("files-mix-v2");
+		const mixed = new GitFilesDiscovery(false), git = new GitFilesDiscovery();
+		try {
+			const store = new FilesystemSnapshotStore(privateRoot, mixed);
+			expect(await store.listVisibleLeafPaths(await mixed.discover(cwd))).toEqual([
+				".gitignore", "projects/app/README.md", "projects/app/app.txt",
+			]);
+			await expect(git.discover(cwd)).rejects.toThrow("根绑定");
+			await createGitRepo(cwd);
+			await expect(mixed.discover(cwd)).rejects.toThrow("根绑定");
+		} finally { await Promise.all([mixed.dispose(), git.dispose()]); }
 	});
 
 	it("auto 探测不跟随目录链接，超出目录预算时保留 Git 语义", async () => {
@@ -772,7 +803,48 @@ describe("文件快照后端", () => {
 		expect(await readdir(join(stores, (await readdir(stores))[0]!, "blobs"))).toHaveLength(2);
 	});
 
-	it("files-git 使用真实索引和仓库忽略规则，嵌套根、未检出的子模块及新忽略目标不可接管", async () => {
+	it("多根 files-git 分开核验忽略规则，未检出根、跨库对象引用和拓扑漂移不能接管", async () => {
+		const { cwd, privateRoot } = await fixture();
+		await createGitRepo(cwd);
+		const { root } = await createNestedRepo(cwd, "vendor/lib");
+		await fixtureFile(cwd, ".gitignore", "vendor/\n*.outer\n");
+		await fixtureFile(cwd, "vendor/hidden", "隐藏");
+		await fixtureFile(root, ".gitignore", "*.tmp\n");
+		await fixtureFile(root, "visible.outer", "仅内层可见");
+		await fixtureFile(root, "private.tmp", "私有");
+		await fixtureFile(root, "tracked.tmp", "强制跟踪");
+		await runGit(root, ["add", "-f", "tracked.tmp"]);
+		await runGit(cwd, ["update-index", "--add", "--cacheinfo", "160000", (await runGit(cwd, ["rev-parse", "HEAD"])).trim(), "module"]);
+		const discovery = new GitFilesDiscovery(), store = new FilesystemSnapshotStore(privateRoot, discovery);
+		const engine = new RestoreEngine({ workspaceRoot: cwd, discovery, store });
+		try {
+			const topology = await discovery.discover(cwd);
+			const before = await store.capture(topology);
+			expect(before.roots.map(r => [r.relativeRoot, r.state, r.ignoredPresentPaths])).toEqual([
+				[".", "active", ["vendor/hidden"]], ["module", "uninitialized", []], ["vendor/lib", "active", ["private.tmp"]],
+			]);
+			expect(await store.listVisibleLeafPaths(topology)).toEqual([".gitignore", "README.md", "vendor/lib/.gitignore",
+				"vendor/lib/README.md", "vendor/lib/tracked.tmp", "vendor/lib/visible.outer"]);
+			const id = checksum("仅内层可见");
+			await expect(store.readBlob(before.manifestId, ".", id, "vendor/lib/visible.outer")).rejects.toThrow();
+			await expect(store.readBlob(before.manifestId, ".", id)).rejects.toThrow();
+			for (const path of ["module/file", "vendor/lib/new.tmp", "vendor/lib", "vendor"]) {
+				await expect(store.assertMutablePaths(topology, [{ path, directory: false, removing: false, fileModes: [] }])).rejects.toThrow();
+			}
+			await fixtureFile(root, "visible.outer", "改变");
+			const after = await store.captureBaseline(topology, before);
+			expect(after.roots[0]!.treeId).toBe(before.roots[0]!.treeId);
+			expect(after.manifestId).not.toBe(before.manifestId);
+			const undo = await engine.plan(after, before);
+			expect((await engine.apply(undo, before)).code).toBe("ok");
+			const redo = await engine.plan(before, after);
+			await runGit(cwd, ["update-index", "--force-remove", "module"]);
+			expect((await engine.apply(redo, after)).code).toBe("restore_failed_safe");
+			expect(await readFile(join(root, "visible.outer"), "utf8")).toBe("仅内层可见");
+		} finally { await discovery.dispose(); }
+	});
+
+	it("单根 files-git 使用真实索引和仓库忽略规则，嵌套根、未检出的子模块及新忽略目标不可接管", async () => {
 		const { cwd, root, privateRoot } = await fixture();
 		await createGitRepo(cwd);
 		await createNestedRepo(cwd, "nested");

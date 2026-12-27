@@ -3779,7 +3779,8 @@ export class SnapshotStore {
 		return retry ? withCaptureRetry(publish, { phase: "publish", stats: retry.captureStats }) : publish();
 	}
 
-	protected async publishManifest(topology: RootTopology, roots: SnapshotRoot[], coverage: string,
+	protected async publishManifest(topology: Pick<RootTopology, "workspaceIdentity" | "fingerprint"> & { roots: readonly RootTopologyIdentity[] },
+		roots: SnapshotRoot[], coverage: string,
 		persistObjects?: () => Promise<void>, reuse = true, scope?: readonly string[], retry?: { captureStats?: CaptureStats }): Promise<SnapshotManifest> {
 		const storeDirectory = this.storeDirectory(topology);
 		const scopePaths = scope?.length && coverage !== COMPLETE_COVERAGE ? Object.freeze([...new Set(scope)].sort()) : undefined;
@@ -3955,7 +3956,7 @@ function ownedArtifactExclusions(
 	return new Set(result);
 }
 
-function rootRelativeScope(rootPath: string, scope: readonly string[] | undefined): string[] | undefined {
+export function rootRelativeScope(rootPath: string, scope: readonly string[] | undefined): string[] | undefined {
 	const inclusions = rootScopePathspecs(rootPath, scope);
 	if (inclusions === null) return [];
 	return inclusions.length === 0 ? undefined : inclusions;
@@ -3976,7 +3977,7 @@ function rootScopePathspecs(rootPath: string, scope: readonly string[] | undefin
 	return result.size === 0 ? null : [...result].sort(comparePaths);
 }
 
-function rootExclusions(topology: { roots: readonly RootTopologyIdentity[]; excludedWorktrees?: readonly string[] },
+export function rootExclusions(topology: { roots: readonly RootTopologyIdentity[]; excludedWorktrees?: readonly string[] },
 	root: string, ignoredPaths: readonly string[]): string[] {
 	// 会话目录中的嵌套仓库是独立根，不能只在外层 Git 查询中排除它。
 	if (ignoredPaths.some((path) => isPathAtOrBelow(path, root))) return ["."];
@@ -4023,8 +4024,8 @@ function rootCoverageFromInclusions(inclusions: readonly string[] | null): strin
 	return `paths:${checksum(canonicalJson([...inclusions].sort(comparePaths)))}`;
 }
 
-function snapshotRoot(
-	root: DiscoveryRoot,
+export function snapshotRoot(
+	root: RootTopologyIdentity,
 	capture: {
 		readonly treeId: string | null;
 		readonly coverage: string;

@@ -8,8 +8,8 @@ import { checksum, topologyFingerprint } from "./encoding.ts";
 import { LARGE_BLOB } from "./file-stream.ts";
 import type { DiscoveryRoot } from "./model.ts";
 import { checkOperation, currentOperationContext } from "./operation-context.ts";
-import { relativeSafePath } from "./path-safety.ts";
-import type { RootTopology, WorkspaceDiscovery } from "./root-discovery.ts";
+import { relativeSafePath, sortedStartsWith } from "./path-safety.ts";
+import type { RootDiscoveryReason, RootTopology, WorkspaceDiscovery } from "./root-discovery.ts";
 import { mapConcurrentOrdered, SnapshotStoreError } from "./snapshot-store.ts";
 
 const IO_CONCURRENCY = 8;
@@ -37,7 +37,7 @@ export class FilesystemDiscovery implements WorkspaceDiscovery {
 
 	topology(root: string) { return fileTopology(root, !!this.visibility); }
 
-	async discover(workspaceRoot: string): Promise<RootTopology> {
+	async discover(workspaceRoot: string, _reason?: RootDiscoveryReason): Promise<RootTopology> {
 		checkOperation();
 		const root = await realpath(workspaceRoot);
 		if (!(await lstat(root)).isDirectory()) throw new Error("文件快照根不是目录");
@@ -52,6 +52,19 @@ export class FilesystemDiscovery implements WorkspaceDiscovery {
 		targets?: readonly { path: string; directory: boolean }[]) {
 		const visibility = scope.empty ? undefined : await this.visibility?.(cwd, scope);
 		return scanFileWorkspace(cwd, scope, excluded, proof, ignored, visibility, targets);
+	}
+
+	async scanTopology(topology: RootTopology, paths: readonly string[] | undefined, excluded: ReadonlySet<string>, proof: boolean,
+		ignored: ReadonlySet<string>, targets?: readonly { path: string; directory: boolean }[]) {
+		const cwd = topology.workspaceIdentity;
+		const scan = await this.scan(cwd, new FileScope(cwd, paths), excluded, proof, ignored, targets);
+		return { ...scan, ignoredByRoot: new Map([[".", scan.ignored]]) };
+	}
+
+	async validateTopology(topology: RootTopology, _validated: boolean) {
+		const actual = await this.discover(topology.workspaceIdentity);
+		return actual.workspaceIdentity === topology.workspaceIdentity && actual.fingerprint === topology.fingerprint &&
+			topology.roots[0]?.gitBacked === actual.roots[0]?.gitBacked;
 	}
 
 	async dispose() {}
@@ -197,7 +210,7 @@ async function readInspectedLeaf({ absolute, stat }: { absolute: string; stat: B
 }
 
 interface RuleSet { prefix: string; rules: ReturnType<typeof ignore>; }
-interface Directory { path: string; rules: readonly RuleSet[]; }
+interface Directory { path: string; rules: readonly RuleSet[]; hidden?: boolean; }
 export interface FileCandidate { path: string; symlink: boolean; }
 
 function isIgnored(path: string, directory: boolean, rules: readonly RuleSet[]): boolean {
@@ -213,7 +226,7 @@ function isIgnored(path: string, directory: boolean, rules: readonly RuleSet[]):
 export async function scanFileWorkspace(
 	cwd: string, scope: FileScope, excluded: ReadonlySet<string>, needIgnoredProof: boolean,
 	ignoredPaths: ReadonlySet<string> = new Set(), visibility?: FileVisibility,
-	targets?: readonly { path: string; directory: boolean }[],
+	targets?: readonly { path: string; directory: boolean }[], boundaries?: readonly string[],
 ) {
 	const visible: FileCandidate[] = [];
 	const ignored: string[] = [];
@@ -232,7 +245,8 @@ export async function scanFileWorkspace(
 			const entries = await readdir(absolute, { withFileTypes: true });
 			const prefix = directory.path === "." ? "" : directory.path + "/";
 			let rules = directory.rules;
-			if (visibility && prefix && entries.some(entry => entry.name.toLowerCase() === ".git")) {
+			if ((visibility || boundaries) && prefix && entries.some(entry => entry.name.toLowerCase() === ".git")) {
+				if (boundaries) throw new SnapshotStoreError("capture_failed", "扫描期间出现未登记的 Git 根");
 				// 子仓库和另一个检出目录不受外层仓库的忽略规则管辖。
 				if (needIgnoredProof) ignored.push(directory.path);
 				return [];
@@ -247,14 +261,19 @@ export async function scanFileWorkspace(
 			return entries.flatMap(entry => {
 				if (entry.name.toLowerCase() === ".git") return [];
 				const path = safeFilePath(cwd, prefix + entry.name);
-				return scope.intersects(path) && !ignoredPaths.has(path) ? [{ path, entry, rules }] : [];
+				return scope.intersects(path) && !ignoredPaths.has(path) ? [{ path, entry, rules, inherited: directory.hidden }] : [];
 			});
 		}).catch(scanRace);
 		// 同层目录共用一次忽略查询，不能因为目录多就逐个启动 Git。
 		const hidden = await visibility?.ignored(batches.flatMap(batch => batch.map(({ path, entry }) => entry.isDirectory() ? path + "/" : path)));
-		for (const batch of batches) for (const { path, entry, rules } of batch) {
+		for (const batch of batches) for (const { path, entry, rules, inherited } of batch) {
 			const dir = entry.isDirectory();
-			if (hidden ? hidden.has(dir ? path + "/" : path) : isIgnored(path, dir, rules)) {
+			if (hidden ? hidden.has(dir ? path + "/" : path) : inherited || isIgnored(path, dir, rules)) {
+				// 被忽略的目录深处可能另有独立仓库。沿祖先拆开证明，不能把子根也标为忽略。
+				if (dir && boundaries && sortedStartsWith(boundaries, path + "/")) {
+					next.push({ path, rules, hidden: true });
+					continue;
+				}
 				// 只记录边界，不接管任一侧排除的子树。
 				if (needIgnoredProof && !excluded.has(path)) ignored.push(path);
 			} else if (dir) {

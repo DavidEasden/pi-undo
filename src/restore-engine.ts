@@ -1513,7 +1513,8 @@ export class RestoreEngine {
 			const rootScope = rootRelativeScopePaths(root.relativeRoot, scopePaths);
 			if (rootScope !== undefined && rootScope.length === 0) continue;
 			const entries = await this.store.listTree(manifest.manifestId, root.relativeRoot, rootScope);
-			if (entries.length > 0) {
+			// 文件快照即使根内没有可见文件，也保留真实检出目录，不把最后一个文件删除解释为删除仓库。
+			if (entries.length > 0 || (root.ignorePolicy === FILES_IGNORE_POLICY && root.state === "active")) {
 				for (const boundaryPath of rootBoundaryDirectories(root.relativeRoot)) {
 					if (!result.has(boundaryPath)) {
 						result.set(boundaryPath, {

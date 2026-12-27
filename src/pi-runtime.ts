@@ -11,10 +11,12 @@ import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
 import { FilesystemDiscovery } from "./filesystem-workspace.ts";
+import { GitFilesDiscovery } from "./git-files-workspace.ts";
 import { gitFileVisibility } from "./git-file-visibility.ts";
 import { externalDirectory, HomeWorkspace } from "./external-directory.ts";
 import type { NativeChangeSet } from "./native-directory-scan.ts";
-import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot, sessionlessPrivateRoot } from "./snapshot-backend.ts";
+import { bindSnapshotSelection, multiRoot, recordedSnapshotBackend, recordedSnapshotSelection,
+	sessionPrivateRoot, sessionlessPrivateRoot, snapshotProfile } from "./snapshot-backend.ts";
 import { changesNeedFullCapture, prepareSettlementScope, reviewScope } from "./settlement-scope.ts";
 import { assertStoreReady, logicalPath } from "./platform-fs.ts";
 import { writeJsonAtomic } from "./atomic-fs.ts";
@@ -117,7 +119,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		return current !== null && sameIdentity(current, sessionIdentity);
 	};
 	await assertStoreReady(privateRoot);
-	const profile = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries(), undefined, home, () => {
+	const selection = await bindSnapshotSelection(privateRoot, context.cwd, sessionIdentity, session.getEntries(), undefined, home, () => {
 		context.ui.notify("pi-undo：本会话自动使用 files。只读取工作区内的 .gitignore，全局忽略规则和 .git/info/exclude 不生效。", "warning");
 	});
 	const recoveryDeadline = options.recoverForeignSessions ? options.lockDeadline?.() ?? Date.now() + COMMAND_LOCK_WAIT_MS : undefined;
@@ -143,10 +145,12 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		if (files.length === changes.files.length && directories.length === changes.directories.length) return changes;
 		return { ...changes, files, directories };
 	};
+	const profile = snapshotProfile(selection);
 	const backend = profile === "git" ? "git" : "files";
-	const discovery = backend === "files" ? new FilesystemDiscovery(profile === "files-git" ? gitFileVisibility : undefined)
+	const discovery = multiRoot(selection) ? new GitFilesDiscovery(selection === "files-git-v2")
+		: backend === "files" ? new FilesystemDiscovery(profile === "files-git" ? gitFileVisibility : undefined)
 		: new RootDiscovery(undefined, undefined, !!home);
-	const repositories = discovery instanceof RootDiscovery ? discovery : undefined;
+	const repositories = discovery instanceof RootDiscovery ? discovery : discovery instanceof GitFilesDiscovery ? discovery.repositories : undefined;
 	const emptyTopology = discovery instanceof FilesystemDiscovery ? discovery.topology(ownership.workspace) : emptyScopeTopology(ownership.workspace);
 	const initialTopology = home || options.deferRootDiscovery ? emptyTopology : await discovery.discover(context.cwd);
 	if (initialTopology.workspaceIdentity !== ownership.workspace) {
@@ -421,8 +425,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		...recoveryDependencies,
 		...(options.recoverForeignSessions === true ? {
 			recoverForeignTransaction: async (pending) => {
-				const owner = await recordedSnapshotBackend(privateRoot, pending.descriptor.sessionIdentity) ?? "git";
-				if (owner !== profile) return {
+				const owner = await recordedSnapshotSelection(privateRoot, pending.descriptor.sessionIdentity) ?? "git";
+				if (owner !== selection) return {
 					kind: "locked" as const, operations: 0, reason: "foreign_snapshot_backend_mismatch", opId: pending.descriptor.opId,
 				};
 				return recoverForeignJournal(pending, recoveryDependencies, journal, (path) => recoveryBackups.push(path), store.exactFileModes);
@@ -933,7 +937,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (sessionless) await sessionless.flush();
 			if (customType === "pi-undo:start" || customType === "pi-undo:barrier") await progress?.clear().catch(() => {});
 			const id = await appendControlEntry(pi, session, customType,
-				backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: profile } : data);
+				backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: profile,
+					...(multiRoot(selection) && { snapshotRoots: selection }) } : data);
 			if (sessionless) await sessionless.flush();
 			// 只在检查点已发布后保存旁置证据；私有缓存缺失时不得凭目录名称推断来源。
 			if (id && customType === "pi-undo:checkpoint" && isRecord(data) && typeof data.checkpointId === "string") {
@@ -995,7 +1000,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			});
 		},
 		persistMaterializedAfter: (checkpoint, manifest) => afterIndex.save(checkpoint, manifest),
-		changeCursor: () => repositories?.changeCursor(),
+		changeCursor: () => backend === "git" ? repositories?.changeCursor() : undefined,
 		probeChanges: async (cursor) => filterIgnoredChanges(await repositories?.changesSince(context.cwd, cursor)),
 		keepAlive: () => repositories?.keepAlive(),
 		captureSafety: async (referenceManifestId, targetManifestId, scopePaths) => {

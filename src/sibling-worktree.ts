@@ -21,7 +21,7 @@ interface SourceWrite {
 	readonly scriptBase: boolean;
 }
 const sameId = (a: ImageId | null, b: ImageId | null) => a?.blob === b?.blob && a?.mode === b?.mode;
-const imageId = (image: FileImage, length: number): ImageId => ({
+export const gitImageId = (image: FileImage, length: number): ImageId => ({
 	mode: image.mode, blob: createHash(length === 64 ? "sha256" : "sha1").update("blob " + image.bytes.length + "\0").update(image.bytes).digest("hex"),
 });
 
@@ -164,7 +164,7 @@ export class SiblingWrites {
 		return this.publishing = this.publishing.then(async () => {
 			if (this.invalid) return;
 			const previous = this.files.get(path), size = this.binding.mainHead.length;
-			const left = before && imageId(before, size), right = imageId(after, size);
+			const left = before && gitImageId(before, size), right = gitImageId(after, size);
 			if ((!previous && this.files.size >= MAX_MANUAL_PATHS) || (previous &&
 				(previous.stamp !== beforeStamp || !sameId(previous.after, left)))) { this.invalid = true; return; }
 			const output = this.dirty.get(path);
