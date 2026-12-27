@@ -5,11 +5,11 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum, coversPaths, ignoredPresentClosure, topologyFingerprint } from "./encoding.ts";
 import type { HomeWorkspace } from "./external-directory.ts";
-import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, captureWorkspaceLeaves, readWorkspaceLeaf, safeFilePath, scanFileWorkspace } from "./filesystem-workspace.ts";
+import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, captureWorkspaceLeaves, fileTopology, readWorkspaceLeaf, safeFilePath, scanFileWorkspace } from "./filesystem-workspace.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import { IDLE_MIN_BYTES } from "./native-object-dedup.ts";
 import { NativeSmallObjectPublisher } from "./native-small-objects.ts";
-import { allCompleted, checkOperation, currentOperationContext, type OperationContext } from "./operation-context.ts";
+import { allCompleted, checkOperation, currentOperationContext, withCaptureRetry, type OperationContext } from "./operation-context.ts";
 import { assertNoSymlinkEscape, sortedPathOverlaps } from "./path-safety.ts";
 import { filePermissions } from "./platform-fs.ts";
 import type { RootTopology } from "./root-discovery.ts";
@@ -43,6 +43,16 @@ function objectReadConcurrency(sizes: ReadonlyMap<string, number>): number {
 	if (sizes.size < SMALL_OBJECT_READ_IO) return FILE_IO;
 	for (const size of sizes.values()) if (size > SMALL_OBJECT_READ_BYTES) return FILE_IO;
 	return SMALL_OBJECT_READ_IO;
+}
+
+function uniqueBlobs(leaves: readonly FileLeaf[], scope?: FileScope): Map<string, number> {
+	const sizes = new Map<string, number>();
+	for (const leaf of leaves) {
+		if (scope && !scope.includes(leaf.relativePath)) continue;
+		if (sizes.has(leaf.blobId) && sizes.get(leaf.blobId) !== leaf.size) fail("重复对象大小不一致");
+		sizes.set(leaf.blobId, leaf.size);
+	}
+	return sizes;
 }
 
 function fileRoot(manifest: SnapshotManifest): SnapshotRoot & { treeId: string } {
@@ -112,6 +122,16 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	constructor(private readonly privateRoot: string, private readonly workspace: FilesystemDiscovery, sessionsRoot?: string,
 		ignoredPaths?: readonly string[], home?: HomeWorkspace) {
 		super({ storeRoot: join(privateRoot, "files-v1"), discovery: workspace, sessionsRoot, ignoredPaths, home });
+	}
+
+	protected override createObservationStore(directory: string): FilesystemSnapshotStore {
+		return new FilesystemSnapshotStore(directory, this.workspace, undefined, this.ignoredPaths, this.home);
+	}
+
+	private async fileObservation(id: ManifestId) {
+		const store = await this.observationFor(id);
+		if (store && !(store instanceof FilesystemSnapshotStore)) fail("临时库不是文件快照后端");
+		return store;
 	}
 
 	private ignoredDirectorySet(cwd: string): ReadonlySet<string> {
@@ -286,11 +306,46 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 		});
 	}
 
+	/** 读取已冻结的临时树，绝不按轮末现场重建旧版本，也不把未观察的路径推断成删除。 */
+	override async persistObservation(snapshot: SnapshotManifest, scope: string[],
+		options: Parameters<SnapshotStore["persistObservation"]>[2] = {}) {
+		const scratch = await this.fileObservation(snapshot.manifestId);
+		if (!scratch) return snapshot;
+		const paths = captureExclusions(snapshot.workspaceIdentity, scope);
+		this.assertOutsideIgnoredPaths(paths);
+		return withCaptureRetry(async () => {
+			const { manifest, root, directory: from, leaves } = await scratch.tree(snapshot.manifestId);
+			const topology = fileTopology(manifest.workspaceIdentity);
+			if (manifest.workspaceIdentity !== snapshot.workspaceIdentity || topology.fingerprint !== manifest.topologyFingerprint ||
+				(paths.length && !coversPaths(manifest, paths)) || paths.some(p => sortedPathOverlaps(root.ignoredPresentPaths, p))) {
+				throw new Error("发布路径超出文件临时快照的可见范围");
+			}
+			const selected = new Set(paths);
+			const projected = leaves.filter(leaf => {
+				if (selected.has(leaf.relativePath)) return true;
+				if (sortedPathOverlaps(paths, leaf.relativePath)) throw new Error("发布路径与文件临时快照的目录边界冲突");
+				return false;
+			});
+			const proof = { ...root, coverage: captureCoverage(manifest.workspaceIdentity, paths), ignoredPresentPaths: [] };
+			return this.withCaptureStoreLock(manifest.workspaceIdentity, async () => {
+				const directory = await this.directory(manifest, true);
+				const writer = this.blobWriter(join(directory, "blobs"));
+				const objects = uniqueBlobs(projected);
+				await mapConcurrentOrdered([...objects], objectReadConcurrency(objects), async ([blobId, size]) => {
+					await writer.add(blobId, await readObject(join(from, "blobs", blobId), blobId, size));
+				});
+				return this.publishLeaves(topology, proof, directory, projected, writer, paths);
+			});
+		}, { phase: "publish", stats: options.captureStats });
+	}
+
 	override async patchFileImages(topology: RootTopology, baseline: SnapshotManifest,
 		images: ReadonlyMap<string, SnapshotImage>, mode?: "receipts"): Promise<SnapshotManifest> {
 		if (images.size === 0) return baseline;
 		if (this.ignoredPaths.length) this.assertOutsideIgnoredPaths([...images.keys()]);
 		SnapshotStore.validateManifest(this, baseline);
+		const scratch = await this.fileObservation(baseline.manifestId);
+		if (scratch) return scratch.patchFileImages(topology, baseline, images, mode);
 		if (!coversPaths(baseline, images.keys()) || baseline.workspaceIdentity !== topology.workspaceIdentity ||
 			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据超出快照范围");
 		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
@@ -313,17 +368,25 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				result.set(path, { relativePath: path, kind: "file", mode: image.mode, size: image.bytes.length, blobId });
 			}
 			const sorted = validateLeaves([...result.values()].sort((a, b) => a.relativePath < b.relativePath ? -1 : 1), topology.workspaceIdentity);
-			const tree = Buffer.from(canonicalJson(sorted)), treeId = checksum(tree);
-			const trees = join(directory, "trees");
 			const proof = paths ? { ...root, coverage: captureCoverage(topology.workspaceIdentity, paths), ignoredPresentPaths: [] } : root;
-			const projected = { ...proof, ignoreClosure: ignoredPresentClosure(proof), treeId, objectClosure: treeId };
-			return this.publishManifest(topology, [projected], proof.coverage, async () => {
-				await allCompleted([writer.flush().then(() => fsyncDirectory(blobs)), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
-				for (const leaf of sorted) if (leaf.size >= IDLE_MIN_BYTES) {
-					this.dedup.remember(join(basename(directory), "blobs"), leaf.blobId);
-				}
-			}, true, paths ?? baseline.scopePaths);
+			return this.publishLeaves(topology, proof, directory, sorted, writer, paths ?? baseline.scopePaths);
 		});
+	}
+
+	private publishLeaves(topology: RootTopology, proof: SnapshotRoot, directory: string, leaves: FileLeaf[],
+		writer: { flush(): Promise<void> }, scope?: readonly string[]) {
+		const tree = Buffer.from(canonicalJson(leaves)), treeId = checksum(tree);
+		if (tree.length > MAX_FILE_BYTES) fail("文件树超过读取上限");
+		const trees = join(directory, "trees"), blobs = join(directory, "blobs");
+		const projected = { ...proof, ignoreClosure: ignoredPresentClosure(proof), treeId, objectClosure: treeId };
+		// 仅有硬链接等不可认领的变化时，手动复核仍需区分写前与写后两个空范围。
+		const reuse = scope?.length !== 0;
+		return this.publishManifest(topology, [projected], proof.coverage, async () => {
+			await allCompleted([writer.flush().then(() => fsyncDirectory(blobs)), publishObject(trees, treeId, tree).then(() => fsyncDirectory(trees))]);
+			for (const leaf of leaves) if (leaf.size >= IDLE_MIN_BYTES) {
+				this.dedup.remember(join(basename(directory), "blobs"), leaf.blobId);
+			}
+		}, reuse, scope);
 	}
 
 	/** 文件后端不承诺增量变更游标；不能把局部路径当作完整快照。 */
@@ -394,7 +457,8 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 	private async tree(id: ManifestId) {
 		const manifest = await this.loadManifest(id, { immutable: true });
 		const root = fileRoot(manifest);
-		const directory = await this.directory(manifest, false);
+		const owner = await this.fileObservation(id) ?? this;
+		const directory = await owner.directory(manifest, false);
 		const bytes = await readObject(join(directory, "trees", root.treeId), root.treeId);
 		const leaves = validateLeaves(JSON.parse(bytes.toString("utf8")), manifest.workspaceIdentity);
 		return { manifest, root, directory, leaves };
@@ -427,12 +491,7 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 
 	override async assertComplete(id: ManifestId, scopePaths?: readonly string[]): Promise<void> {
 		const { manifest, directory, leaves } = await this.tree(id);
-		const selection = new FileScope(manifest.workspaceIdentity, scopePaths);
-		const selected = new Map<string, number>();
-		for (const leaf of leaves) if (selection.includes(leaf.relativePath)) {
-			if (selected.has(leaf.blobId) && selected.get(leaf.blobId) !== leaf.size) fail("重复对象大小不一致");
-			selected.set(leaf.blobId, leaf.size);
-		}
+		const selected = uniqueBlobs(leaves, new FileScope(manifest.workspaceIdentity, scopePaths));
 		await mapConcurrentOrdered([...selected], objectReadConcurrency(selected), async ([id, size]) => { await readObject(join(directory, "blobs", id), id, size); });
 	}
 

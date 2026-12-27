@@ -396,7 +396,7 @@ export class SnapshotStore {
 	protected readonly dedup: NativeObjectDedup;
 	private readonly blobCacheMaxBytes: number;
 	private readonly manifestLocations = new Map<ManifestId, string>();
-	private observation?: Promise<SnapshotStore>;
+	private observation?: Promise<{ store: SnapshotStore; directory: string }>;
 	private readonly validatedManifestDigests = new Map<ManifestId, ValidatedManifestDigest>();
 	private readonly recentManifestIds = new Map<string, ManifestId>();
 	private readonly validatedManifests = new WeakSet<SnapshotManifest>();
@@ -564,19 +564,30 @@ export class SnapshotStore {
 		}
 	}
 
+	protected createObservationStore(directory: string): SnapshotStore {
+		return new SnapshotStore({
+			storeRoot: directory, discovery: this.discovery, git: this.git, compactMinLooseObjects: 0,
+			ignoredPaths: this.ignoredPaths, home: this.home,
+		});
+	}
+
+	protected async observationFor(id: ManifestId): Promise<SnapshotStore | undefined> {
+		const scratch = (await this.observation)?.store;
+		return scratch?.manifestLocations.has(id) ? scratch : undefined;
+	}
+
 	/** 同轮的局部、扩展和完整观察共用临时库，不让候选文件或中间版本进入正式历史。 */
 	async observe(topology: RootTopology, scope: readonly string[] | undefined, options: CaptureOptions, baseline?: SnapshotManifest) {
 		this.home?.assertScope(scope);
 		const pending = this.observation ??= (async () => {
 			const base = await realpath(tmpdir());
-			const dir = await mkdtemp(join(isWithin(topology.workspaceIdentity, base) ? this.storeRoot : base, "pi-undo-observe-"));
-			return new SnapshotStore({
-				storeRoot: dir, discovery: this.discovery, git: this.git, compactMinLooseObjects: 0,
-				ignoredPaths: this.ignoredPaths, home: this.home,
-			});
+			const internal = isWithin(topology.workspaceIdentity, base);
+			if (internal) await this.assertPrivateStore(topology.workspaceIdentity);
+			const directory = await mkdtemp(join(internal ? this.storeRoot : base, "pi-undo-observe-"));
+			return { store: this.createObservationStore(directory), directory };
 		})();
 		// 创建失败不能把拒绝的 Promise 留给整轮。已建库的读取失败则必须保留先前的写前凭据。
-		const scratch = await pending.catch(error => {
+		const { store: scratch } = await pending.catch(error => {
 			if (this.observation === pending) this.observation = undefined;
 			throw error;
 		});
@@ -586,22 +597,22 @@ export class SnapshotStore {
 	}
 
 	async isObservation(id: ManifestId) {
-		return (await this.observation)?.manifestLocations.has(id) === true;
+		return (await this.observationFor(id)) !== undefined;
 	}
 
 	async discardObservations() {
 		const pending = this.observation;
 		this.observation = undefined;
 		const scratch = await pending;
-		if (scratch && !operationHasUnconfirmedExit()) await rm(scratch.storeRoot, { recursive: true, force: true });
+		if (scratch && !operationHasUnconfirmedExit()) await rm(scratch.directory, { recursive: true, force: true });
 	}
 
 	/** 只发布真正归属本轮或仍在等待确认的文件。绝不从结算时的工作区重建旧版本。 */
 	async persistObservation(snapshot: SnapshotManifest, scope: string[], options: {
 		base?: SnapshotManifest; reuse?: ManifestId; allowDeferred?: boolean; captureStats?: CaptureStats;
 	} = {}) {
-		const scratch = await this.observation;
-		if (!scratch?.manifestLocations.has(snapshot.manifestId)) return snapshot;
+		const scratch = await this.observationFor(snapshot.manifestId);
+		if (!scratch) return snapshot;
 		const source = await scratch.loadManifest(snapshot.manifestId, { immutable: true });
 		const paths = captureExclusions(source.workspaceIdentity, scope);
 		// 未观察的路径不能当成已证明不存在，否则撤销可能误删原文件。
@@ -707,9 +718,9 @@ export class SnapshotStore {
 		if (images.size === 0) return baseline;
 		if (this.ignoredPaths.length) this.assertOutsideIgnoredPaths([...images.keys()]);
 		SnapshotStore.validateManifest(this, baseline);
-		const scratch = await this.observation;
+		const scratch = await this.observationFor(baseline.manifestId);
 		// 扩展范围时，首个版本的 blob 已在同一临时库中；合成树仍须核验所有引用。
-		if (scratch?.manifestLocations.has(baseline.manifestId)) return scratch.patchFileImages(topology, baseline, images, mode);
+		if (scratch) return scratch.patchFileImages(topology, baseline, images, mode);
 		if (!coversPaths(baseline, images.keys()) || baseline.workspaceIdentity !== topology.workspaceIdentity ||
 			baseline.topologyFingerprint !== topology.fingerprint) throw new Error("写入凭据超出快照范围");
 		return this.withCaptureStoreLock(topology.workspaceIdentity, async () => {
@@ -3665,8 +3676,8 @@ export class SnapshotStore {
 		// 摘要仅查找近期候选。仍须重读磁盘、比较完整路径并完成这次捕获的对象持久化。
 		const key = checksum(canonicalJson({ workspace: topology.workspaceIdentity, topology: topology.fingerprint, coverage, recorded: !!scopePaths,
 			roots: roots.map(({ ignoredPresentPaths: _, ...metadata }) => metadata) }));
-		const previous = reuse ? this.recentManifestIds.get(key) : undefined;
-		if (previous) {
+		const previous = this.recentManifestIds.get(key);
+		if (reuse && previous) {
 			const disk = await this.loadManifest(previous, { immutable: true });
 			if (sameWorkspaceSnapshot(disk, { ...disk, roots, coverage, workspaceIdentity: topology.workspaceIdentity,
 				topologyFingerprint: topology.fingerprint })) {
@@ -3686,7 +3697,12 @@ export class SnapshotStore {
 			roots,
 			createdAt: new Date(this.clock()).toISOString(),
 		};
-		const manifestId = checksum(canonicalJson(content)) as ManifestId;
+		let manifestId = checksum(canonicalJson(content)) as ManifestId;
+		// 禁止复用的相邻边界可能在同一毫秒发布，尤其是两侧都投影成空树时。
+		if (!reuse && manifestId === previous) {
+			content.createdAt = new Date(Date.parse(content.createdAt) + 1).toISOString();
+			manifestId = checksum(canonicalJson(content)) as ManifestId;
+		}
 		const manifest: SnapshotManifest = { ...content, manifestId };
 		assertManifest(manifest);
 
@@ -3729,7 +3745,7 @@ export class SnapshotStore {
 
 	private async findManifestPath(id: ManifestId): Promise<string> {
 		assertManifestId(id);
-		const known = this.manifestLocations.get(id) ?? (await this.observation)?.manifestLocations.get(id);
+		const known = this.manifestLocations.get(id) ?? (await this.observation)?.store.manifestLocations.get(id);
 		if (known !== undefined) {
 			return known;
 		}

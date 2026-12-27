@@ -1,9 +1,10 @@
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, opendir, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { externalDirectory, type HomeWorkspace } from "./external-directory.ts";
+import { GitRunError, GitRunner } from "./git-runner.ts";
 import type { SessionFileIdentity } from "./model.ts";
 import { assertNoSymlinkEscape } from "./path-safety.ts";
 import type { SessionEntry } from "./session-state.ts";
@@ -12,8 +13,49 @@ import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 export type SnapshotBackend = "git" | "files";
 
 function parse(value: unknown): SnapshotBackend {
-	if (value !== "files" && value !== "git") throw new Error("未知快照后端，仅支持 git 或 files");
+	if (value !== "files" && value !== "git") throw new Error("未知快照后端，历史格式仅支持 git 或 files，新会话也可指定 auto");
 	return value;
+}
+
+/** 只在新会话显式选择 auto 时探测；遇到不确定的边界或大型目录，保留 Git 的仓库语义。 */
+async function needsGit(root: string, rootOnly: boolean): Promise<boolean> {
+	for (let path = root; ; path = dirname(path)) {
+		try {
+			await lstat(join(path, ".git"));
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true;
+		}
+		if (dirname(path) === path) break;
+	}
+	if (rootOnly) return false;
+	// 不跟随链接，不因忽略规则跳过嵌套仓库；限制首次绑定在共享盘上的扫描量。
+	const directories = [root];
+	let entries = 0;
+	for (const path of directories) {
+		if (await realpath(path) !== path) return true;
+		for await (const entry of await opendir(path)) {
+			if (++entries > 8192 || entry.name.toLowerCase() === ".git") return true;
+			if (!entry.isDirectory()) continue;
+			if (directories.length >= 256) return true;
+			directories.push(join(path, entry.name));
+		}
+	}
+	return false;
+}
+
+async function autoBackend(root: string, rootOnly: boolean): Promise<SnapshotBackend> {
+	if (!await needsGit(root, rootOnly).catch(() => true)) return "files";
+	try {
+		const result = await new GitRunner().run(["--version"], { timeoutMs: 5000 });
+		if (result.code !== 0 || result.killed) throw new Error("Git 探测未完成，无法选择快照后端");
+		return "git";
+	} catch (error) {
+		// 只有可执行文件缺失才允许退回；权限、超时和仓库损坏都不是无 Git 的证明。
+		if (error instanceof GitRunError && error.code === "git_spawn_failed" &&
+			(error.cause as NodeJS.ErrnoException)?.code === "ENOENT") return "files";
+		throw error;
+	}
 }
 
 function markerName(identity: SessionFileIdentity): string {
@@ -78,8 +120,8 @@ export async function sessionPrivateRoot(sessionFile: string | undefined, sessio
 /** 会话固定一种格式。标记与首个 start 分别防止并发选择和重启时把旧历史猜成另一种格式。 */
 export async function bindSnapshotBackend(privateRoot: string, workspace: string, identity: SessionFileIdentity,
 	entries: readonly Pick<SessionEntry, "type" | "customType" | "data">[], requested = process.env.PI_UNDO_SNAPSHOT_BACKEND,
-	home?: HomeWorkspace): Promise<SnapshotBackend> {
-	const explicit = requested === undefined ? undefined : parse(requested);
+	home?: HomeWorkspace, onAutoFiles?: () => void): Promise<SnapshotBackend> {
+	const explicit = requested === undefined || requested === "auto" ? undefined : parse(requested);
 	const base = await prospectiveCanonicalPath(privateRoot);
 	const root = await realpath(workspace);
 	if (isWithin(root, base) && !home?.allows(root, base)) throw new Error("私有 store 不能位于 workspace 内");
@@ -97,12 +139,14 @@ export async function bindSnapshotBackend(privateRoot: string, workspace: string
 	if (kinds.size === 0 && hasHistory) kinds.add("git");
 	if (explicit !== undefined) kinds.add(explicit);
 	if (kinds.size > 1) throw new Error("当前会话已有不同格式的撤销历史；请用原后端恢复，或新建会话使用另一后端");
-	const backend = kinds.values().next().value ?? "git";
+	const auto = kinds.size === 0 && requested === "auto";
+	const backend = kinds.values().next().value ?? (auto ? await autoBackend(root, !!home) : "git");
 	if (recorded === undefined) {
 		// 原子硬链接只允许一个选择获胜；不能覆盖另一进程刚刚建立的历史格式。
 		await writeContentAddressed(join(base, markerName(identity)), Buffer.from(backend), 0o600);
 		await fsyncDirectory(base);
 		await fsyncDirectory(dirname(base));
 	}
+	if (auto && backend === "files") onAutoFiles?.();
 	return backend;
 }

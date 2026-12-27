@@ -175,7 +175,11 @@ describe.each(["files", "git"])("显式开启 Bash 手动复核 / %s", (backend)
 		try {
 			await writeFile(join(t.workspace, "X"), "原值"); await link(join(t.workspace, "X"), join(t.workspace, "Y"));
 			let h = await t.open(); await write(h, "旧文件", "保留");
-			await shell(h, "printf 修改 > X"); h = await t.reopen(h);
+			await shell(h, "printf 修改 > X");
+			const cp = h.runtime().controller.listCheckpoints().at(-1)!;
+			expect(cp.review).toEqual([]);
+			expect(cp.beforeManifestId).not.toBe(cp.afterManifestId);
+			h = await t.reopen(h);
 			const p = await preview(h); expect(p.files).toEqual([]);
 			await h.session.prompt(`/undo ${p.id} all`); expect(h.runtime().controller.history().undoCount).toBe(2);
 			await h.session.prompt(`/undo ${p.id} none`); expect(h.runtime().controller.history().undoCount).toBe(1);

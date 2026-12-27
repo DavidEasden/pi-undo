@@ -6,12 +6,13 @@ import { createBashToolDefinition, SessionManager } from "@earendil-works/pi-cod
 import { afterEach, expect, it, vi } from "vitest";
 
 import { assertManifest, canonicalJson, checksum } from "../src/encoding.ts";
+import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { assertCompatibleManifests } from "../src/restore-plan.ts";
 import { moveTargets } from "../src/bash-outputs.ts";
 import { toolPolicy } from "../src/tool-policy.ts";
 import { closeHarness, createFreshHarness, createHarness, readValue, setUpRun, type SdkHarness } from "./pi-sdk.fixture.ts";
 
-afterEach(() => { vi.unstubAllEnvs(); });
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 const tools = ["write", "edit", "bash"];
 const invoke = (tool: string, input: Parameters<typeof fauxToolCall>[1]) =>
 	fauxAssistantMessage(fauxToolCall(tool, input), { stopReason: "toolUse" });
@@ -76,8 +77,8 @@ it.for(["git", "files"])("%s 连续扩展写入范围，保留首个版本；重
 	}
 });
 
-it("Git 只发布整轮净变更，不保留改回原样的文件和扩展范围时的中间版本", async () => {
-	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+it.for(["git", "files"])("%s 只发布整轮净变更，不保留改回原样的文件和扩展范围时的中间版本", async backend => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
 	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
 	const asset = join(temp.workspace, "资源.txt");
 	const original = "首行原文\n" + randomBytes(1024 * 1024).toString("base64");
@@ -101,12 +102,12 @@ it("Git 只发布整轮净变更，不保留改回原样的文件和扩展范围
 		expect(await readValue(temp.workspace)).toBe("最终");
 		expect(await readFile(asset, "utf8")).toBe(original);
 		// 连未被最终清单引用的中间对象也不应进入正式库。
-		expect(await storedBytes(temp.sessionDir, "git")).toBeLessThan(256 * 1024);
+		expect(await storedBytes(temp.sessionDir, backend)).toBeLessThan(256 * 1024);
 	} finally { await closeHarness(h, temp.sessionDir); }
 });
 
-it("Git 同内容写入和失败的编辑只保存空范围，不备份候选文件", async () => {
-	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+it.for(["git", "files"])("%s 同内容写入和失败的编辑只保存空范围，不备份候选文件", async backend => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
 	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
 	try {
 		await writeFile(join(temp.workspace, "资源.txt"), randomBytes(1024 * 1024).toString("base64"));
@@ -122,7 +123,7 @@ it("Git 同内容写入和失败的编辑只保存空范围，不备份候选文
 			expect(after.manifestId).toBe(before.manifestId);
 		}
 		expect(h.runtime().controller.listCheckpoints()).toHaveLength(2);
-		expect(await storedBytes(temp.sessionDir, "git")).toBeLessThan(256 * 1024);
+		expect(await storedBytes(temp.sessionDir, backend)).toBeLessThan(256 * 1024);
 	} finally { await closeHarness(h, temp.sessionDir); }
 });
 
@@ -166,21 +167,17 @@ it.for(["git", "files"])("%s 只采集可核验 Bash 目标，删除可恢复；
 		await h.session.prompt("修改后执行未知命令");
 		const second = await snapshot(h);
 		expect(second.cp.changedPaths).toEqual(["value.txt"]);
-		if (backend === "git") {
-			expect(second.before.scopePaths).toEqual(second.cp.changedPaths);
-			expect(second.after.scopePaths).toEqual(second.cp.changedPaths);
-			expect(await storedBytes(temp.sessionDir, backend)).toBeLessThan(1024 * 1024);
-		} else {
-			expect(second.before.coverage).toBe("complete");
-			expect(await storedBytes(temp.sessionDir, backend)).toBeGreaterThan(2 * 1024 * 1024);
-		}
+		expect(second.before.scopePaths).toEqual(second.cp.changedPaths);
+		expect(second.after.scopePaths).toEqual(second.cp.changedPaths);
+		expect(await storedBytes(temp.sessionDir, backend)).toBeLessThan(1024 * 1024);
 		await h.session.prompt("/undo");
 		expect(await readValue(temp.workspace)).toBe("before\n");
 	} finally { await closeHarness(h, temp.sessionDir); }
 });
 
-it.for(["0", "1"])("Git 完整观察后按归属保留压缩文件，重启可撤销重做；强制完整捕获=%s", async (full) => {
-	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
+it.each(["git", "files"].flatMap(backend => ["0", "1"].map(full => ({ backend, full }))))(
+	"$backend 完整观察后按归属保留压缩文件，重启可撤销重做；强制完整捕获=$full", async ({ backend, full }) => {
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
 	vi.stubEnv("PI_UNDO_FULL_CAPTURE", full);
 	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
 	let next: SdkHarness | undefined;
@@ -196,7 +193,7 @@ it.for(["0", "1"])("Git 完整观察后按归属保留压缩文件，重启可�
 		await h.session.prompt("运行脚本，再替换压缩文件");
 		const { cp, before, after } = await snapshot(h);
 		expect(cp.changedPaths).toEqual(["修改.ZIP"]);
-		const size = await storedBytes(temp.sessionDir, "git");
+		const size = await storedBytes(temp.sessionDir, backend);
 		if (full === "1") {
 			expect(before.coverage).toBe("complete");
 			expect(size).toBeGreaterThan(asset.length);
@@ -213,7 +210,7 @@ it.for(["0", "1"])("Git 完整观察后按归属保留压缩文件，重启可�
 		await next.session.prompt("/redo");
 		expect(await readFile(target, "utf8")).toBe("新版本");
 		expect((await readFile(other)).equals(asset)).toBe(true);
-		if (full === "0") expect(await storedBytes(temp.sessionDir, "git")).toBeLessThan(1024 * 1024);
+		if (full === "0") expect(await storedBytes(temp.sessionDir, backend)).toBeLessThan(1024 * 1024);
 	} finally {
 		if (next) await closeHarness(next, temp.sessionDir);
 		await closeHarness(h, temp.sessionDir);
@@ -258,17 +255,21 @@ it("未接管的 Shell、拼接命令和动态重命名不能仅凭原始参数�
 	}
 });
 
-it("硬链接、忽略规则和强制完整捕获不使用局部快照；切回默认后旧历史可撤回", async () => {
+it("硬链接和忽略规则先完整观察再按范围发布；强制完整捕获的旧历史仍可撤回", async () => {
+	const observe = vi.spyOn(FilesystemSnapshotStore.prototype, "observe");
 	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "files");
 	const { temp, harness: h } = await createFreshHarness(undefined, { tools });
 	try {
 		await link(join(temp.workspace, "value.txt"), join(temp.workspace, "alias"));
 		h.faux.setResponses([invoke("bash", { command: "printf x > alias" }), fauxAssistantMessage("完成")]);
 		await h.session.prompt("写硬链接");
-		expect((await snapshot(h)).before.coverage).toBe("complete");
+		expect(observe.mock.calls[0]?.slice(1, 2)).toEqual([undefined]);
+		expect((await snapshot(h)).cp.changedPaths).toEqual([]);
+		observe.mockClear();
 		setUpRun(h.faux, ".gitignore", "*.log", "完成");
 		await h.session.prompt("改忽略规则");
-		expect((await snapshot(h)).before.coverage).toBe("complete");
+		expect(observe.mock.calls[0]?.slice(1, 2)).toEqual([undefined]);
+		expect((await snapshot(h)).before.scopePaths).toEqual([".gitignore"]);
 		vi.stubEnv("PI_UNDO_FULL_CAPTURE", "1");
 		setUpRun(h.faux, "small", "旧", "完成");
 		await h.session.prompt("完整捕获");

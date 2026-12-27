@@ -116,7 +116,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		return current !== null && sameIdentity(current, sessionIdentity);
 	};
 	await assertStoreReady(privateRoot);
-	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries(), undefined, home);
+	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries(), undefined, home, () => {
+		context.ui.notify("pi-undo：本会话自动使用 files。只读取工作区内的 .gitignore，全局忽略规则和 .git/info/exclude 不生效。", "warning");
+	});
 	const recoveryDeadline = options.recoverForeignSessions ? options.lockDeadline?.() ?? Date.now() + COMMAND_LOCK_WAIT_MS : undefined;
 	const configuredRegistry = options.workspaceRegistryDir ?? join(agentDir, "pi-undo-workspaces-v1");
 	// 外置旧库的归属标记和文件版本仍绑定原登记目录，不能用新目录替换。
@@ -195,13 +197,13 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		}
 		return topology;
 	};
-	const useFileScope = () => backend === "git" && proofEnabled && (!!home || process.env.PI_UNDO_FULL_CAPTURE !== "1");
+	const useFileScope = () => proofEnabled && (!!home || process.env.PI_UNDO_FULL_CAPTURE !== "1");
 	const temporary = (topology: RootTopology) => useFileScope() &&
 		topology.roots.every(root => root.state !== "broken");
 	const discoverCapture = async (scopePaths: readonly string[] | undefined, observing: boolean) => {
 		await ownership.checkIdentity();
 		const actual = await discovery.discover(context.cwd);
-		const topology = rememberTopology(useFileScope() && (observing || scopePaths?.length)
+		const topology = rememberTopology(backend === "git" && useFileScope() && (observing || scopePaths?.length)
 			? await discovery.mainWorktreeTopology(actual, scopePaths) : actual);
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
@@ -272,7 +274,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		const scope = onWorkspaceObserved ? undefined : baseline.scopePaths;
 		home?.assertScope(scope);
 		// 结算即使复用了旧的恢复基线，也不能绕开本轮临时库直接写入正式历史。
-		if (useFileScope()) topology = await discovery.mainWorktreeTopology(topology, scope);
+		if (backend === "git" && useFileScope()) topology = await discovery.mainWorktreeTopology(topology, scope);
 		rememberTopology(topology);
 		const captureOptions = {
 			onWorkspaceObserved, captureStats, topologyAlreadyValidated: true, recordScope: true,

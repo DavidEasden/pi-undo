@@ -75,6 +75,33 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 		expect(await readGitMetadata(inner.root)).toEqual(innerGit);
 	});
 
+	it.each([false, true])("auto 在空 PATH 下只为仓库探测一次，重启仍可撤销重做；有仓库标记=%s", async marker => {
+		const { workspace, agentDir, sessionDir, root } = await createTempRoot();
+		if (marker) await mkdir(join(workspace, ".git"));
+		await writeFile(workspace, "value.txt", "before\n");
+		const bin = join(root, "empty-bin");
+		await mkdir(bin);
+		vi.stubEnv("PATH", bin);
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "auto");
+		const git = vi.spyOn(GitRunner.prototype, "run");
+		let h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.create(workspace, sessionDir) });
+		try {
+			expect(h.notices.some(n => n.type === "warning" && n.text.includes(".git/info/exclude"))).toBe(true);
+			setUpRun(h.faux, "value.txt", "after\n", "完成");
+			await h.session.prompt("修改文件");
+			await h.session.prompt("/diff");
+			expect(h.notices.some(n => n.text.includes("value.txt") && n.text.includes("+1 -1"))).toBe(true);
+			const file = h.session.sessionFile!;
+			await closeHarness(h, sessionDir);
+			h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.open(file) });
+			await h.session.prompt("/undo");
+			expect(await readValue(workspace)).toBe("before\n");
+			await h.session.prompt("/redo");
+			expect(await readValue(workspace)).toBe("after\n");
+			expect(git.mock.calls.map(([args]) => args)).toEqual(marker ? [["--version"]] : []);
+		} finally { await closeHarness(h, sessionDir); }
+	});
+
 	it("新文件会话不会隐藏或用错误格式重放 Git 会话的未完成事务", async () => {
 		const temp = await createTempRoot();
 		const { workspace, agentDir, sessionDir } = temp;

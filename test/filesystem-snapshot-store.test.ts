@@ -7,12 +7,12 @@ import * as atomic from "../src/atomic-fs.ts";
 import { checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { captureWorkspaceLeaves, FilesystemDiscovery } from "../src/filesystem-workspace.ts";
-import { GitRunner } from "../src/git-runner.ts";
+import { GitRunError, GitRunner } from "../src/git-runner.ts";
 import { NativeSmallObjectPublisher } from "../src/native-small-objects.ts";
 import { createOperationScope, runWithOperationContext } from "../src/operation-context.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
-import { bindSnapshotBackend, sessionPrivateRoot } from "../src/snapshot-backend.ts";
+import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot } from "../src/snapshot-backend.ts";
 import { isWithin, SnapshotStore } from "../src/snapshot-store.ts";
 import { createNestedRepo, writeFile as fixtureFile } from "./fixtures.ts";
 
@@ -442,6 +442,93 @@ describe("文件快照后端", () => {
 		await expect(store.readBlob(m.manifestId, ".", blobId, "a")).rejects.toThrow();
 		await writeFile(join(directory, "trees", m.roots[0]!.treeId!), "[]");
 		await expect(store.listTree(m.manifestId, ".")).rejects.toThrow();
+	});
+
+	it("auto 普通目录不启动 Git，只有新会话才会探测根、父目录及嵌套仓库标记", async () => {
+		const { cwd, privateRoot } = await fixture();
+		const git = vi.spyOn(GitRunner.prototype, "run");
+		const id = (n: number) => ({ path: join(privateRoot, String(n)), headerChecksum: checksum(String(n)) });
+		expect(await bindSnapshotBackend(privateRoot, cwd, id(1), [], "auto")).toBe("files");
+		expect(await recordedSnapshotBackend(privateRoot, id(1))).toBe("files");
+		await fixtureFile(cwd, "nested/.git", "gitdir: missing");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id(1), [], "auto")).toBe("files");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id(2), [{ type: "custom", customType: "pi-undo:start" }], "auto")).toBe("git");
+		expect(git).not.toHaveBeenCalled();
+		await mkdir(join(cwd, "nested", "src"));
+		for (const [i, path] of [cwd, join(cwd, "nested"), join(cwd, "nested", "src")].entries()) {
+			expect(await bindSnapshotBackend(privateRoot, path, id(i + 3), [], "auto")).toBe("git");
+		}
+		expect(git.mock.calls.map(([args]) => args)).toEqual(Array(3).fill(["--version"]));
+	});
+
+	it("auto 探测不跟随目录链接，超出目录预算时保留 Git 语义", async () => {
+		const { root, cwd, privateRoot } = await fixture();
+		const id = { path: join(privateRoot, "小目录"), headerChecksum: checksum("会话") };
+		const git = vi.spyOn(GitRunner.prototype, "run");
+		const other = join(root, "外部");
+		await mkdir(join(other, ".git"), { recursive: true });
+		await symlink(other, join(cwd, "链接"), process.platform === "win32" ? "junction" : "dir");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id, [], "auto")).toBe("files");
+		expect(git).not.toHaveBeenCalled();
+		await Promise.all(Array.from({ length: 256 }, (_, i) => mkdir(join(cwd, String(i)))));
+		expect(await bindSnapshotBackend(privateRoot, cwd, { ...id, path: join(privateRoot, "大目录") }, [], "auto")).toBe("git");
+		expect(git).toHaveBeenCalledTimes(1);
+	});
+
+	it("auto 不把权限错误当作 Git 缺失，不绑定失败的探测，也不改写旧 Git 历史", async () => {
+		const { cwd, privateRoot } = await fixture();
+		await mkdir(join(cwd, ".git"));
+		const id = { path: join(privateRoot, "session"), headerChecksum: checksum("会话") };
+		const error = new GitRunError("git_spawn_failed", "拒绝访问", undefined, { cause: { code: "EACCES" } });
+		const git = vi.spyOn(GitRunner.prototype, "run").mockRejectedValue(error);
+		await expect(bindSnapshotBackend(privateRoot, cwd, id, [], "auto")).rejects.toBe(error);
+		expect(await recordedSnapshotBackend(privateRoot, id)).toBeUndefined();
+		expect(await bindSnapshotBackend(privateRoot, cwd, id, [], "git")).toBe("git");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id, [], "auto")).toBe("git");
+		expect(git).toHaveBeenCalledTimes(1);
+	});
+
+	it("同一毫秒内发布的两次不同观察收窄到空范围后仍有独立的复核边界", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			const { cwd, store, topology } = await fixture();
+			try {
+				const before = await store.observe(topology, ["a"], {});
+				await fixtureFile(cwd, "a", "未认领");
+				const after = await store.observe(topology, ["a"], {});
+				const left = await store.persistObservation(before, []);
+				const right = await store.persistObservation(after, [], { base: left });
+				expect(left.manifestId).not.toBe(right.manifestId);
+				expect(await store.listTree(right.manifestId, ".")).toEqual([]);
+			} finally { await store.discardObservations(); }
+		} finally { vi.useRealTimers(); }
+	});
+
+	it("临时观察只发布冻结版本；拒绝范围外、忽略边界和损坏对象，回收临时库后正式版本仍可读", async () => {
+		const { root, cwd, store, topology, privateRoot } = await fixture();
+		const temp = join(root, "临时");
+		await mkdir(temp);
+		for (const key of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(key, temp);
+		await fixtureFile(cwd, ".gitignore", "secret/\n");
+		await fixtureFile(cwd, "secret/x", "忽略");
+		await fixtureFile(cwd, "a", "原文");
+		await fixtureFile(cwd, "b", "候选");
+		const m = await store.observe(topology, ["a", "b", "secret/x"], {});
+		let kept;
+		try {
+			await fixtureFile(cwd, "a", "后续现场");
+			await expect(store.persistObservation(m, ["c"])).rejects.toThrow("可见范围");
+			await expect(store.persistObservation(m, ["secret/x"])).rejects.toThrow("可见范围");
+			const candidate = (await readdir(temp, { recursive: true })).find(p => basename(p) === checksum("候选"));
+			await writeFile(join(temp, candidate!), "损坏");
+			await expect(store.persistObservation(m, ["b"])).rejects.toThrow("摘要不匹配");
+			kept = await store.persistObservation(m, ["a"]);
+		} finally { await store.discardObservations(); }
+		expect((await readdir(temp)).filter(name => name.startsWith("pi-undo-observe-"))).toEqual([]);
+		const reopened = new FilesystemSnapshotStore(privateRoot, new FilesystemDiscovery());
+		await expect(reopened.loadManifest(m.manifestId)).rejects.toMatchObject({ code: "manifest_not_found" });
+		expect((await reopened.loadManifest(kept.manifestId)).scopePaths).toEqual(["a"]);
+		expect(Buffer.from(await reopened.readBlob(kept.manifestId, ".", checksum("原文"), "a")).toString()).toBe("原文");
 	});
 
 	it("Git 与文件清单不串库，旧会话不能通过环境变量改写历史格式", async () => {
