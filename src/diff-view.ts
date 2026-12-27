@@ -2,7 +2,7 @@ import { isUtf8 } from "node:buffer";
 
 import { compareDiffText } from "./diff-text.ts";
 import { LARGE_BLOB } from "./file-stream.ts";
-import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest } from "./model.ts";
+import type { ManifestId, RestorePath, SnapshotManifest } from "./model.ts";
 import { SnapshotStore, type SnapshotBlobRequest } from "./snapshot-store.ts";
 
 /** /diff 只从快照读取，不接触工作区文件。 */
@@ -48,10 +48,9 @@ interface ChangedFile {
 export async function prepareCheckpointDiff(source: DiffSource, request: CheckpointDiffRequest) {
 	const paths = new Set(request.changedPaths);
 	const [before, after] = await Promise.all([request.beforeManifestId, request.afterManifestId].map(async (id) => {
-		const migrated = paths.size > 0 && source instanceof SnapshotStore && await source.prepareHistoryRead(id);
+		if (paths.size > 0 && source instanceof SnapshotStore) await source.prepareHistoryRead(id);
 		const manifest = await source.loadManifest(id);
 		return { leaves: await readLeafEntries(source, manifest, paths),
-			files: migrated || manifest.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY,
 			deferred: source instanceof SnapshotStore && source.isDeferred(manifest) };
 	}));
 	const files: ChangedFile[] = [];
@@ -65,7 +64,7 @@ export async function prepareCheckpointDiff(source: DiffSource, request: Checkpo
 
 	const loadBatch = async (batch: readonly ChangedFile[], includeBody: boolean): Promise<FileDiff[]> => {
 		// 达到流式阈值的单文件已独占一批；任一端超限都不把另一端误算成整份新增或删除。
-		if ((before.files || after.files) && batch.length === 1) {
+		if (batch.length === 1) {
 			const { path, status, before: a, after: b } = batch[0]!;
 			if (Math.max(a?.entry.size ?? 0, b?.entry.size ?? 0) >= LARGE_BLOB) {
 				return [{ path, status, kind: "large", additions: 0, deletions: 0, diff: "" }];

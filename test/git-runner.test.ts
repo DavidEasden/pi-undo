@@ -1,4 +1,4 @@
-import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
@@ -127,6 +127,22 @@ describe("GitRunner", () => {
 			result: { killed: true, stdoutBytes: expect.any(Uint8Array) },
 		});
 	});
+	it("有界落盘不保留 stdout，超长输出和写入失败均不能当作成功", async () => {
+		const fake = await fakeGit("printf '\\000\\377'");
+		const path = join(fake.root, "blob");
+		const output = await open(path, "wx");
+		const runner = new GitRunner(), options = { env: fake.env, stdoutFile: output, stdoutLimit: 2 };
+		try {
+			const result = await runner.run([], options);
+			expect(result.stdoutBytes).toHaveLength(0);
+			expect(result.stdout).toBe("");
+			expect(await readFile(path)).toEqual(Buffer.of(0, 255));
+			await expect(runner.run([], { ...options, stdoutLimit: 1 })).rejects.toMatchObject({ code: "git_output_limit" });
+			expect((await output.stat()).size).toBeLessThanOrEqual(3);
+		} finally { await output.close(); }
+		await expect(runner.run([], options)).rejects.toMatchObject({ code: "git_failed" });
+	});
+
 	it("超时终止进程并返回 killed", async () => {
 		const fake = await fakeGit("exec sleep 5");
 		const result = await new GitRunner().run([], { env: fake.env, timeoutMs: 20 });

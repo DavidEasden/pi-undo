@@ -156,8 +156,13 @@ export async function admitManualFiles(store: SnapshotStore, ownership: Workspac
 		const leaf = entries.get(path);
 		if (!leaf) return "absent";
 		if (leaf.entry.kind !== "file" || !leaf.entry.blobId) throw new WriteConflict([path]);
-		return snapshot.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY ? leaf.entry.blobId
-			: checksum(await store.readBlob(snapshot.manifestId, leaf.rootPath, leaf.entry.blobId, leaf.entry.relativePath));
+		if (snapshot.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY) return leaf.entry.blobId;
+		// 使用已核验的快照内容摘要，不从现场重读已删除或已被覆盖的文件。
+		const blob = await store.streamBlob(snapshot.manifestId, leaf.rootPath, leaf.entry);
+		if (blob) {
+			try { return blob.content; } finally { await blob.close(); }
+		}
+		return checksum(await store.readBlob(snapshot.manifestId, leaf.rootPath, leaf.entry.blobId, leaf.entry.relativePath));
 	};
 	const versions: PathVersion[] = [];
 	for (const f of files) {

@@ -5,6 +5,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { checksum } from "../src/encoding.ts";
+import { fileChunks, streamDigest } from "../src/file-stream.ts";
 import { FILE_OPERATIONS } from "../src/operation-history.ts";
 import { GitRunner } from "../src/git-runner.ts";
 import { JournalStore } from "../src/journal.ts";
@@ -156,13 +157,22 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 		} finally { await closeHarness(h, sessionDir); }
 	});
 
-	it("files-git 在流式阈值删除文件，重启后核验、恢复和重做不使用私有 Git 库", async () => {
+	it.each([
+		{ backend: "files-git", mib: 32, native: true }, { backend: "git", mib: 257, native: true },
+		{ backend: "git", mib: 32, native: false },
+	])("$backend 删除 $mib MiB 文件，重启后恢复和重做，原生助手=$native", async ({ backend, mib, native }) => {
 		const { workspace, agentDir, sessionDir } = await createTempRoot();
 		await createGitRepo(workspace);
-		const path = join(workspace, "data.bin"), size = 32 * 1024 ** 2;
+		const path = join(workspace, "data.bin"), size = mib * 1024 ** 2;
+		const digest = async () => {
+			const handle = await open(path, "r");
+			try { return await streamDigest(fileChunks(handle, size)); } finally { await handle.close(); }
+		};
 		const file = await open(path, "wx");
 		try { await file.write(Buffer.of(123), 0, 1, size - 1); } finally { await file.close(); }
-		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "files-git");
+		const original = await digest();
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+		if (!native) vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1");
 		const git = vi.spyOn(GitRunner.prototype, "run");
 		const options = { workspace, agentDir, tools: ["bash"] };
 		let h = await createHarness({ ...options, sessionManager: SessionManager.create(workspace, sessionDir) });
@@ -178,12 +188,11 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 			expect(h.notices.at(-1)?.text).toContain("data.bin (≥32 MiB)");
 			await h.session.prompt("/undo");
 			expect((await lstat(path)).size).toBe(size);
-			const restored = await open(path, "r");
-			try { expect((await restored.read(Buffer.alloc(1), 0, 1, size - 1)).buffer[0]).toBe(123); }
-			finally { await restored.close(); }
+			expect(await digest()).toBe(original);
 			await h.session.prompt("/redo");
 			await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
-			expect(git.mock.calls.every(([args]) => args.includes("ls-files") || args.includes("check-ignore"))).toBe(true);
+			if (backend === "files-git") expect(git.mock.calls.every(([args]) => args.includes("ls-files") || args.includes("check-ignore"))).toBe(true);
+			if (!native) expect(git.mock.calls.some(([args, opts]) => args.includes("cat-file") && opts?.stdoutFile && opts.stdoutLimit === size)).toBe(true);
 		} finally { await closeHarness(h, sessionDir); }
 	}, 120_000);
 

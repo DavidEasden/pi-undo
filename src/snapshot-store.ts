@@ -492,6 +492,12 @@ export class SnapshotStore {
 			(store.readBlobOperation === SnapshotStore.prototype.readBlobOperation || !store.usesGitObjects);
 	}
 
+	private stageGitBlob(git: string, id: string, size: number) {
+		return stagedBlob(git, id, size, async stdoutFile => {
+			await this.runGit(["cat-file", "blob", id], { env: privateObjectEnvironment(git), stdoutFile, stdoutLimit: size });
+		});
+	}
+
 	async streamBlob(id: ManifestId, rootPath: string, entry: RestorePath) {
 		if (!SnapshotStore.streamCandidate(this, entry.size) || entry.kind !== "file" || !entry.blobId) return;
 		const path = await this.findManifestPath(id);
@@ -508,17 +514,15 @@ export class SnapshotStore {
 			}
 			const copy = await history.stream(member).catch(legacyFallback);
 			if (copy) return copy;
-			const source = await stagedBlob(git, entry.blobId, entry.size);
-			if (source) {
-				try { await history.saveStream(member, source).catch(legacyFallback); }
-				catch (error) { await source.close(); throw error; }
-			}
+			const source = await this.stageGitBlob(git, entry.blobId, entry.size);
+			try { await history.saveStream(member, source).catch(legacyFallback); }
+			catch (error) { await source.close(); throw error; }
 			return source;
 		}
 		const items = await this.versionEntries(git, root, [relativeSafePath("/", entry.relativePath)]);
 		if (!items.some((v) => v.relativePath === entry.relativePath && v.objectId === entry.blobId && v.size === entry.size &&
 			v.mode === entry.mode)) throw new SnapshotStoreError("object_missing", "大文件不属于指定清单路径");
-		return stagedBlob(git, entry.blobId, entry.size);
+		return this.stageGitBlob(git, entry.blobId, entry.size);
 	}
 
 	static async readBlobs(
@@ -3598,8 +3602,9 @@ export class SnapshotStore {
 		const remaining: CapturedTreeEntry[] = [];
 		for (const entry of entries) {
 			if (entry.size >= LARGE_BLOB && entry.mode !== 0o120000) {
-				const blob = await stagedBlob(gitDirectory, entry.objectId, entry.size);
-				if (blob) { await blob.close(); continue; }
+				const blob = await this.stageGitBlob(gitDirectory, entry.objectId, entry.size);
+				await blob.close();
+				continue;
 			}
 			remaining.push(entry);
 		}

@@ -4,7 +4,8 @@ import { lstat, mkdtemp, open, realpath, rename, rm, unlink, type FileHandle } f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { loosePath, MiB, OID, packBase, packIndex, type Source } from "./git-object-analysis.ts";
+import { fileChunks } from "./file-stream.ts";
+import { loosePath, OID, packBase, packIndex, type Source } from "./git-object-analysis.ts";
 import { GitRunError, runSupervisedProcess } from "./git-runner.ts";
 import { probeNativeCapability } from "./native-capabilities.ts";
 import { nativeExecutable } from "./native-restore.ts";
@@ -134,37 +135,31 @@ async function locate(objects: string, id: string) {
 	}
 }
 
-/** 只把已验证的匿名临时文件交给逐项 WAL；不把整个 blob 发回 Node 的 stdout。 */
-export async function stagedBlob(git: string, id: string, size: number) {
-	if (!OID.test(id) || size >= 2 ** 32 || process.env.PI_UNDO_DISABLE_NATIVE === "1" || !nativeExecutable()) return;
-	const objects = join(await realpath(git), "objects");
-	await checkDirectory(objects);
-	const location = await locate(objects, id);
-	if (!location) return;
+/** 助手只处理支持的布局。没有助手或布局不支持时让 Git 写入有界临时文件；校验失败绝不降级。 */
+export async function stagedBlob(git: string, id: string, size: number, extract: (file: FileHandle) => Promise<void>) {
+	if ((!OID.test(id) && !/^[a-f0-9]{64}$/.test(id)) || !Number.isSafeInteger(size) || size < 0) throw new Error("Git 流式对象参数无效");
 	const work = await mkdtemp(join(tmpdir(), "pi-undo-blob-"));
 	let handle: FileHandle | undefined;
 	try {
-		const helper = await gitHelper(work);
-		if (!helper || (location.offset !== undefined && !await supportsMany(helper, work))) return;
-		const result = await native(helper, work, location.mode, location.path, id,
-			...(location.offset === undefined ? [] : [String(location.offset)]));
-		if (result !== location.expected) throw new Error("Git 流式恢复摘要不匹配");
+		const helper = OID.test(id) && size < 2 ** 32 ? await gitHelper(work) : undefined;
+		const objects = join(await realpath(git), "objects");
+		await checkDirectory(objects);
+		const location = helper ? await locate(objects, id) : undefined;
 		const path = join(work, "blob");
-		handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-		await unlink(path);
-		if ((await handle.stat()).size !== size) throw new Error("Git 流式恢复长度不匹配");
-		const reader = handle;
-		async function* chunks() {
-			const buf = Buffer.allocUnsafe(MiB);
-			for (let pos = 0; pos < size;) {
-				checkOperation();
-				const { bytesRead } = await reader.read(buf, 0, Math.min(buf.length, size - pos), pos);
-				if (!bytesRead) throw new Error("Git 临时文件不完整");
-				pos += bytesRead;
-				yield buf.subarray(0, bytesRead);
-			}
+		if (helper && location && (location.offset === undefined || await supportsMany(helper, work))) {
+			const result = await native(helper, work, location.mode, location.path, id,
+				...(location.offset === undefined ? [] : [String(location.offset)]));
+			if (result !== location.expected) throw new Error("Git 流式恢复摘要不匹配");
+			handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+			await unlink(path);
+		} else {
+			handle = await open(path, "wx+", 0o600);
+			await unlink(path);
+			await extract(handle);
 		}
-		const oid = createHash("sha1").update("blob " + size + "\0"), content = createHash("sha256");
+		const reader = handle;
+		const chunks = () => fileChunks(reader, size);
+		const oid = createHash(id.length === 40 ? "sha1" : "sha256").update("blob " + size + "\0"), content = createHash("sha256");
 		for await (const chunk of chunks()) { oid.update(chunk); content.update(chunk); }
 		if (oid.digest("hex") !== id) throw new Error("Git 流式恢复对象 ID 不匹配");
 		return { content: content.digest("hex"), chunks, close: () => reader.close() };

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import type { FileHandle } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 
 import { logicalPath } from "./platform-fs.ts";
@@ -33,6 +34,8 @@ export interface GitRunOptions {
 	readonly timeoutMs?: number;
 	readonly stderrLimit?: number;
 	readonly stdoutLimit?: number;
+	/** 按背压写入调用方的私有临时句柄；仍受 stdoutLimit 限制，不在结果中保留正文。 */
+	readonly stdoutFile?: FileHandle;
 }
 
 export interface GitRunResult {
@@ -171,7 +174,8 @@ export class GitRunner {
 			let terminationFinalized = false;
 			let terminationFailed = false;
 
-			child.stdout?.on("data", (chunk: Buffer | string) => {
+			let writing = false, writeError: Error | undefined;
+			if (!options.stdoutFile) child.stdout?.on("data", (chunk: Buffer | string) => {
 				const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 				const remaining = stdoutLimit - stdoutBytes;
 				if (bytes.length > remaining) {
@@ -202,12 +206,13 @@ export class GitRunner {
 			}
 
 			const finishTermination = (stopped: boolean): void => {
+				if (writing) child.stdout?.destroy();
 				terminationFailed = !stopped;
 				terminationFinalized = true;
 				finish();
 			};
 
-			const terminate = (reason: "timeout" | "abort" | "output_limit"): void => {
+			const terminate = (reason: "timeout" | "abort" | "output_limit" | "write_error"): void => {
 				if (settled || killed) {
 					return;
 				}
@@ -240,9 +245,7 @@ export class GitRunner {
 			};
 
 			const finish = (): void => {
-				if (settled) {
-					return;
-				}
+				if (settled || writing) return;
 				// 被终止时先等终止确认；确认进程组已退出后即便 close 一直不到达也必须结束，
 				// 避免强杀后无限等待 close。
 				if (killed && !terminationFinalized) {
@@ -272,6 +275,10 @@ export class GitRunner {
 					reject(new GitRunError("git_output_limit", `Git stdout 超过 ${stdoutLimit} 字节上限`, result));
 					return;
 				}
+				if (writeError && !timedOut && !aborted) {
+					reject(new GitRunError("git_failed", writeError.message, result, { cause: writeError }));
+					return;
+				}
 				if (!killed && exit.code !== 0) {
 					reject(new GitRunError(
 						"git_failed",
@@ -286,6 +293,29 @@ export class GitRunner {
 				}
 				resolve(result);
 			};
+
+			const output = options.stdoutFile;
+			if (output && child.stdout) {
+				const pipe = child.stdout;
+				writing = true;
+				void (async () => {
+					try {
+						for await (const chunk of pipe) {
+							if (killed) break;
+							if (chunk.length > stdoutLimit - stdoutBytes) {
+								outputLimitExceeded = true;
+								terminate("output_limit");
+								break;
+							}
+							await output.writeFile(chunk);
+							stdoutBytes += chunk.length;
+						}
+					} catch (error) {
+						writeError = error instanceof Error ? error : new Error(String(error));
+						terminate("write_error");
+					} finally { writing = false; finish(); }
+				})();
+			}
 
 			child.once("error", (error) => {
 				if (settled) {
