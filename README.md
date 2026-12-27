@@ -33,7 +33,7 @@ To try a workspace without Git, start a new session with the filesystem backend:
 PI_UNDO_SNAPSHOT_BACKEND=files pi
 ```
 
-For automatic selection, start a new session with `PI_UNDO_SNAPSHOT_BACKEND=auto pi`. Small plain directories use `files` without launching Git. Repository markers or an inconclusive scan favor Git; if the executable is missing, `auto` uses `files` and warns about ignore rules. Leaving the variable unset keeps the Git default.
+For automatic selection, start a new session with `PI_UNDO_SNAPSHOT_BACKEND=auto pi`. Small plain directories use `files` without launching Git. A verified single-worktree repository at its root uses `files-git`. Nested repositories, submodules, linked worktrees and inconclusive scans keep the Git backend. If the executable is missing, `auto` uses `files` and warns about ignore rules. Leaving the variable unset keeps the Git default.
 
 For a single Git worktree, start a new session at its root with `PI_UNDO_SNAPSHOT_BACKEND=files-git pi`. Git identifies tracked and ignored paths; pi-undo stores history in files, without a private Git repository. Nested repositories and submodules stay outside the snapshot. Use the default Git backend for multi-root restores.
 
@@ -63,6 +63,7 @@ Input sent during an operation is queued and submitted in order only after full 
 - **On-demand snapshots:** for verified local `write`/`edit` targets and simple default Bash commands such as `rm file` or `mv old new`, both backends capture the affected paths instead of backing up unrelated files. A later tool can expand the scope. In ordinary projects, unknown commands, custom tools, changes to ignore rules or uncertain targets require full observation. A path alone is not proof of authorship.
 - **Temporary observations:** by default, both backends keep only net changes attributed to the round or awaiting review. Both stores deduplicate file contents.
 - **File history:** both stores can save a baseline and reversible edits for eligible files, including text changes, binary blocks, permission changes, creates, deletes, moves and renames. Replay chains are limited to eight steps. It checks file fingerprints when replaying changes and never reruns a shell command. Large rewrites and unsupported files keep independent versions. `/tree` backs up only the paths in the checkpoints it crosses.
+- **File history compression:** `files` and `files-git` sample new objects of 64 KiB or more and compress them in blocks only when this saves space. Existing raw objects remain readable. Older versions cannot read compressed objects.
 - **Large files (`files` and `files-git`):** snapshots and restores stream regular files of 32 MiB or more, including files larger than 256 MiB. `/diff` shows their change status instead of loading the contents.
 - **Large file deletions (Git backend):** for regular files of 32 MiB or more, checkpoint verification and restore use a verified temporary file, even without the native helper. Allow free space for staging. `/diff` reports status only for files at or above this size.
 - **New large files (Git backend):** for a single verified creation of at least 32 MiB, pi-undo can defer saving the contents until the first undo. It verifies and backs up the file before removing it. If the file has changed or disappeared, undo stops; the creation record alone cannot recover it.

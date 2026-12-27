@@ -196,16 +196,26 @@ export class FileVersions {
 			versions.set(write.path, { path: write.path, before, after });
 			return after;
 		}, { bind: w => stampKey(w.stamp) });
-		for (const write of writes) {
-			const edge = versions.get(write.path)!;
-			if (!write.before || write.before.mode !== write.after.mode || write.before.bytes.length > FRAGMENT_BYTES ||
-				write.after.bytes.length > FRAGMENT_BYTES) continue;
-			if (write.before.bytes.includes(10) || write.after.bytes.includes(10)) {
-				await this.lines.track(edge.before, edge.after, write.before.bytes, write.after.bytes);
-			}
-			if (Math.max(write.before.bytes.length, write.after.bytes.length) > 1) {
-				await this.points.track(edge.before, edge.after, write.before.bytes, write.after.bytes);
-			}
+		// 只并行写互不相交的片段旁表。大小写别名、版本回折等共用端点的批次仍按原顺序继承身份。
+		const endpoints = new Set<string>();
+		for (const edge of versions.values()) { endpoints.add(edge.before); endpoints.add(edge.after); }
+		const independent = endpoints.size === 2 * writes.length;
+		const directories = independent && writes.length > 1 ? new Set<string>() : undefined;
+		try {
+			await mapConcurrentOrdered(writes, independent ? SHARD_CONCURRENCY : 1, async write => {
+				const edge = versions.get(write.path)!;
+				if (!write.before || write.before.mode !== write.after.mode || write.before.bytes.length > FRAGMENT_BYTES ||
+					write.after.bytes.length > FRAGMENT_BYTES) return;
+				if (write.before.bytes.includes(10) || write.after.bytes.includes(10)) {
+					await this.lines.track(edge.before, edge.after, write.before.bytes, write.after.bytes, directories);
+				}
+				if (Math.max(write.before.bytes.length, write.after.bytes.length) > 1) {
+					await this.points.track(edge.before, edge.after, write.before.bytes, write.after.bytes, directories);
+				}
+			});
+		} finally {
+			// 只合并同一目录的名字同步；所有文件仍在发布前单独刷盘，失败也等待在途任务退出。
+			if (directories) for (const directory of directories) await fsyncDirectory(directory);
 		}
 		return versions;
 	}

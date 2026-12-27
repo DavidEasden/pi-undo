@@ -6,7 +6,10 @@ import { canonicalJson, checksum } from "./encoding.ts";
 import { externalDirectory, type HomeWorkspace } from "./external-directory.ts";
 import { GitRunError, GitRunner } from "./git-runner.ts";
 import type { SessionFileIdentity } from "./model.ts";
+import { rethrowOperationFailure } from "./operation-context.ts";
 import { assertNoSymlinkEscape } from "./path-safety.ts";
+import { logicalPath } from "./platform-fs.ts";
+import { cleanGitEnvironment } from "./root-discovery.ts";
 import type { SessionEntry } from "./session-state.ts";
 import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 
@@ -19,45 +22,75 @@ function parse(value: unknown): SnapshotProfile {
 	return value;
 }
 
-/** 只在新会话显式选择 auto 时探测；遇到不确定的边界或大型目录，保留 Git 的仓库语义。 */
-async function needsGit(root: string, rootOnly: boolean): Promise<boolean> {
+/** 仅为新会话探测。普通目录不启动 Git，仓库边界不确定时保留原多根语义。 */
+async function candidateBackend(root: string, rootOnly: boolean): Promise<SnapshotProfile> {
+	let repository = false;
 	for (let path = root; ; path = dirname(path)) {
 		try {
-			await lstat(join(path, ".git"));
-			return true;
+			const marker = await lstat(join(path, ".git"));
+			if (path !== root || rootOnly || !marker.isDirectory()) return "git";
+			repository = true;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true;
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
 		if (dirname(path) === path) break;
 	}
-	if (rootOnly) return false;
+	if (rootOnly) return "files";
 	// 不跟随链接，不因忽略规则跳过嵌套仓库；限制首次绑定在共享盘上的扫描量。
 	const directories = [root];
 	let entries = 0;
 	for (const path of directories) {
-		if (await realpath(path) !== path) return true;
+		if (await realpath(path) !== path) return "git";
 		for await (const entry of await opendir(path)) {
-			if (++entries > 8192 || entry.name.toLowerCase() === ".git") return true;
+			if (++entries > 8192) return "git";
+			if (entry.name.toLowerCase() === ".git") {
+				if (repository && path === root && entry.name === ".git" && entry.isDirectory()) continue;
+				return "git";
+			}
+			if (repository && path === root && entry.name.toLowerCase() === ".gitmodules") return "git";
 			if (!entry.isDirectory()) continue;
-			if (directories.length >= 256) return true;
+			if (directories.length >= 256) return "git";
 			directories.push(join(path, entry.name));
 		}
 	}
-	return false;
+	return repository ? "files-git" : "files";
 }
 
-async function autoBackend(root: string, rootOnly: boolean): Promise<SnapshotBackend> {
-	if (!await needsGit(root, rootOnly).catch(() => true)) return "files";
+/** .git 是目录仍可能存在旁置工作树、未检出的子模块或指向另一处的 core.worktree。 */
+async function ordinaryRepository(root: string, git: GitRunner) {
+	const dir = join(root, ".git");
+	if (await realpath(dir) !== dir) return false;
+	for (const name of ["worktrees", "modules", "commondir", "info/sparse-checkout"]) {
+		try { await lstat(join(dir, name)); return false; }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+	}
+	const options = { cwd: root, env: cleanGitEnvironment(), timeoutMs: 5000, stdoutLimit: 2 * 1024 ** 2 };
+	const info = await git.run(["rev-parse", "--is-inside-work-tree", "--show-toplevel", "--absolute-git-dir"], options);
+	if (info.code !== 0 || info.killed || info.stderr || info.stdout !== ["true", logicalPath(root), logicalPath(dir), ""].join("\n")) return false;
+	const index = await git.run(["-c", "core.fsmonitor=false", "ls-files", "--stage", "-z"], options);
+	if (index.code !== 0 || index.killed || index.stderr || index.stdout.includes("\uFFFD")) return false;
+	const records = index.stdout.split("\0");
+	return records.pop() === "" && records.every(record => /^(100644|100755|120000) (?:[a-f0-9]{40}|[a-f0-9]{64}) 0\t./s.test(record) &&
+		record.slice(record.indexOf("\t") + 1).toLowerCase() !== ".gitmodules");
+}
+
+async function autoBackend(root: string, rootOnly: boolean): Promise<SnapshotProfile> {
+	const candidate = await candidateBackend(root, rootOnly).catch(() => "git");
+	if (candidate === "files") return candidate;
+	const git = new GitRunner();
 	try {
-		const result = await new GitRunner().run(["--version"], { timeoutMs: 5000 });
+		const result = await git.run(["--version"], { timeoutMs: 5000 });
 		if (result.code !== 0 || result.killed) throw new Error("Git 探测未完成，无法选择快照后端");
-		return "git";
 	} catch (error) {
 		// 只有可执行文件缺失才允许退回；权限、超时和仓库损坏都不是无 Git 的证明。
 		if (error instanceof GitRunError && error.code === "git_spawn_failed" &&
 			(error.cause as NodeJS.ErrnoException)?.code === "ENOENT") return "files";
 		throw error;
 	}
+	if (candidate === "files-git" && await ordinaryRepository(root, git).catch(error => {
+		rethrowOperationFailure(error); return false;
+	})) return "files-git";
+	return "git";
 }
 
 function markerName(identity: SessionFileIdentity): string {

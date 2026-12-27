@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { diffArrays } from "diff";
 import { writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum, validWriteToken } from "./encoding.ts";
@@ -54,8 +54,11 @@ export class TextFragments {
 		return ids;
 	}
 
-	async save(head: string, ids: string[]) {
-		await writeContentAddressed(this.file(head), Buffer.from(JSON.stringify({ ids, digest: checksum(canonicalJson([head, ids])) })), 0o600);
+	async save(head: string, ids: string[], batch?: Set<string>) {
+		const file = this.file(head);
+		await writeContentAddressed(file, Buffer.from(JSON.stringify({ ids, digest: checksum(canonicalJson([head, ids])) })), 0o600,
+			{ deferDirectorySync: !!batch });
+		batch?.add(dirname(file));
 	}
 
 	/** 只承认唯一对齐的未变行，现场新增行使用独立身份，绝不写回历史版本。 */
@@ -88,7 +91,7 @@ export class TextFragments {
 		return merged;
 	}
 
-	async track(before: string, after: string, old: Buffer, next: Buffer) {
+	async track(before: string, after: string, old: Buffer, next: Buffer, batch?: Set<string>) {
 		const a = this.units(old), b = this.units(next);
 		if (!a || !b || before === after) return;
 		const changes = alignedChanges(a, b);
@@ -96,9 +99,10 @@ export class TextFragments {
 		const existing = await this.load(before), ids = existing ?? a.map(() => randomUUID());
 		if (ids.length !== a.length) throw new Error("文本片段数量与版本不符");
 		const out = inherit(ids, changes);
-		if (!existing) await this.save(before, ids);
+		if (!existing) await this.save(before, ids, batch);
+		else batch?.add(dirname(this.file(before)));
 		// 同轮次净变化为零时可能回到已有的历史版本。
-		if (!await this.load(after)) await this.save(after, out);
+		if (!await this.load(after)) await this.save(after, out, batch);
 	}
 }
 

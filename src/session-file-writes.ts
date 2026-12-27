@@ -101,6 +101,7 @@ export class SessionFileWrites {
 	private readonly nested = new Map<string, Call>();
 	private fence?: Promise<ToolFence>;
 	private failedBatch?: { id: string; reason: string };
+	private readonly queuedTargets = new Map<string, Promise<string[] | undefined>>();
 	private batch: { path: string; before: FileImage | null; after: FileImage; run: RunWrites }[] = [];
 	private readonly draining = new Set<Promise<void>>();
 	private opaqueRuns = new Map<RunWrites, { workspaceWide: boolean; observedDelegation: boolean }>();
@@ -162,14 +163,25 @@ export class SessionFileWrites {
 	}
 
 	/** 只信任宿主已核对的整批内置工具参数，不能用命令片段推断范围，也不缩小写入栅栏。 */
-	private async capturePaths(event: ToolCallEvent, builtin: boolean, scope?: ToolScope) {
+	private async capturePaths(event: ToolCallEvent, builtin: boolean, scope?: ToolScope, batchId?: string) {
 		if (!builtin || !scope || (!this.storage.home && process.env.PI_UNDO_FULL_CAPTURE === "1")) return;
 		const requested = "workspacePaths" in scope
 			? event.toolName === "bash" && !event.parentToolCallId && !scope.workspacePaths.length ? scope.captureTargets : undefined
 			: scope;
 		if (!requested?.length || requested.length > 512 || requested.some((p) => p.includes("//"))) return;
 		const paths = requested.map((p) => p.replace(/^(?:\.\/)+/, ""));
-		const local = await this.ownership.localTargets(paths, this.ownership.workspace, true);
+		// 同一消息并发预检时仅合并尚未开始的整批核验。开始读现场前摘队，绝不复用先前的检查结果。
+		const inspect = () => this.ownership.localTargets(paths, this.ownership.workspace, true);
+		const key = batchId && paths.length > 1 && !event.parentToolCallId ? JSON.stringify([batchId, paths]) : undefined;
+		let pending = key && this.queuedTargets.get(key);
+		if (key && !pending) {
+			pending = new Promise<void>(done => setImmediate(done)).then(() => {
+				this.queuedTargets.delete(key);
+				return inspect();
+			});
+			this.queuedTargets.set(key, pending);
+		}
+		const local = await (pending || inspect());
 		if (!local || changesNeedFullCapture(local) ||
 			local.some(p => this.localWorktreePath(join(this.ownership.workspace, p)))) return;
 		const targets = new Set(local);
@@ -318,7 +330,7 @@ export class SessionFileWrites {
 		if (batchId && this.failedBatch?.id === batchId) return { block: true, reason: this.failedBatch.reason };
 		// 不能先取工具栅栏再等输入快照的工作区锁：恢复事务使用相反的取锁顺序。
 		await this.resumeSibling;
-		const paths = await this.capturePaths(event, builtin, scope);
+		const paths = await this.capturePaths(event, builtin, scope, batchId);
 		const skipCapture = !!this.storage.home && !paths;
 		if (!skipCapture) await this.beforeFileTool?.(signal, paths);
 		if (signal?.aborted) return { block: true, reason: "pi-undo：本次工具调用已取消" };

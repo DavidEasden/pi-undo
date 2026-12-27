@@ -106,21 +106,25 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 		} finally { await closeHarness(h, sessionDir); }
 	});
 
-	it.each(["files", "files-git"])("%s 连续小改动只存一份正文，重启跨轮撤销重做，不用 Git 存取历史", async profile => {
+	it.each(["files", "files-git", "auto"])("%s 连续小改动只存一份正文，重启跨轮撤销重做，不用 Git 存取历史", async profile => {
 		const { workspace, agentDir, sessionDir } = await createTempRoot();
 		const body = "0123456789abcdef".repeat(512) + "\n";
 		await writeFile(workspace, "value.txt", body);
-		if (profile === "files-git") {
+		if (profile !== "files") {
 			await createGitRepo(workspace);
 			await writeFile(workspace, ".gitignore", "value.txt\n");
 			await runGit(workspace, ["add", "-f", "value.txt"]);
 		}
-		const metadata = profile === "files-git" && await readGitMetadata(workspace);
+		const metadata = profile !== "files" && await readGitMetadata(workspace);
 		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", profile);
 		vi.stubEnv("PI_UNDO_FULL_CAPTURE", "0");
 		const git = vi.spyOn(GitRunner.prototype, "run");
 		let h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.create(workspace, sessionDir) });
 		try {
+			if (profile === "auto") {
+				expect(git.mock.calls.some(([args]) => args.includes("rev-parse"))).toBe(true);
+				git.mockClear();
+			}
 			for (const suffix of ["甲", "甲乙"]) {
 				setUpRun(h.faux, "value.txt", body + suffix, "完成");
 				await h.session.prompt("修改");

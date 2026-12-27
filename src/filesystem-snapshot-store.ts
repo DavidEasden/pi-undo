@@ -5,7 +5,8 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { assertManifest, canonicalJson, checksum, coversPaths, ignoredPresentClosure, sameWorkspaceSnapshot, topologyFingerprint } from "./encoding.ts";
 import type { HomeWorkspace } from "./external-directory.ts";
-import { fileChunks, LARGE_BLOB, openFileBlob, publishFileStream, streamDigest } from "./file-stream.ts";
+import { COMPRESS_MIN, decodeBlob } from "./file-compression.ts";
+import { fileChunks, LARGE_BLOB, openFileBlob, publishFileStream, publishFrozenBlob, streamDigest } from "./file-stream.ts";
 import { FileScope, FilesystemDiscovery, MAX_FILE_BYTES, captureWorkspaceLeaves, safeFilePath } from "./filesystem-workspace.ts";
 import { FILES_IGNORE_POLICY, type ManifestId, type RestorePath, type SnapshotManifest, type SnapshotRoot } from "./model.ts";
 import { IDLE_MIN_BYTES } from "./native-object-dedup.ts";
@@ -105,11 +106,20 @@ function validateLeaves(value: unknown, cwd: string): FileLeaf[] {
 async function readObject(path: string, digest: string, size?: number): Promise<Buffer> {
 	checkOperation();
 	const stat = await lstat(path);
-	if (!stat.isFile() || stat.size > MAX_FILE_BYTES || (size !== undefined && stat.size !== size)) fail("对象类型或大小不匹配");
+	if (!stat.isFile() || stat.size > MAX_FILE_BYTES || (size !== undefined && (stat.size > size || size > MAX_FILE_BYTES))) fail("对象类型或大小不匹配");
 	const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
 	try {
 		const opened = await handle.stat();
-		if (!opened.isFile() || opened.size !== stat.size) fail("对象打开期间发生变化");
+		if (!opened.isFile() || opened.size !== stat.size || opened.dev !== stat.dev || opened.ino !== stat.ino) fail("对象打开期间发生变化");
+		if (size !== undefined && stat.size < size) {
+			const bytes = Buffer.allocUnsafe(size);
+			let offset = 0;
+			try {
+				for await (const chunk of decodeBlob(handle, stat.size, size)) { bytes.set(chunk, offset); offset += chunk.length; }
+			} catch (error) { rethrowOperationFailure(error); fail("文件快照对象摘要不匹配或压缩格式无效"); }
+			if (offset !== size || checksum(bytes) !== digest) fail("文件快照对象摘要不匹配");
+			return bytes;
+		}
 		const bytes = await handle.readFile();
 		if (bytes.length !== stat.size || checksum(bytes) !== digest) fail("文件快照对象摘要不匹配");
 		return bytes;
@@ -124,11 +134,13 @@ async function verifyObject(blobs: string, blobId: string, size: number) {
 /** 调用方一次同步同目录中的所有名字；函数返回前，新 inode 自身已独立刷盘。 */
 async function publishObject(directory: string, id: string, bytes: Buffer): Promise<void> {
 	const path = join(directory, id);
+	const blob = basename(directory) === "blobs";
 	try {
-		await readObject(path, id, bytes.length);
+		await readObject(path, id, blob ? bytes.length : undefined);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		await writeContentAddressed(path, bytes, 0o600, { deferDirectorySync: true });
+		if (blob && bytes.length >= COMPRESS_MIN) await publishFileStream(directory, [bytes], bytes.length, id);
+		else await writeContentAddressed(path, bytes, 0o600, { deferDirectorySync: true });
 	}
 }
 
@@ -193,7 +205,11 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return true; }
 			});
 			pending = pending.filter((_, i) => missing[i]);
-			if (pending.length >= GROUP_SYNC_MIN_OBJECTS && await this.smallObjects.publish(directory, pending)) return;
+			// 原生助手按暂存正文核对摘要，只把保留原格式的对象交给它。
+			const raw = pending.filter(([, bytes]) => bytes.length < COMPRESS_MIN);
+			if (raw.length >= GROUP_SYNC_MIN_OBJECTS && await this.smallObjects.publish(directory, raw)) {
+				pending = pending.filter(([, bytes]) => bytes.length >= COMPRESS_MIN);
+			}
 		}
 		await mapConcurrentOrdered(pending, BUFFERED_PUBLISH_IO, ([id, bytes]) => publishObject(directory, id, bytes));
 	}
@@ -368,10 +384,8 @@ export class FilesystemSnapshotStore extends SnapshotStore {
 				const log = options.base && paths.length ? await this.fileLog(options.base, manifest, target, paths, projected, from) : undefined;
 				const objects = uniqueBlobs(log ? projected.filter(e => !log.virtual.has(e.relativePath)) : projected);
 				await mapConcurrentOrdered([...objects], objectReadConcurrency(objects), async ([blobId, size]) => {
-					if (size < LARGE_BLOB) return writer.add(blobId, await readObject(join(from, "blobs", blobId), blobId, size));
-					const source = await openFileBlob(join(from, "blobs"), blobId, size);
-					try { await publishFileStream(join(directory, "blobs"), source.chunks(), size, blobId); }
-					finally { await source.close(); }
+					if (size < COMPRESS_MIN) return writer.add(blobId, await readObject(join(from, "blobs", blobId), blobId, size));
+					await publishFrozenBlob(join(from, "blobs"), join(directory, "blobs"), blobId, size);
 				});
 				return this.publishLeaves(topology, proof, directory, projected, writer, paths, log);
 			});

@@ -406,6 +406,27 @@ it.each(["files", "git"])("%s 受信任的并行子代理写入可完整撤销�
 	} finally { await t.dispose(); }
 }, 10_000);
 
+it("同批并发预检合并尚未开始的路径查询，读现场后到达的调用重新核验", async () => {
+	const t = await setup("files");
+	vi.stubEnv("PI_UNDO_FULL_CAPTURE", "0");
+	const owner = await WorkspaceOwnership.open(join(t.agentDir, "pi-undo-workspaces-v1"), t.workspace);
+	const unused = async (): Promise<never> => { throw new Error("不应开始写入"); };
+	const captured = vi.fn(async () => {});
+	const writes = new SessionFileWrites(owner, { backend: "files", exactModes: true }, unused, unused, unused, captured);
+	writes.enable();
+	const check = (toolCallId: string, batch = "同批") => writes.before({ type: "tool_call", toolName: "write", toolCallId,
+		input: { path: "A", content: "1" } }, true, AbortSignal.abort(), undefined, ["A", "B"], batch);
+	const inspect = vi.spyOn(owner, "localTargets").mockImplementationOnce(async () => {
+		await check("迟到");
+		return ["A", "B"];
+	}).mockResolvedValue(undefined);
+	try {
+		await Promise.all([check("一"), check("二"), check("三", "另一批")]);
+		expect(inspect).toHaveBeenCalledTimes(3);
+		expect(captured.mock.calls.map(args => args.at(1)).filter(Boolean)).toEqual([["A", "B"], ["A", "B"]]);
+	} finally { await t.dispose(); }
+});
+
 it("同一批写入超时后不逐项重排、不补执行，下一批可重试", async () => {
 	const t = await setup("files");
 	vi.stubEnv("PI_UNDO_TOOL_WAIT_MS", "120");

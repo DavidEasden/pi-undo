@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -5,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as atomic from "../src/atomic-fs.ts";
 import { computeCheckpointDiff } from "../src/diff-view.ts";
-import { publishFileStream } from "../src/file-stream.ts";
+import { openFileBlob, publishFileStream, publishFrozenBlob } from "../src/file-stream.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
 import { captureWorkspaceLeaves, FileScope, FilesystemDiscovery } from "../src/filesystem-workspace.ts";
@@ -156,7 +157,7 @@ describe("文件快照后端", () => {
 			const directory = join(stores, (await readdir(stores))[0]!);
 			const published = async () => (await readdir(join(directory, "manifests"))).filter((name) => name.endsWith(".json"));
 			expect(await published()).toEqual([]);
-			expect(await lstat(join(directory, "blobs", checksum(large)))).toMatchObject({ size: large.length });
+			expect((await lstat(join(directory, "blobs", checksum(large)))).size).toBeLessThan(large.length / 10);
 			release();
 			if (fail) {
 				await expect(captured).rejects.toBe(failure);
@@ -466,6 +467,38 @@ describe("文件快照后端", () => {
 		expect(git.mock.calls.map(([args]) => args)).toEqual(Array(3).fill(["--version"]));
 	});
 
+	it("auto 仅为普通 Git 根绑定 files-git，重启、旧历史和未设置时不改选", async () => {
+		const { cwd, privateRoot } = await fixture();
+		await createGitRepo(cwd);
+		const id = (path: string) => ({ path: join(privateRoot, path), headerChecksum: checksum(path) });
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("默认"), [], undefined)).toBe("git");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("旧"), [{ type: "custom", customType: "pi-undo:start" }], "auto")).toBe("git");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("普通"), [], "auto")).toBe("files-git");
+		expect(await recordedSnapshotBackend(privateRoot, id("普通"))).toBe("files-git");
+		await fixtureFile(cwd, ".gitignore", "nested/\n");
+		await createNestedRepo(cwd, "nested");
+		const git = vi.spyOn(GitRunner.prototype, "run");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("普通"), [], "auto")).toBe("files-git");
+		expect(git).not.toHaveBeenCalled();
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("外层"), [], "auto")).toBe("git");
+		expect(await bindSnapshotBackend(privateRoot, join(cwd, "nested"), id("内层"), [], "auto")).toBe("git");
+	});
+
+	it.each(["未检出子模块", "旁置工作树", "稀疏检出", "无效仓库"])("auto 为%s保留 Git 后端", async kind => {
+		const { cwd, root, privateRoot } = await fixture();
+		const bind = (path: string) => bindSnapshotBackend(privateRoot, path, { path, headerChecksum: checksum(path) }, [], "auto");
+		if (kind === "无效仓库") await mkdir(join(cwd, ".git"));
+		else await createGitRepo(cwd);
+		if (kind === "未检出子模块") {
+			await runGit(cwd, ["update-index", "--add", "--cacheinfo", "160000", (await runGit(cwd, ["rev-parse", "HEAD"])).trim(), "module"]);
+		} else if (kind === "旁置工作树") {
+			const sibling = join(root, "checkout");
+			await runGit(cwd, ["worktree", "add", "--detach", sibling]);
+			expect(await bind(sibling)).toBe("git");
+		} else if (kind === "稀疏检出") await fixtureFile(cwd, ".git/info/sparse-checkout", "/*\n");
+		expect(await bind(cwd)).toBe("git");
+	});
+
 	it("auto 探测不跟随目录链接，超出目录预算时保留 Git 语义", async () => {
 		const { root, cwd, privateRoot } = await fixture();
 		const id = { path: join(privateRoot, "小目录"), headerChecksum: checksum("会话") };
@@ -536,6 +569,66 @@ describe("文件快照后端", () => {
 		expect(Buffer.from(await reopened.readBlob(kept.manifestId, ".", checksum("原文"), "a")).toString()).toBe("原文");
 	});
 
+	it("压缩只改变磁盘正文，旧原文、同名魔数和不可压缩数据在重启后仍可读", async () => {
+		const { cwd, store, privateRoot, discovery, topology } = await fixture();
+		const text = Buffer.alloc(128 * 1024, 65), random = randomBytes(text.length);
+		text.write("PIBZ1");
+		for (const [path, bytes] of [["text", text], ["random", random]] as const) await writeFile(join(cwd, path), bytes);
+		const m = await store.capture(topology);
+		const stores = join(privateRoot, "files-v1", "stores"), blobs = join(stores, (await readdir(stores))[0]!, "blobs");
+		const path = join(blobs, checksum(text)), packed = await readFile(path);
+		expect(packed.length).toBeLessThan(text.length / 10);
+		expect((await readFile(join(blobs, checksum(random)))).equals(random)).toBe(true);
+		const next = new FilesystemSnapshotStore(privateRoot, discovery);
+		const read = async () => Buffer.from(await next.readBlob(m.manifestId, ".", checksum(text), "text"));
+		expect((await read()).equals(text)).toBe(true);
+		for (const bad of [packed.subarray(0, -1), Buffer.concat([packed, Buffer.of(0)]), Buffer.alloc(packed.length)]) {
+			await writeFile(path, bad);
+			await expect(read()).rejects.toMatchObject({ code: "object_missing" });
+			await expect(next.capture(topology)).rejects.toThrow("摘要不匹配");
+		}
+		await writeFile(path, text);
+		await next.assertComplete(m.manifestId);
+		await next.capture(topology);
+		expect((await readFile(path)).equals(text)).toBe(true);
+	});
+
+	it("转存冻结对象保留磁盘格式，损坏时不发布，也不与临时库共用文件", async () => {
+		const { root, cwd } = await fixture();
+		const text = Buffer.alloc(128 * 1024, 65), id = await publishFileStream(root, [text], text.length);
+		const temp = join(root, id), packed = await readFile(temp);
+		const transfer = () => publishFrozenBlob(root, cwd, id, text.length);
+		await writeFile(temp, packed.subarray(0, -1));
+		await expect(transfer()).rejects.toThrow("压缩格式");
+		await writeFile(temp, Buffer.alloc(text.length));
+		await expect(transfer()).rejects.toThrow("摘要不匹配");
+		expect(await readdir(cwd)).toEqual([]);
+		// 可压缩的旧原文也原样复制，不重新编码。
+		await writeFile(temp, text);
+		await transfer();
+		await writeFile(temp, packed);
+		await transfer();
+		expect((await readFile(join(cwd, id))).equals(text)).toBe(true);
+	});
+
+	it("流式压缩处理不对齐和混合熵的块，拒绝块内尾随数据和超长解压", async () => {
+		const { root } = await fixture();
+		const data = Buffer.concat([Buffer.alloc(1024 ** 2), randomBytes(1024 ** 2 + 1)]);
+		async function* source() {
+			for (let i = 0; i < data.length; i += 16381) yield data.subarray(i, i + 16381);
+		}
+		const id = await publishFileStream(root, source(), data.length, checksum(data));
+		const path = join(root, id), bytes = await readFile(path);
+		expect(bytes.length).toBeLessThan(data.length * 0.6);
+		await (await openFileBlob(root, id, data.length)).close();
+		const end = 9 + bytes.readUInt32BE(5);
+		await writeFile(path, bytes.subarray(0, end));
+		await expect(openFileBlob(root, id, 128 * 1024)).rejects.toThrow("压缩格式");
+		bytes.writeUInt32BE(bytes.readUInt32BE(5) + 1, 5);
+		await writeFile(path, Buffer.concat([bytes.subarray(0, end), Buffer.of(0), bytes.subarray(end)]));
+		await expect(openFileBlob(root, id, data.length)).rejects.toThrow("压缩格式");
+	});
+
 	it("超过 256 MiB 的普通文件冻结后按块发布，重启后可无 Git 撤销、重做、校验和查看状态", async () => {
 		vi.stubEnv("PATH", ""); vi.stubEnv("PI_UNDO_DISABLE_NATIVE", "1");
 		const { cwd, topology, privateRoot, store, discovery } = await fixture();
@@ -552,6 +645,8 @@ describe("文件快照后端", () => {
 		const engine = new RestoreEngine({ workspaceRoot: cwd, discovery, store: reopened });
 		const [entry] = await reopened.listTree(before.manifestId, ".");
 		expect(entry).toMatchObject({ blobId: original, size });
+		const stores = join(privateRoot, "files-v1", "stores");
+		expect((await lstat(join(stores, (await readdir(stores))[0]!, "blobs", original!))).size).toBeLessThan(size / 100);
 		await expect(reopened.streamBlob(before.manifestId, ".", { ...entry!, relativePath: "other" })).rejects.toThrow("不属于");
 		await reopened.prefetchBlobs(before.manifestId, [{ rootPath: ".", relativePath: "large", blobId: original! }]);
 		const diffs = await computeCheckpointDiff(reopened, { beforeManifestId: before.manifestId, afterManifestId: after.manifestId, changedPaths: scope });
@@ -717,9 +812,38 @@ describe("文件快照后端", () => {
 		const aware = new FilesystemSnapshotStore(privateRoot, discovery);
 		const git = vi.spyOn(GitRunner.prototype, "run");
 		const snapshot = await aware.capture(await discovery.discover(cwd));
-		expect(git.mock.calls.filter(([args]) => args.includes("ls-files"))).toHaveLength(2);
+		expect(git.mock.calls.filter(([args]) => args.includes("ls-files"))).toHaveLength(1);
 		expect(git.mock.calls.filter(([args]) => args.includes("check-ignore"))).toHaveLength(3);
 		await expect(engine.plan(plain, snapshot)).rejects.toThrow("可见性");
+	});
+
+	it("files-git 在扫描中同长度改写索引仍能识别，可见范围不跨扫描缓存", async () => {
+		const { cwd } = await fixture();
+		await createGitRepo(cwd);
+		await fixtureFile(cwd, ".gitignore", "*.tmp\n");
+		await fixtureFile(cwd, "a.tmp", "a"); await fixtureFile(cwd, "b.tmp", "b");
+		await runGit(cwd, ["add", "-f", "a.tmp"]);
+		const index = join(cwd, ".git", "index"), before = await readFile(index);
+		await runGit(cwd, ["rm", "--cached", "a.tmp"]);
+		await runGit(cwd, ["add", "-f", "b.tmp"]);
+		const after = await readFile(index);
+		expect(after.length).toBe(before.length);
+		await writeFile(index, before);
+		const scan = () => gitFileVisibility(cwd, new FileScope(cwd));
+		const first = await scan();
+		expect(await first.ignored(["a.tmp", "b.tmp"])).toEqual(new Set(["b.tmp"]));
+		await writeFile(index, after);
+		await expect(first.verify()).rejects.toThrow("索引或忽略规则发生变化");
+		expect(await (await scan()).ignored(["a.tmp", "b.tmp"])).toEqual(new Set(["a.tmp"]));
+	});
+
+	it("files-git 分裂索引不使用单文件证明", async () => {
+		const { cwd } = await fixture();
+		await createGitRepo(cwd);
+		await runGit(cwd, ["update-index", "--split-index"]);
+		const git = vi.spyOn(GitRunner.prototype, "run");
+		await (await gitFileVisibility(cwd, new FileScope(cwd))).verify();
+		expect(git.mock.calls.filter(([args]) => args.includes("ls-files"))).toHaveLength(2);
 	});
 
 	it("files-git 标记和会话记录均固定可见性，不能用普通 files 恢复", async () => {

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 
 import { fsyncDirectory, writeContentAddressed } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
+import { COMPRESS_MIN } from "./file-compression.ts";
 import { LARGE_BLOB, openFileBlob, publishFileStream } from "./file-stream.ts";
 import type { SnapshotRoot } from "./model.ts";
 import { checkOperation, rethrowOperationFailure } from "./operation-context.ts";
@@ -130,8 +131,11 @@ export class GitFileHistory {
 	async read(entry: Entry) {
 		if (entry.size >= LARGE_BLOB) return;
 		const digest = await this.digest(entry);
-		const bytes = await bounded(join(this.blobs, digest), entry.size);
-		if (checksum(bytes) !== digest) throw new Error("历史文件摘要不匹配");
+		await checkDirectory(this.blobs);
+		const bytes = Buffer.allocUnsafe(entry.size);
+		let offset = 0;
+		const blob = await openFileBlob(this.blobs, digest, entry.size, chunk => { bytes.set(chunk, offset); offset += chunk.length; });
+		await blob.close();
 		checkImage(entry, bytes);
 		return bytes;
 	}
@@ -145,7 +149,12 @@ export class GitFileHistory {
 		if (entry.size >= LARGE_BLOB) return;
 		checkOperation();
 		const digest = checksum(bytes);
-		await publish(join(this.blobs, digest), bytes);
+		if (bytes.length < COMPRESS_MIN) await publish(join(this.blobs, digest), bytes);
+		else {
+			await checkDirectory(this.blobs);
+			await publishFileStream(this.blobs, [bytes], bytes.length, digest);
+			await fsyncDirectory(this.blobs);
+		}
 		await this.link(entry, digest);
 	}
 

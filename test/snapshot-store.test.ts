@@ -460,7 +460,7 @@ describe("SnapshotStore", () => {
 			try { return await old.persistObservation(await old.observe(topology, paths, {}), paths, { base }); }
 			finally { await old.discardObservations(); }
 		};
-		const prefix = "不变内容\n".repeat(512);
+		const prefix = "不变内容\n".repeat(operations ? 6144 : 512);
 		await writeFixtureFile(root, "other", "不转存");
 		await writeFixtureFile(root, "README.md", prefix + "原文\n");
 		const a = await capture();
@@ -477,6 +477,9 @@ describe("SnapshotStore", () => {
 		expect(await readdir(join(directory, "blobs"))).toEqual([]);
 		expect(await diff.loadAll()).toEqual(expected);
 		expect((await readdir(join(directory, "blobs"))).sort()).toEqual([checksum(prefix + "原文\n"), checksum(prefix + "修改\n")].sort());
+		const original = (await lstat(join(directory, "blobs", checksum(prefix + "原文\n")))).size;
+		if (operations) expect(original).toBeLessThan(Buffer.byteLength(prefix) / 10);
+		else expect(original).toBe(Buffer.byteLength(prefix + "原文\n"));
 		const fail = vi.fn(() => true), git = new FailingGitRunner(fail);
 		const store = new SnapshotStore({ storeRoot, git, migrateGitHistory: true });
 		const engine = new RestoreEngine({ workspaceRoot: root, discovery, store });

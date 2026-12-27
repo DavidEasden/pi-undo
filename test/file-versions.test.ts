@@ -8,6 +8,7 @@ import * as atomic from "../src/atomic-fs.ts";
 import * as nativeSync from "../src/native-sync.ts";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FileVersions } from "../src/file-versions.ts";
+import { TextFragments } from "../src/text-fragments.ts";
 import type { PathVersion } from "../src/model.ts";
 
 let root: string, workspace: string, index: string, store: FileVersions;
@@ -51,6 +52,21 @@ describe("跨目录版本分片的批量持久化", () => {
 		expect(stage).toHaveBeenCalledTimes(15); expect(dirsSynced()).toBe(1);
 		expect(await resumed.conflicts(versions)).toEqual([]);
 		expect(await readdir(index)).toHaveLength(15);
+	});
+
+	it("独立版本并发记录文本片段，失败后仍等待在途写入结束", async () => {
+		let release!: () => void;
+		const gate = new Promise<void>(done => { release = done; });
+		const track = vi.spyOn(TextFragments.prototype, "track").mockImplementationOnce(() => gate)
+			.mockRejectedValueOnce(new Error("片段写入中断"));
+		const done = vi.fn();
+		const pending = store.record(["a", "b"].map(path => ({ path, before: img("之前"), after: img("之后") })))
+			.then(done, error => { done(); return error; });
+		try {
+			await vi.waitFor(() => expect(track).toHaveBeenCalledTimes(2));
+			expect(done).not.toHaveBeenCalled();
+		} finally { release(); }
+		expect(await pending).toMatchObject({ message: "片段写入中断" });
 	});
 
 	it("同目录并行发布不同文件不会互相覆盖版本头", async () => {
