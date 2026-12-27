@@ -728,7 +728,9 @@ export class UndoControllerImpl implements UndoController {
 	private async startAgentRun(): Promise<void> {
 		if (this.locked || this.disposed || this.staged === undefined) {
 			if (!this.locked && !this.disposed && this.runCompletion !== undefined && this.lastCaptureFailed) {
-				await this.pauseHistory("input_capture_failed");
+				// 输入前捕获失败发生在 start entry 之前：本轮尚未写入文件，不能
+				// 清空上一轮可用历史，也不能用 barrier 强迫用户等待新的检查点。
+				// 只放弃当前轮并报告失败；已有检查点仍由 /undo 自己做现场核验。
 				this.reportInputFailure(this.runCompletion);
 			}
 			this.inputRun.finish(this.runCompletion);
@@ -797,7 +799,7 @@ export class UndoControllerImpl implements UndoController {
 				}, paths, run?.captureStats));
 			}
 			return warmUpManifest !== undefined && this.dependencies.captureBaseline !== undefined
-				? this.captureBaselineWithWorkspaceLock(warmUpManifest) : this.captureWithWorkspaceLock();
+				? this.captureBaselineWithWorkspaceLock(warmUpManifest) : this.captureWithWorkspaceLock(paths);
 		};
 		// 在捕获前固定游标：后台 durable prepare 可能在捕获期间触发新的 discovery；
 		// 若用捕获后的游标，会把基线读取之后、该扫描之前的变化误算进基线。
@@ -925,6 +927,19 @@ export class UndoControllerImpl implements UndoController {
 				} catch (error) { this.recordUnsafeExit(error); }
 			}
 			if (this.staged === undefined) {
+				// 已启用写入回执且本轮没有任何工作区写入时，输入基线失败只影响
+				// 当前轮，不能把上一轮可用历史清空。若存在不透明写入、版本或
+				// 取证错误，仍必须暂停历史，避免 /undo 越过未知文件状态。
+				const noWorkspaceWrites = this.dependencies.requiresToolProof?.() === true && toolWrites !== undefined &&
+					!toolWrites.opaque && toolWrites.failure === undefined && toolWrites.captureFailure === undefined &&
+					!toolWrites.aliasedWrite && toolWrites.files.size === 0 && toolWrites.versions.size === 0 &&
+					(toolWrites.handoffs?.size ?? 0) === 0 && (toolWrites.unverified?.size ?? 0) === 0 &&
+					(toolWrites.uncaptured ?? 0) === 0 && (toolWrites.manualExcludedRoots?.length ?? 0) === 0 &&
+					(toolWrites.witnesses === undefined || (toolWrites.witnesses !== null && toolWrites.witnesses.size === 0));
+				if (noWorkspaceWrites) {
+					this.reportInputFailure(run, startedAt);
+					return;
+				}
 				// 输入已落盘但没有可靠基线，不能跳过本轮去撤回上一轮。
 				await this.pauseHistory("input_capture_failed", run.receiptInput !== undefined ? toolWrites : undefined);
 				this.reportInputFailure(run, startedAt);

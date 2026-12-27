@@ -942,6 +942,24 @@ describe("UndoController", () => {
 		expect(captureStarted).toBe(true);
 	});
 
+	it("首个可写工具的输入基线只捕获工具范围，不扫描整个工作区", async () => {
+		const capture = vi.fn(async (_paths?: readonly string[]) => manifest("a"));
+		const controller = new UndoControllerImpl(dependencies({
+			requiresToolProof: () => true,
+			capture,
+			captureSessionOnly: async () => manifest("s"),
+		}));
+
+		expect(controller.beginInput("改一个文件", { streaming: false })).toEqual({ action: "continue" });
+		await controller.commitInput();
+		await controller.beforeAgentStart();
+		await controller.beforeFileTool(undefined, ["src/file.ts"]);
+
+		expect(capture).toHaveBeenCalledTimes(1);
+		expect(capture).toHaveBeenCalledWith(["src/file.ts"]);
+		await controller.dispose();
+	});
+
 	it.each([false, true])("取消输入后立即返回，后台结算保留本轮归属（失败=%s）", async (failLateCapture) => {
 		let release!: () => void;
 		let entered!: () => void;
@@ -1292,6 +1310,46 @@ describe("UndoController", () => {
 		expect(await controller.prepareInput("恢复轮", { streaming: false })).toEqual({ action: "continue" });
 		expect(controller.captureFailed()).toBe(false);
 		expect(controller.captureFailureReason()).toBeUndefined();
+	});
+
+	it("输入前快照失败不清空已有历史，也不强制等待新检查点", async () => {
+		let captures = 0;
+		const deps = dependencies({ capture: async () => {
+			captures += 1;
+			if (captures === 1) throw new Error("Git 命令超时");
+			return manifest("c");
+		} });
+		const controller = new UndoControllerImpl(deps, { undoStack: [restoredCheckpoint("上一轮")] });
+
+		expect(await controller.prepareInput("失败轮", { streaming: false })).toEqual({ action: "continue" });
+		expect(controller.captureFailed()).toBe(true);
+		await controller.beforeAgentStart();
+		await controller.agentSettled();
+
+		expect(controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
+		expect(controller.isHistoryPaused()).toBe(false);
+		expect(deps.calls).not.toContain("entry:pi-undo:barrier");
+		expect((await controller.undo()).code).toBe("ok");
+	});
+
+	it("有写入回执但输入基线失败且本轮无写入时保留已有历史", async () => {
+		const emptyWrites = { files: new Map(), versions: new Map(), opaque: false };
+		const deps = dependencies({
+			requiresToolProof: () => true,
+			captureSessionOnly: async () => { throw new Error("Git 命令超时"); },
+			takeToolWrites: async () => emptyWrites,
+		});
+		const controller = new UndoControllerImpl(deps, { undoStack: [restoredCheckpoint("上一轮")] });
+
+		controller.beginInput("纯对话失败轮", { streaming: false });
+		await controller.commitInput();
+		await controller.beforeAgentStart();
+		await controller.agentSettled();
+
+		expect(controller.history()).toEqual({ undoCount: 1, redoCount: 0, locked: false });
+		expect(controller.isHistoryPaused()).toBe(false);
+		expect(deps.calls).not.toContain("entry:pi-undo:barrier");
+		expect((await controller.undo()).code).not.toBe("history_paused");
 	});
 
 	it("after capture 失败写 barrier 暂停历史，下一次成功 baseline 可重新开始", async () => {
