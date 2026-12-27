@@ -40,11 +40,14 @@ const runtimes: Awaited<ReturnType<typeof createPiUndoRuntime>>[] = [];
 afterEach(async () => {
 	fsFaults.failArtifactRelocate = false;
 	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
 	await Promise.all(runtimes.splice(0).map((runtime) => runtime.dispose()));
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
 async function fixture(mode: "cleaned" | "pending" | "pack-only" | "mixed-pack" | "stale-pack" = "cleaned", committed = false, ownSession = false) {
+	// 下方直接用 SnapshotStore 构造旧 Git 会话的未完成事务。
+	vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git");
 	const root = await mkdtemp(join(await realpath(tmpdir()), "pi-undo-foreign-recovery-"));
 	roots.push(root);
 	const workspace = join(root, "workspace");

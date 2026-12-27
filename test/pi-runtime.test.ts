@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { canonicalJson, checksum } from "../src/encoding.ts";
 import { systemExternalCandidatePaths } from "../src/external-directory.ts";
 import { isCheckpointAfterPending } from "../src/controller.ts";
@@ -399,6 +399,9 @@ describe("Pi runtime restart", () => {
 });
 
 describe("Pi runtime cursor durability", () => {
+	// 这里验证 Git 根发现、原生变更游标及延迟构树。
+	beforeEach(() => { vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git"); });
+
 	it("workspace snapshot 完全相同时 settled 跳过昂贵的 tree plan", async () => {
 		const fixture = await liveOperationFixture();
 		const runtime = await createPiUndoRuntime(fixture.context as any, fixture.pi as any);

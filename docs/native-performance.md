@@ -1,5 +1,7 @@
 # 原生目录扫描与普通文件恢复性能验证
 
+下文的“默认 Git 后端”指测量当时的默认值。现在新会话在可核验的 Git 工作区默认使用 `files-git`。要复测旧 Git 后端，请显式设置 `PI_UNDO_SNAPSHOT_BACKEND=git`。
+
 ## 多根 files-git 与 Git 对照
 
 macOS arm64、Node 23.11.1、Git 2.53.0，开启随包原生助手。每次新建工作区和 Pi SDK 会话，准备 3,000 个被忽略的依赖包，覆盖 100 个内容不同的已有文件。四根组包含主仓库、独立嵌套仓库、已初始化的本地子模块和关联工作树；十五根组包含主仓库及 14 个独立嵌套仓库。显式指定后端，关闭离线模型分块定时器，不等待后台预热。按 Git、文件、文件、Git、Git、文件的顺序配对测量。
@@ -49,7 +51,7 @@ macOS arm64，默认 Git 后端，真实 Pi SDK 离线夹具。同一工作区�
 
 新版仍须持久化空作用域清单、会话边界和事务游标；数字不是有文件修改时的延迟保证。对同一工作区另做一次完整文件捕获：25 个 `node_modules` 以目录边界表示，忽略清单中没有其下的叶子。带跟踪文件、子仓或无法核验的依赖目录仍保留原来的处理方式。
 
-复测只读场景：指定工作区的绝对路径运行 `PI_UNDO_READ_ONLY_BENCH_CWD=/path/to/workspace npm test -- test/session-only-benchmark.test.ts`。独立的 3,000 包夹具基准（`test/ignored-proof-benchmark.test.ts`，六轮中位数）中，完整捕获由 94 降到 79 ms，基线核验由 83 降到 59 ms；这两项不含拓扑发现。
+复测只读场景：指定工作区的绝对路径运行 `PI_UNDO_SNAPSHOT_BACKEND=git PI_UNDO_READ_ONLY_BENCH_CWD=/path/to/workspace npm test -- test/session-only-benchmark.test.ts`。独立的 3,000 包夹具基准（`test/ignored-proof-benchmark.test.ts`，六轮中位数）中，完整捕获由 94 降到 79 ms，基线核验由 83 降到 59 ms；这两项不含拓扑发现。
 
 ## macOS：15 个 Git 仓库的首次撤销
 

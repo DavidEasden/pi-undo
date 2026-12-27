@@ -3,6 +3,8 @@ import { performance } from "node:perf_hooks";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
+import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
+import { FilesystemDiscovery } from "../src/filesystem-workspace.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
@@ -18,12 +20,18 @@ it.skipIf(!cwd)("从中断到仅撤回对话的实际等待", async () => {
 	const gate = new Promise<void>((resolve) => { release = resolve; });
 	const warm = new Promise<void>((resolve) => { warmed = resolve; });
 	using discovery = vi.spyOn(RootDiscovery.prototype, "discover");
+	using fileDiscovery = vi.spyOn(FilesystemDiscovery.prototype, "discover");
 	using apply = vi.spyOn(RestoreEngine.prototype, "apply").mockRejectedValue(new Error("基准禁止修改工作区"));
-	const original = SnapshotStore.prototype.capture;
-	using capture = vi.spyOn(SnapshotStore.prototype, "capture").mockImplementation(async function (this: SnapshotStore, ...args) {
-		const manifest = await original.apply(this, args); warmed(); return manifest;
-	});
+	function trackCapture(store: SnapshotStore) {
+		const original = store.capture;
+		return vi.spyOn(store, "capture").mockImplementation(async function (this: SnapshotStore, ...args) {
+			const manifest = await original.apply(this, args); warmed(); return manifest;
+		});
+	}
+	using capture = trackCapture(SnapshotStore.prototype);
+	using fileCapture = trackCapture(FilesystemSnapshotStore.prototype);
 	using baseline = vi.spyOn(SnapshotStore.prototype, "captureBaseline");
+	using fileBaseline = vi.spyOn(FilesystemSnapshotStore.prototype, "captureBaseline");
 	const harness = await createHarness({ workspace: cwd!, agentDir, tools: [], mode: "tui",
 		sessionManager: SessionManager.create(cwd!, sessionDir), additionalExtensions: [(pi) => pi.on("message_end", async (event) => {
 			if (event.message.role === "user") await gate;
@@ -45,9 +53,12 @@ it.skipIf(!cwd)("从中断到仅撤回对话的实际等待", async () => {
 		expect(controller.history()).toEqual({ undoCount: 0, redoCount: 1, locked: false });
 		expect(harness.notices.some(({ text }) => text.startsWith("ok files:0"))).toBe(true);
 		expect(apply).not.toHaveBeenCalled();
+		const captures = [...capture.mock.calls, ...fileCapture.mock.calls];
 		const row = JSON.stringify({ undoMs: Math.round(end - command), inputToUndoMs: Math.round(end - start),
-			discoveries: discovery.mock.calls.length, fullCaptures: capture.mock.calls.filter(([, paths]) => !paths).length,
-			emptyCaptures: capture.mock.calls.filter(([, paths]) => paths?.length === 0).length, baselineChecks: baseline.mock.calls.length });
+			discoveries: discovery.mock.calls.length + fileDiscovery.mock.calls.length,
+			fullCaptures: captures.filter(([, paths]) => !paths).length,
+			emptyCaptures: captures.filter(([, paths]) => paths?.length === 0).length,
+			baselineChecks: baseline.mock.calls.length + fileBaseline.mock.calls.length });
 		if (process.env.PI_UNDO_BENCH_REPORT) await appendFile(process.env.PI_UNDO_BENCH_REPORT, row + "\n");
 		else console.log(row);
 	} finally { release(); await closeHarness(harness, sessionDir); }

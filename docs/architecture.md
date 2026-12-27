@@ -18,7 +18,7 @@
 
 每个成功记录的轮次包含 Pi 会话树中的逻辑边界，以及描述工作区快照的清单。纯对话轮次只记录会话边界和空的文件范围。Pi 1.3 及以后版本中，`pi.sendMessage(..., { triggerTurn: true })` 触发的内部任务缺少用户输入边界，扩展会跳过这类任务。
 
-默认后端用私有 Git 对象库和临时 index；文件后端直接读写私有文件对象。两者都不碰仓库的正常历史、`HEAD`、reflog 或 stash。
+新会话默认自动选择后端：可核验的 Git 工作区优先用 `files-git`，确认无仓库的小目录用 `files`，无法确认仓库边界时保留 `git`。前两者直接读写私有文件对象，只有 `git` 使用私有 Git 对象库和临时 index。所有模式都不碰仓库的正常历史、`HEAD`、reflog 或 stash。
 
 `src/snapshot-backend.ts` 按会话固定存储和可见性规则。`files` 直接使用 `FilesystemDiscovery`；单根 `files-git` 给它注入 `src/git-file-visibility.ts`。多根 `files-git` 由 `GitFilesDiscovery` 复用 Git 根发现、子模块和关联工作树核验。会话标记和首条 `pi-undo:start` 同时区分单根、Git 外层多根和普通目录外层多根，原有会话不自动扩大范围。`files-git` 仅在单次扫描内复用索引结果：前后核对普通独立索引的文件身份、时间、长度和完整摘要。超过 8 MiB、分裂或稀疏索引及无法确认的布局仍由 Git 二次读取，忽略决策始终重新查询。
 

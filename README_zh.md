@@ -10,14 +10,14 @@
 - 历史保存在会话目录中，重启 Pi 后 `/undo`、`/redo` 仍可使用。
 - 支持多窗口、父子子目录和独立项目并行使用。内置 `write`、`edit` 与 `bash` 按文件或批次协调，不阻塞无关工作。
 - 不触碰仓库的 `HEAD`、reflog、stash 或提交历史，快照保存在私有存储中。
-- 两种快照后端：默认的私有 Git 对象库，以及适合无 Git 工作区的文件系统后端。
+- 能核验的 Git 工作区新会话默认用 `files-git`：Git 判断文件可见范围，pi-undo 用文件保存历史。
 - 随包提供 macOS、Linux 和 Windows 的 arm64/x64 Rust 原生助手，没有匹配二进制时自动回退到 TypeScript。
 
 ## 环境要求
 
 - Pi 1.2.0 或更高版本
 - Node.js 22.19.0 或更高版本
-- 默认后端需要 `PATH` 中有 Git（否则在新会话中使用文件系统后端）
+- `files-git` 和 `git` 需要 `PATH` 中有 Git，`files` 不需要 Git。
 
 ## 安装
 
@@ -27,17 +27,11 @@ pi install npm:@davideasden/pi-undo
 
 安装后重启 Pi。同时打开多个 Pi 窗口时，请先结束在途写入，然后一起重启，以共用同一套锁协议。
 
-在没有 Git 的工作区启动新会话：
+直接新开会话即可，无需设置环境变量。默认策略是 `auto`。能核验的 Git 工作区使用 `files-git`：Git 核验仓库边界、跟踪文件和忽略规则，pi-undo 不创建私有 Git 仓库。一次撤销可以跨嵌套仓库、子模块和关联工作树，未初始化的子模块不会被改动。
 
-```bash
-PI_UNDO_SNAPSHOT_BACKEND=files pi
-```
+小型普通目录直接用 `files`，不启动 Git。需要 Git 但找不到可执行文件时，也会选用 `files`。**`files` 只读取工作区内的 `.gitignore`**，请确认敏感文件没有只靠全局规则或 `.git/info/exclude` 排除。Git 可用但仓库边界无法确认时，则保留 `git` 后端。
 
-想自动选择时，用 `PI_UNDO_SNAPSHOT_BACKEND=auto pi` 新开会话。小型普通目录直接用 `files`，不启动 Git；能核验的 Git 工作区优先用 `files-git`，包括嵌套仓库、子模块和关联工作树。无法确认时保留 `git`。找不到 Git 可执行文件时，`auto` 会选择 `files` 并提示忽略规则差异。未设置变量时仍默认使用 Git。
-
-也可以用 `PI_UNDO_SNAPSHOT_BACKEND=files-git pi` 新开会话。Git 核验各个检出目录、跟踪文件和忽略规则；历史存入文件，不创建私有 Git 仓库。一次撤销可以跨多个仓库，未初始化的子模块不会被改动。已有单根会话保留原范围；要纳入后来新增的仓库，请新开会话。
-
-模式随会话固定。`files` 只读取工作区内的 `.gitignore`，使用前请先检查敏感文件的忽略规则。两种后端的范围和限制见 [使用与维护](docs/operations.md)。
+已有会话保留原后端和范围。要纳入后来新增的仓库，或改用私有 Git 对象库（`PI_UNDO_SNAPSHOT_BACKEND=git pi`），请新开会话。详见[使用与维护](docs/operations.md)。
 
 ## 快速使用
 
@@ -104,7 +98,8 @@ Pi 原生 `/tree` 仍可使用。每个窗口只记录自己有写入凭据的�
 
 | 变量 | 作用 |
 | --- | --- |
-| `PI_UNDO_SNAPSHOT_BACKEND=auto` | 仅在新会话首次绑定时自动选择后端。 |
+| `PI_UNDO_SNAPSHOT_BACKEND=auto` | 默认值。仅新会话首次绑定时选择，能核验的 Git 工作区优先用 `files-git`。 |
+| `PI_UNDO_SNAPSHOT_BACKEND=git` | 使用私有 Git 对象库保存历史。 |
 | `PI_UNDO_SNAPSHOT_BACKEND=files` | 新会话用文件保存快照，不调用 Git。 |
 | `PI_UNDO_SNAPSHOT_BACKEND=files-git` | 用 Git 核验仓库边界和文件可见范围，历史用文件保存。 |
 | `PI_UNDO_MIGRATE_GIT_HISTORY=1` | 读取时将符合条件的 Git 历史转存为文件副本。会额外占用磁盘，原会话仍需要 Git。 |

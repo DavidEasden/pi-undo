@@ -10,14 +10,14 @@ English | [Chinese](README_zh.md)
 - Persistent history in the session directory, so `/undo` and `/redo` still work after restarting Pi.
 - Parallel use across windows, sibling subdirectories and independent projects. Built-in `write`, `edit` and `bash` calls coordinate at file or batch scope instead of blocking unrelated work.
 - Never touches repository `HEAD`, reflog, stash or commit history. Snapshots live in a private store.
-- Two snapshot backends: a private Git object store (default) and a plain filesystem store for workspaces without Git.
+- New sessions in verified Git workspaces default to `files-git`: Git determines which files are visible, and pi-undo stores history in files.
 - Bundled Rust native helpers for macOS, Linux and Windows (arm64 and x64), with a TypeScript fallback when no binary matches.
 
 ## Requirements
 
 - Pi 1.2.0 or newer
 - Node.js 22.19.0 or newer
-- Git on `PATH` for the default backend (or use the filesystem backend in a new session)
+- Git on `PATH` for `files-git` and `git`. The `files` backend needs no Git.
 
 ## Installation
 
@@ -27,17 +27,11 @@ pi install npm:@davideasden/pi-undo
 
 Restart Pi after installing. If several Pi windows are open, finish any in-flight writes and restart all of them together so they share the same lock protocol.
 
-To try a workspace without Git, start a new session with the filesystem backend:
+Start a new session normally. The default is `auto`. In verified Git workspaces, `files-git` uses Git to check repository boundaries, tracked files and ignore rules without creating a private Git repository. One undo can span nested repositories, submodules and linked worktrees. Uninitialized submodules stay untouched.
 
-```bash
-PI_UNDO_SNAPSHOT_BACKEND=files pi
-```
+Small plain directories use `files` without launching Git. If Git is needed but not installed, pi-undo also selects `files`. **`files` only reads `.gitignore` files inside the workspace.** Check that sensitive files are not excluded solely by global rules or `.git/info/exclude`. If Git is available but repository boundaries are uncertain, pi-undo keeps the `git` backend.
 
-For automatic selection, start a new session with `PI_UNDO_SNAPSHOT_BACKEND=auto pi`. Small plain directories use `files` without launching Git. Verified Git workspaces use `files-git`, including nested repositories, submodules and linked worktrees. Inconclusive scans keep the Git backend. If the executable is missing, `auto` uses `files` and warns about ignore rules. Leaving the variable unset keeps the Git default.
-
-To select file storage explicitly, start a new session with `PI_UNDO_SNAPSHOT_BACKEND=files-git pi`. Git identifies each checkout and its tracked and ignored paths. pi-undo stores history in files, without a private Git repository. One undo can span multiple repositories. Uninitialized submodules stay untouched. Existing single-root sessions keep their scope; start a new session to include newly added repositories.
-
-The choice is fixed per session. Plain `files` only reads `.gitignore` files inside the workspace, so check your ignore rules before exposing sensitive files. See [Operations](docs/operations.md) for the scope and limitations of both backends.
+Existing sessions keep their backend and scope. To include newly added repositories or switch back to a private Git object store (`PI_UNDO_SNAPSHOT_BACKEND=git pi`), start a new session. See [Operations](docs/operations.md) for details.
 
 ## Quick start
 
@@ -104,7 +98,8 @@ Set these before starting Pi. See [Operations](docs/operations.md) for the compl
 
 | Variable | Purpose |
 | --- | --- |
-| `PI_UNDO_SNAPSHOT_BACKEND=auto` | Choose a backend once for each new session. |
+| `PI_UNDO_SNAPSHOT_BACKEND=auto` | Default. Choose once per new session, preferring `files-git` in verified Git workspaces. |
+| `PI_UNDO_SNAPSHOT_BACKEND=git` | Store history in a private Git object store. |
 | `PI_UNDO_SNAPSHOT_BACKEND=files` | Store snapshots without calling Git. |
 | `PI_UNDO_SNAPSHOT_BACKEND=files-git` | Use Git to verify checkout boundaries and file visibility; store history in files. |
 | `PI_UNDO_MIGRATE_GIT_HISTORY=1` | Copy eligible Git history to file storage as you read it. Uses extra disk space; the session still needs Git. |

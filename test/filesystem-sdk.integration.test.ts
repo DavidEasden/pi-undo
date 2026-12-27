@@ -79,14 +79,14 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 		expect(await readGitMetadata(inner.root)).toEqual(innerGit);
 	});
 
-	it.each([false, true])("auto 在空 PATH 下只为仓库探测一次，重启仍可撤销重做；有仓库标记=%s", async marker => {
+	it.each([false, true])("默认在空 PATH 下只为仓库探测一次，重启仍可撤销重做；有仓库标记=%s", async marker => {
 		const { workspace, agentDir, sessionDir, root } = await createTempRoot();
 		if (marker) await mkdir(join(workspace, ".git"));
 		await writeFile(workspace, "value.txt", "before\n");
 		const bin = join(root, "empty-bin");
 		await mkdir(bin);
 		vi.stubEnv("PATH", bin);
-		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "auto");
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", undefined);
 		const git = vi.spyOn(GitRunner.prototype, "run");
 		let h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.create(workspace, sessionDir) });
 		try {
@@ -106,7 +106,7 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 		} finally { await closeHarness(h, sessionDir); }
 	});
 
-	it.each(["auto", "files-git"])("%s 跨嵌套仓库、子模块和关联工作树保存增量，重启后撤销重做不改 Git 元数据", async profile => {
+	it.each([undefined, "auto", "files-git"])("%s 跨嵌套仓库、子模块和关联工作树保存增量，重启后撤销重做不改 Git 元数据", async profile => {
 		const { root, workspace, agentDir, sessionDir } = await createTempRoot();
 		await createGitRepo(workspace);
 		await createNestedRepo(workspace, "nested");
@@ -155,7 +155,7 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 		} finally { await closeHarness(h, sessionDir); }
 	}, 60_000);
 
-	it.each(["files", "files-git", "auto"])("%s 连续小改动只存一份正文，重启跨轮撤销重做，不用 Git 存取历史", async profile => {
+	it.each([undefined, "files", "files-git", "auto"])("%s 连续小改动只存一份正文，重启跨轮撤销重做，不用 Git 存取历史", async profile => {
 		const { workspace, agentDir, sessionDir } = await createTempRoot();
 		const body = "0123456789abcdef".repeat(512) + "\n";
 		await writeFile(workspace, "value.txt", body);
@@ -170,7 +170,7 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 		const git = vi.spyOn(GitRunner.prototype, "run");
 		let h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.create(workspace, sessionDir) });
 		try {
-			if (profile === "auto") {
+			if (profile === undefined || profile === "auto") {
 				expect(git.mock.calls.some(([args]) => args.includes("rev-parse"))).toBe(true);
 				git.mockClear();
 			}
@@ -178,6 +178,8 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 				setUpRun(h.faux, "value.txt", body + suffix, "完成");
 				await h.session.prompt("修改");
 			}
+			const start = h.session.sessionManager.getEntries().find(e => e.type === "custom" && e.customType === "pi-undo:start");
+			expect(start).toMatchObject({ data: { snapshotBackend: profile === "files" ? "files" : "files-git" } });
 			const checkpoints = h.runtime().controller.listCheckpoints();
 			expect(checkpoints, JSON.stringify(h.notices).slice(-400)).toHaveLength(2);
 			expect(checkpoints[1]!.beforeManifestId).toBe(checkpoints[0]!.afterManifestId);

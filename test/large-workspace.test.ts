@@ -167,10 +167,13 @@ describe.skipIf(process.env.PI_UNDO_LARGE_WORKSPACE !== "1")("大型工作区真
 			}
 			// 直接 source 核验跳过 safety capture；原生保留 restore-pre/restore-post，
 			// TypeScript 回退的异步 settled baseline 至多再做一次完整发现。
-			const snapshotBackend = process.env.PI_UNDO_SNAPSHOT_BACKEND ?? "git";
-			// 此计数器只观察 Git 根发现；纯文件模式不需要，多根 files-git 仍复核恢复前后拓扑。
-			const maxScans = snapshotBackend === "files" ? 0 : process.env.PI_UNDO_DISABLE_NATIVE === "1" ? 3 : 2;
-			const minScans = snapshotBackend === "files" ? 0 : 2;
+			const start = harness.session.sessionManager.getEntries().find(e => e.type === "custom" && e.customType === "pi-undo:start");
+			if (start?.type !== "custom") throw new Error("缺少快照起点");
+			const { snapshotBackend = "git", snapshotRoots } = start.data as { snapshotBackend?: string; snapshotRoots?: string };
+			// 此计数器只观察 Git 根发现；单根 files-git 和纯文件模式不走 RootDiscovery。
+			const discoversRoots = snapshotBackend === "git" || snapshotRoots !== undefined;
+			const maxScans = !discoversRoots ? 0 : process.env.PI_UNDO_DISABLE_NATIVE === "1" ? 3 : 2;
+			const minScans = discoversRoots ? 2 : 0;
 			for (const scan of scans) {
 				expect(scan).toBeGreaterThanOrEqual(minScans);
 				expect(scan).toBeLessThanOrEqual(maxScans);

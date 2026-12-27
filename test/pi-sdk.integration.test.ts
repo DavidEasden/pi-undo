@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { systemExternalCandidatePaths } from "../src/external-directory.ts";
 import { GitRunner } from "../src/git-runner.ts";
@@ -79,6 +79,7 @@ describe("真实 Pi SDK", () => {
 			await harness.session.prompt("改写文件");
 			file = harness.session.sessionFile!;
 		} finally { await closeHarness(harness, temp.sessionDir); }
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", undefined);
 		vi.stubEnv("PI_UNDO_MIGRATE_GIT_HISTORY", "1");
 		for (const reopened of [false, true]) {
 			const h = await createHarness({ workspace: temp.workspace, agentDir: temp.agentDir, sessionManager: SessionManager.open(file) });
@@ -515,6 +516,12 @@ describe("真实 Pi SDK", () => {
 			if (restarted !== undefined) await closeHarness(restarted, temp.sessionDir);
 		}
 	});
+});
+
+describe("真实 Pi SDK：Git 捕获时序", () => {
+	// 以下门闩和调用次数断言针对 RootDiscovery 与 Git SnapshotStore。
+	beforeEach(() => { vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", "git"); });
+	afterEach(() => { vi.unstubAllEnvs(); });
 
 	it("第二轮 settled 检查点未完成时 undo 必须等待，完成后回到 after 而不是 before", async () => {
 		const { temp, harness } = await createFreshHarness();
@@ -922,7 +929,9 @@ describe("真实 Pi SDK", () => {
 			expect(await readFile(personal, "utf8")).toBe("来自外部编辑器");
 		} finally { await closeHarness(harness, temp.sessionDir); }
 	});
+});
 
+describe("真实 Pi SDK：原生树导航", () => {
 	it("原生 tree 导航到用户目标时按逻辑叶恢复工作区（物理父节点是 pi-undo:start）", async () => {
 		const { temp, harness } = await createFreshHarness();
 		const { session } = harness;

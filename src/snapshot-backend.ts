@@ -194,9 +194,9 @@ export async function sessionPrivateRoot(sessionFile: string | undefined, sessio
 
 /** 会话固定一种格式。标记与首个 start 分别防止并发选择和重启时把旧历史猜成另一种格式。 */
 export async function bindSnapshotSelection(privateRoot: string, workspace: string, identity: SessionFileIdentity,
-	entries: readonly Pick<SessionEntry, "type" | "customType" | "data">[], requested = process.env.PI_UNDO_SNAPSHOT_BACKEND,
+	entries: readonly Pick<SessionEntry, "type" | "customType" | "data">[], requested = process.env.PI_UNDO_SNAPSHOT_BACKEND ?? "auto",
 	home?: HomeWorkspace, onAutoFiles?: () => void): Promise<SnapshotSelection> {
-	const explicit = requested === undefined || requested === "auto" ? undefined : parse(requested);
+	const explicit = requested === "auto" ? undefined : parse(requested);
 	const base = await prospectiveCanonicalPath(privateRoot);
 	const root = await realpath(workspace);
 	if (isWithin(root, base) && !home?.allows(root, base)) throw new Error("私有 store 不能位于 workspace 内");
@@ -217,11 +217,12 @@ export async function bindSnapshotSelection(privateRoot: string, workspace: stri
 	if (kinds.size === 0 && hasHistory) kinds.add("git");
 	if (explicit !== undefined && ![...kinds].some(kind => snapshotProfile(kind) === explicit)) kinds.add(explicit);
 	if (kinds.size > 1) throw new Error("当前会话已有不同格式的撤销历史；请用原后端恢复，或新建会话使用另一后端");
-	const auto = kinds.size === 0 && requested === "auto";
-	let backend = kinds.values().next().value ?? (auto ? await autoBackend(root, !!home) : "git");
+	// 只有没有历史且未指定具体后端的新会话才探测，优先为可核验的仓库选用 files-git。
+	const selected = kinds.values().next().value;
+	let backend = selected ?? await autoBackend(root, !!home);
 	if (home && multiRoot(backend)) throw new Error("主目录安全模式不能递归扫描多仓库");
 	if (recorded === undefined) {
-		if (backend === "files-git" && !hasHistory && !auto) {
+		if (explicit === "files-git" && !hasHistory) {
 			const marker = await lstat(join(root, ".git")).catch(() => undefined);
 			const candidate = home ? "files-git" : await candidateBackend(root, false);
 			if (multiRoot(candidate)) backend = candidate;
@@ -233,7 +234,7 @@ export async function bindSnapshotSelection(privateRoot: string, workspace: stri
 		await fsyncDirectory(base);
 		await fsyncDirectory(dirname(base));
 	}
-	if (auto && backend === "files") onAutoFiles?.();
+	if (selected === undefined && backend === "files") onAutoFiles?.();
 	return backend;
 }
 

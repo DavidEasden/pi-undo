@@ -468,12 +468,13 @@ describe("文件快照后端", () => {
 		expect(git.mock.calls.filter(([args]) => args.includes("--version"))).toHaveLength(3);
 	});
 
-	it("auto 可为内外仓库绑定 files-git，旧单根会话重启后仍沿用原边界", async () => {
+	it("默认和 auto 为内外仓库绑定 files-git，旧会话重启后仍沿用原边界", async () => {
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", undefined);
 		const { cwd, privateRoot } = await fixture();
 		await createGitRepo(cwd);
 		const id = (path: string) => ({ path: join(privateRoot, path), headerChecksum: checksum(path) });
-		expect(await bindSnapshotBackend(privateRoot, cwd, id("默认"), [], undefined)).toBe("git");
-		expect(await bindSnapshotBackend(privateRoot, cwd, id("旧"), [{ type: "custom", customType: "pi-undo:start" }], "auto")).toBe("git");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("默认"), [])).toBe("files-git");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("旧"), [{ type: "custom", customType: "pi-undo:start" }])).toBe("git");
 		expect(await bindSnapshotBackend(privateRoot, cwd, id("普通"), [], "auto")).toBe("files-git");
 		expect(await recordedSnapshotBackend(privateRoot, id("普通"))).toBe("files-git");
 		await fixtureFile(cwd, ".gitignore", "nested/\n");
@@ -482,7 +483,7 @@ describe("文件快照后端", () => {
 		expect(await bindSnapshotBackend(privateRoot, cwd, id("普通"), [], "auto")).toBe("files-git");
 		expect(git).not.toHaveBeenCalled();
 		expect(await recordedSnapshotSelection(privateRoot, id("普通"))).toBe("files-git");
-		expect(await bindSnapshotBackend(privateRoot, cwd, id("外层"), [], "auto")).toBe("files-git");
+		expect(await bindSnapshotBackend(privateRoot, cwd, id("外层"), [])).toBe("files-git");
 		expect(await recordedSnapshotSelection(privateRoot, id("外层"))).toBe("files-git-v2");
 		expect(await bindSnapshotBackend(privateRoot, join(cwd, "nested"), id("内层"), [], "auto")).toBe("files-git");
 		const start = { type: "custom", customType: "pi-undo:start", data: { snapshotBackend: "files-git" } };
