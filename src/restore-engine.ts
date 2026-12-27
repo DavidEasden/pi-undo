@@ -30,7 +30,7 @@ import { allCompleted, checkOperation, rethrowOperationFailure, isUnconfirmedExi
 import { allowsNativeMountFastPaths, allowsNativeRestore } from "./native-capabilities.ts";
 import { createNativeFileBatch, nativeRestoreCapability } from "./native-restore.ts";
 import { recoverPackedMutations } from "./packed-recovery.ts";
-import type { ManifestId, SnapshotManifest } from "./model.ts";
+import { FILES_IGNORE_POLICY, type ManifestId, type SnapshotManifest } from "./model.ts";
 import {
 	assertCompatibleManifests, buildRestorePlan, cloneRestorePlan, comparePaths, hasValidPlanDigest,
 	ignoredWorkspacePaths, opaqueWorkspacePaths, sameEntry, workspacePath, type OwnedPath, type RestorePlan,
@@ -45,7 +45,7 @@ import {
 	sortedPathIsCovered,
 	sortedPathOverlaps,
 } from "./path-safety.ts";
-import { RootDiscovery, type RootTopology } from "./root-discovery.ts";
+import { RootDiscovery, type RootTopology, type WorkspaceDiscovery } from "./root-discovery.ts";
 import {
 	QuarantineManager,
 	fingerprintAbsent,
@@ -96,7 +96,7 @@ export interface RestoreApplyOptions {
 export interface RestoreEngineOptions {
 	readonly workspaceRoot: string;
 	readonly store: SnapshotStore;
-	readonly discovery?: RootDiscovery;
+	readonly discovery?: WorkspaceDiscovery;
 	readonly beforeMutation?: (mutation: RestoreMutation) => void | Promise<void>;
 	/** 仅用于测试：覆盖进程内已加载 durable pack 的内存预算。 */
 	readonly durablePackCacheMaxBytes?: number;
@@ -193,7 +193,7 @@ export class RestoreEngine {
 	private readonly requestedWorkspaceRoot: string;
 	private readonly workspaceRoot: string;
 	private readonly store: SnapshotStore;
-	private readonly discovery: RootDiscovery;
+	private readonly discovery: WorkspaceDiscovery;
 	private readonly beforeMutation: RestoreEngineOptions["beforeMutation"];
 	private readonly preparedPlans = new Map<string, PreparedRestorePlan>();
 	private readonly preparedPathsByPlan = new WeakMap<RestorePlan, PreparedRestorePlan>();
@@ -996,7 +996,7 @@ export class RestoreEngine {
 			// 只对主根的路径快照忽略作用域外经 Git 双向核验的临时检出；前后变更检测仍用完整拓扑。
 			let expected = topologyBefore;
 			if (current.roots.length === 1 && target.roots.length === 1 && current.scopePaths && target.scopePaths &&
-				plan.scopePaths && topologyBefore.roots.length > 1) {
+				plan.scopePaths && topologyBefore.roots.length > 1 && this.discovery.mainWorktreeTopology) {
 				expected = await this.discovery.mainWorktreeTopology(topologyBefore, [...current.scopePaths, ...target.scopePaths, ...plan.scopePaths]);
 			}
 			this.assertCurrentTopology(current, target, expected);
@@ -2530,6 +2530,7 @@ function sameTopologyModuloIdentity(actual: RootTopology, expected: SnapshotMani
 		const expectedRoot = expectedRoots.get(root.relativeRoot);
 		if (
 			expectedRoot === undefined ||
+			(expectedRoot.ignorePolicy === FILES_IGNORE_POLICY && expectedRoot.sourceIdentity !== root.sourceIdentity) ||
 			expectedRoot.parentRoot !== root.parentRoot ||
 			expectedRoot.state !== root.state ||
 			(expectedRoot.gitlinkOid ?? null) !== (root.gitlinkOid ?? null)

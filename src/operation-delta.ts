@@ -2,6 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 
+import { checksum } from "./encoding.ts";
 import { checkOperation } from "./operation-context.ts";
 
 export const MAX_DELTA_FILE = 16 * 1024 ** 2;
@@ -26,20 +27,25 @@ export function blobId(bytes: Uint8Array) {
 	return createHash("sha1").update("blob " + bytes.length + "\0").update(bytes).digest("hex");
 }
 
-export function validImage(image: Image) {
+export type ImageFormat = "git" | "files";
+
+export function validImage(image: Image, format: ImageFormat = "git") {
+	if (format === "files") return typeof image.objectId === "string" && /^[a-f0-9]{64}$/.test(image.objectId) &&
+		Number.isSafeInteger(image.size) && image.size >= 0 && Number.isInteger(image.mode) &&
+		image.mode >= 0o100000 && image.mode <= 0o100777;
 	return typeof image.objectId === "string" && /^[a-f0-9]{40}$/.test(image.objectId) &&
 		Number.isSafeInteger(image.size) && image.size >= 0 && [0o100644, 0o100755].includes(image.mode);
 }
 
-export function changeType(before: Image, after: Image) {
-	if (!validImage(before) || !validImage(after)) throw new Error("操作文件信息无效");
+export function changeType(before: Image, after: Image, format: ImageFormat = "git") {
+	if (!validImage(before, format) || !validImage(after, format)) throw new Error("操作文件信息无效");
 	if (before.objectId !== after.objectId) return "rewrite";
 	if (before.size !== after.size) throw new Error("相同文件指纹对应不同长度");
 	return before.mode === after.mode ? "keep" : "chmod";
 }
 
-export function checkImage(image: Image, bytes: Uint8Array) {
-	if (!validImage(image) || image.size !== bytes.length || image.objectId !== blobId(bytes)) throw new Error("操作与文件指纹不符");
+export function checkImage(image: Image, bytes: Uint8Array, format: ImageFormat = "git") {
+	if (!validImage(image, format) || image.size !== bytes.length || image.objectId !== (format === "files" ? checksum(bytes) : blobId(bytes))) throw new Error("操作与文件指纹不符");
 }
 
 function kind(spans: Span[], size: number, binary: boolean): Delta["kind"] {
@@ -50,7 +56,7 @@ function kind(spans: Span[], size: number, binary: boolean): Delta["kind"] {
 }
 
 /** 字节坐标保留 BOM、换行、组合字符和末尾空行；不做文本规范化。 */
-export function makeDelta(before: Buffer, after: Buffer): Delta | undefined {
+export function makeDelta(before: Buffer, after: Buffer, format: ImageFormat = "git"): Delta | undefined {
 	if (Math.max(before.length, after.length) > MAX_DELTA_FILE || before.equals(after)) return;
 	const binary = [before, after].some(b => b.includes(0) || !isUtf8(b));
 	const spans: Span[] = [], fragments: Buffer[] = [];
@@ -91,20 +97,21 @@ export function makeDelta(before: Buffer, after: Buffer): Delta | undefined {
 	if (total > MAX_CHANGE || spans.length > MAX_SPANS) return;
 	const data = deflateRawSync(Buffer.concat(fragments), { level: 3 }).toString("base64");
 	// 大面积改写不应比独立保存目标更费空间；小文本仍优先保留可逆语义。
-	if (after.length >= 1024 && data.length + 16 * spans.length + 96 >= Math.ceil(after.length / 1024) &&
-		data.length + 16 * spans.length + 96 >= deflateRawSync(after, { level: 1 }).length) return;
+	const cost = data.length + 16 * spans.length + 96;
+	if (format === "files" ? cost >= after.length : after.length >= 1024 && cost >= Math.ceil(after.length / 1024) &&
+		cost >= deflateRawSync(after, { level: 1 }).length) return;
 	return { kind: kind(spans, before.length, binary), spans, data };
 }
 
-/** 先约束解码和输出，再核对每一段原文以及整文件两端的 Git 对象 ID。 */
-export function replay(delta: Delta, before: Image, after: Image, input: Buffer, reverse = false) {
+/** 先约束解码和输出，再核对每一段原文以及整文件两端的内容指纹。 */
+export function replay(delta: Delta, before: Image, after: Image, input: Buffer, reverse = false, format: ImageFormat = "git") {
 	checkOperation();
 	const { spans, data } = delta;
-	if (!validImage(before) || !validImage(after) || Math.max(before.size, after.size) > MAX_DELTA_FILE ||
+	if (!validImage(before, format) || !validImage(after, format) || Math.max(before.size, after.size) > MAX_DELTA_FILE ||
 		!Array.isArray(spans) || !spans.length || spans.length > MAX_SPANS || typeof data !== "string" ||
 		data.length > MAX_CHANGE * 2) throw new Error("操作增量无效");
 	const source = reverse ? after : before, target = reverse ? before : after;
-	checkImage(source, input);
+	checkImage(source, input, format);
 	let total = 0, left = 0, right = 0;
 	for (const span of spans) {
 		if (!Array.isArray(span) || span.length !== 3 || !span.every(n => Number.isSafeInteger(n) && n >= 0 && n <= MAX_DELTA_FILE)) {
@@ -131,7 +138,7 @@ export function replay(delta: Delta, before: Image, after: Image, input: Buffer,
 		pos += from.length; out += to.length; offset += old + added;
 	}
 	input.copy(result, out, pos);
-	checkImage(target, result);
+	checkImage(target, result, format);
 	if (delta.kind !== kind(spans, before.size, [input, result].some(b => b.includes(0) || !isUtf8(b)))) throw new Error("变更类型不匹配");
 	return result;
 }

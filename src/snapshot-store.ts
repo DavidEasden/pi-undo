@@ -386,13 +386,18 @@ export interface SnapshotStore {
 export class SnapshotStore {
 	private readonly storeRoot: string;
 	private readonly storesRoot: string;
-	private readonly git: GitRunner;
-	private readonly discovery: RootDiscovery;
+	protected readonly usesGitObjects: boolean = true;
+	private gitRunner?: GitRunner;
+	private gitDiscovery?: RootDiscovery;
+	private get git() { return this.gitRunner ??= new GitRunner(); }
+	private get discovery() { return this.gitDiscovery ??= new RootDiscovery(this.git); }
 	private readonly lock: WorkspaceLock;
 	private readonly clock: () => number;
 	private readonly nativeMetadata: NativeMetadataPort;
 	private readonly preferLocalSmallStat: boolean;
-	private readonly compactor: GitObjectCompactor;
+	private gitCompactor?: GitObjectCompactor;
+	private readonly createCompactor: () => GitObjectCompactor;
+	private get compactor() { return this.gitCompactor ??= this.createCompactor(); }
 	protected readonly dedup: NativeObjectDedup;
 	private readonly blobCacheMaxBytes: number;
 	private readonly manifestLocations = new Map<ManifestId, string>();
@@ -402,7 +407,7 @@ export class SnapshotStore {
 	private readonly validatedManifests = new WeakSet<SnapshotManifest>();
 	// Tree 与 blob 都由 object ID 内容寻址；缓存只复用已从私有 ODB 读取的不可变内容。
 	private readonly fileVersions = new WeakMap<SnapshotRoot, Map<string, CapturedTreeEntry>>();
-	private readonly operations = new WeakMap<SnapshotManifest, Operations>();
+	protected readonly operations = new WeakMap<SnapshotManifest, Operations>();
 	private readonly treeEntriesCache = new Map<string, Promise<CapturedTreeEntry[]>>();
 	private readonly treeEntryCounts = new Map<string, number>();
 	private treeEntriesCachedCount = 0;
@@ -439,17 +444,17 @@ export class SnapshotStore {
 		this.storeRoot = resolve(options.storeRoot ?? join(tmpdir(), "pi-undo-snapshot-store"));
 		this.storesRoot = join(this.storeRoot, "stores");
 		this.dedup = new NativeObjectDedup(options.sessionsRoot);
-		this.git = options.git ?? new GitRunner();
+		this.gitRunner = options.git;
 		// 分区扫描是可选快路径，是否真的更快由 ignoredProofCost 的实测结果收敛；
 		// Windows 保留原查询。
 		if (process.platform !== "win32" && options.nativeMetadata === undefined) this.largeIgnoredRoots = new Set();
 		this.forcedIgnoredProofPath = options.ignoredProofPath;
-		this.discovery = options.discovery ?? new RootDiscovery(this.git);
+		this.gitDiscovery = options.discovery;
 		this.lock = options.lock ?? new WorkspaceLock();
 		this.clock = options.clock ?? Date.now;
 		this.nativeMetadata = options.nativeMetadata ?? new NativeMetadataInspector();
 		this.preferLocalSmallStat = process.platform === "darwin" && options.nativeMetadata === undefined;
-		this.compactor = new GitObjectCompactor(this.clock, this.runGit.bind(this), cleanGitEnvironment,
+		this.createCompactor = () => new GitObjectCompactor(this.clock, this.runGit.bind(this), cleanGitEnvironment,
 			options.compactMinLooseObjects, options.compactMinAgeMs);
 		this.blobCacheMaxBytes = options.blobCacheMaxBytes ?? DEFAULT_BLOB_CACHE_MAX_BYTES;
 		if (!Number.isSafeInteger(this.blobCacheMaxBytes) || this.blobCacheMaxBytes < 0) {
@@ -698,9 +703,13 @@ export class SnapshotStore {
 			}
 			const path = join(directory, "manifests", manifest.manifestId + MANIFEST_SUFFIX);
 			await this.commitManifest(directory, options, undefined, { path, bytes: log?.bytes ?? encodeFileVersions(manifest, versions) });
-			this.manifestLocations.set(manifest.manifestId, path);
-			return this.loadManifest(manifest.manifestId, { immutable: true });
+			return this.loadPublishedManifest(manifest.manifestId, path);
 		});
+	}
+
+	protected loadPublishedManifest(id: ManifestId, path: string) {
+		this.manifestLocations.set(id, path);
+		return this.loadManifest(id, { immutable: true });
 	}
 
 	/** 回执投影只包含已逐项复核的普通文件，禁止保留范围外的旧叶子或把它们标成缺失。 */
@@ -1304,7 +1313,7 @@ export class SnapshotStore {
 				const { value, stamps } = decoded;
 				const target = slimTarget(value, id);
 				if (target) {
-					if (!allowLink || this.objectDirectories !== SnapshotStore.prototype.objectDirectories) throw new Error("不支持的精简引用");
+					if (!allowLink || !this.usesGitObjects) throw new Error("不支持的精简引用");
 					const path = join(dirname(manifestPath), target + MANIFEST_SUFFIX);
 					await regularFile(path);
 					const resolved = await this.loadManifestFromPath(target, path, immutable, undefined, false);
@@ -1318,8 +1327,8 @@ export class SnapshotStore {
 				}
 				if ("index" in decoded && decoded.index) {
 					for (const [root, entries] of decoded.index) this.fileVersions.set(root, entries);
-					if ("operations" in decoded && decoded.operations) this.operations.set(manifest, decoded.operations);
 				}
+				if ("operations" in decoded && decoded.operations) this.operations.set(manifest, decoded.operations);
 				if (immutable) {
 					freezeParsedJson(manifest);
 					this.validatedManifests.add(manifest);
@@ -1863,7 +1872,7 @@ export class SnapshotStore {
 				if (files.includes(DELTA_PENDING)) continue;
 				const entries = files.includes("manifests") ? await directoryNames(join(directory, "manifests")) : [];
 				if (mode === "temp" || !entries.length) {
-					if (mode === "compact" || mode === "dedup" || !files.includes("roots")) continue;
+					if (mode === "compact" || mode === "dedup" || !this.usesGitObjects || !files.includes("roots")) continue;
 					current ??= await this.discovery.discover(workspace);
 					if (current.workspaceIdentity !== workspace) throw new Error("工作区身份已变化");
 					if (basename(this.storeDirectory(current)) === name) await this.markTemporary(current, stores, sweep);

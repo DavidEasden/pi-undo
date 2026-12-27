@@ -107,6 +107,10 @@ export function assertCompatibleManifests(
 	if (current.workspaceIdentity !== target.workspaceIdentity) {
 		throw new Error("restore manifest 不属于同一 workspace");
 	}
+	if ((current.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY || target.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY) &&
+		current.roots[0]?.sourceIdentity !== target.roots[0]?.sourceIdentity) {
+		throw new Error("不能跨工作区可见性规则恢复文件快照");
+	}
 	if (current.roots.some((root) => root.state === "broken") || target.roots.some((root) => root.state === "broken")) {
 		const brokenRoots = [...current.roots, ...target.roots]
 			.filter((root, index, all) => root.state === "broken" && all.findIndex((candidate) => candidate.relativeRoot === root.relativeRoot) === index)

@@ -35,7 +35,9 @@ PI_UNDO_SNAPSHOT_BACKEND=files pi
 
 For automatic selection, start a new session with `PI_UNDO_SNAPSHOT_BACKEND=auto pi`. Small plain directories use `files` without launching Git. Repository markers or an inconclusive scan favor Git; if the executable is missing, `auto` uses `files` and warns about ignore rules. Leaving the variable unset keeps the Git default.
 
-The backend is fixed per session. The filesystem backend only reads `.gitignore` files inside the workspace, so check your ignore rules before exposing sensitive files. See [Operations](docs/operations.md) for the scope and limitations of both backends.
+For a single Git worktree, start a new session at its root with `PI_UNDO_SNAPSHOT_BACKEND=files-git pi`. Git identifies tracked and ignored paths; pi-undo stores history in files, without a private Git repository. Nested repositories and submodules stay outside the snapshot. Use the default Git backend for multi-root restores.
+
+The choice is fixed per session. Plain `files` only reads `.gitignore` files inside the workspace, so check your ignore rules before exposing sensitive files. See [Operations](docs/operations.md) for the scope and limitations of both backends.
 
 ## Quick start
 
@@ -59,8 +61,8 @@ Input sent during an operation is queued and submitted in order only after full 
 
 - **Conversation boundaries:** each successful round stores a logical boundary in the Pi session tree and a manifest describing the workspace snapshot. Chat-only rounds record only the boundary and an empty file scope.
 - **On-demand snapshots:** for verified local `write`/`edit` targets and simple default Bash commands such as `rm file` or `mv old new`, both backends capture the affected paths instead of backing up unrelated files. A later tool can expand the scope. In ordinary projects, unknown commands, custom tools, changes to ignore rules or uncertain targets require full observation. A path alone is not proof of authorship.
-- **Temporary observations:** by default, both backends keep only net changes attributed to the round or awaiting review. The filesystem backend stores independent content-addressed file versions.
-- **Git history:** for eligible files, pi-undo saves a baseline and reversible edits, including text changes, binary blocks, executable bits, creates, deletes, moves and renames. It checks file fingerprints when replaying changes and never reruns a shell command. Large rewrites and unsupported files keep independent versions. `/tree` backs up only the paths in the checkpoints it crosses.
+- **Temporary observations:** by default, both backends keep only net changes attributed to the round or awaiting review. Both stores deduplicate file contents.
+- **File history:** both stores can save a baseline and reversible edits for eligible files, including text changes, binary blocks, permission changes, creates, deletes, moves and renames. Replay chains are limited to eight steps. It checks file fingerprints when replaying changes and never reruns a shell command. Large rewrites and unsupported files keep independent versions. `/tree` backs up only the paths in the checkpoints it crosses.
 - **New large files (Git backend):** for a single verified creation of at least 32 MiB, pi-undo can defer saving the contents until the first undo. It verifies and backs up the file before removing it. If the file has changed or disappeared, undo stops; the creation record alone cannot recover it.
 - **Verifiable writes:** built-in `write`, `edit` and simple Bash redirects are recorded as continuous per-file versions. Simple assignments, finite loops, `printf`/`echo`/`rm` and similar commands can be verified byte-for-byte without re-running them. This also covers simple literal Python `Path.write_text` and Node.js `writeFileSync` calls through Bash or Codemode. For scripts with uncertain output, `/undo` asks you to choose the files instead of silently undoing only the conversation.
 - **Snapshot retries:** concurrent changes and temporary resource shortages trigger bounded retries within the original observation window. Once a tool can run, retries of the pre-write snapshot use only the bytes already captured. They never reread the workspace to reconstruct the original, rerun commands, or append a checkpoint twice. End-of-round review checks just the observed files when their scope is known. If capture still fails, verified tool receipts can supply those files’ contents. Script changes without independent receipts can be kept for confirmation only if their original observation still matches.
@@ -100,7 +102,8 @@ Set these before starting Pi. See [Operations](docs/operations.md) for the compl
 | Variable | Purpose |
 | --- | --- |
 | `PI_UNDO_SNAPSHOT_BACKEND=auto` | Choose a backend once for each new session. |
-| `PI_UNDO_SNAPSHOT_BACKEND=files` | Use the filesystem snapshot backend for new sessions. |
+| `PI_UNDO_SNAPSHOT_BACKEND=files` | Store snapshots without calling Git. |
+| `PI_UNDO_SNAPSHOT_BACKEND=files-git` | Use Git for workspace visibility only and store history in files. |
 | `PI_UNDO_FULL_CAPTURE=1` | Use full snapshots for new file-writing rounds in ordinary projects. Does not override home safe mode. |
 | `PI_UNDO_BASH_REVIEW=1` | Prompt for confirmation on Bash changes instead of auto-confirming verifiable outputs. |
 | `PI_UNDO_TOOL_WAIT_MS` | Maximum wait for a tool write lock (default 60 seconds). |

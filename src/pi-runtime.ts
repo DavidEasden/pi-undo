@@ -10,7 +10,8 @@ import { createCheckpoint } from "./checkpoint-run.ts";
 import { AfterManifestIndex } from "./after-manifest-index.ts";
 import { IdleMaintenance } from "./idle-maintenance.ts";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.ts";
-import { fileTopology, FilesystemDiscovery } from "./filesystem-workspace.ts";
+import { FilesystemDiscovery } from "./filesystem-workspace.ts";
+import { gitFileVisibility } from "./git-file-visibility.ts";
 import { externalDirectory, HomeWorkspace } from "./external-directory.ts";
 import type { NativeChangeSet } from "./native-directory-scan.ts";
 import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot, sessionlessPrivateRoot } from "./snapshot-backend.ts";
@@ -116,7 +117,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		return current !== null && sameIdentity(current, sessionIdentity);
 	};
 	await assertStoreReady(privateRoot);
-	const backend = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries(), undefined, home, () => {
+	const profile = await bindSnapshotBackend(privateRoot, context.cwd, sessionIdentity, session.getEntries(), undefined, home, () => {
 		context.ui.notify("pi-undo：本会话自动使用 files。只读取工作区内的 .gitignore，全局忽略规则和 .git/info/exclude 不生效。", "warning");
 	});
 	const recoveryDeadline = options.recoverForeignSessions ? options.lockDeadline?.() ?? Date.now() + COMMAND_LOCK_WAIT_MS : undefined;
@@ -142,8 +143,11 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		if (files.length === changes.files.length && directories.length === changes.directories.length) return changes;
 		return { ...changes, files, directories };
 	};
-	const discovery = backend === "files" ? new FilesystemDiscovery() : new RootDiscovery(undefined, undefined, !!home);
-	const emptyTopology = backend === "files" ? fileTopology(ownership.workspace) : emptyScopeTopology(ownership.workspace);
+	const backend = profile === "git" ? "git" : "files";
+	const discovery = backend === "files" ? new FilesystemDiscovery(profile === "files-git" ? gitFileVisibility : undefined)
+		: new RootDiscovery(undefined, undefined, !!home);
+	const repositories = discovery instanceof RootDiscovery ? discovery : undefined;
+	const emptyTopology = discovery instanceof FilesystemDiscovery ? discovery.topology(ownership.workspace) : emptyScopeTopology(ownership.workspace);
 	const initialTopology = home || options.deferRootDiscovery ? emptyTopology : await discovery.discover(context.cwd);
 	if (initialTopology.workspaceIdentity !== ownership.workspace) {
 		await discovery.dispose();
@@ -153,21 +157,21 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		ignoredPaths.length ? paths.filter((path) => !isIgnoredWorkspacePath(path)) : paths,
 	);
 	// 使用工具回执的宿主直到首次可写工具才扫描；其他宿主沿用启动拓扑和常驻缓存预热。
-	if (!home && !options.deferRootDiscovery) discovery.warmScanCache(initialTopology.workspaceIdentity);
+	if (!home && !options.deferRootDiscovery) repositories?.warmScanCache(initialTopology.workspaceIdentity);
 	const store: SnapshotStore = discovery instanceof FilesystemDiscovery
 		? new FilesystemSnapshotStore(privateRoot, discovery, sessionsRoot, ignoredPaths, home)
 		: new SnapshotStore({ storeRoot: privateRoot, discovery, sessionsRoot, ignoredPaths, home });
 	// 工具窗口内每侧的真实 HEAD 独立绑定快照，不能从当前 HEAD 或按拓扑 fingerprint 覆盖的缓存倒推。
 	const toolTopologies = new WeakMap<SnapshotManifest, RootTopology>();
 	const progress = sessionless ? undefined : new ToolProgress(await realpath(privateRoot), session, sessionIdentity, ownership, store.exactFileModes === true);
-	const trackWorktrees = backend === "git" && !home;
+	const trackWorktrees = home ? undefined : repositories;
 	const writes = new SessionFileWrites(ownership, { backend, exactModes: store.exactFileModes === true, home }, (paths) => capture(paths, undefined, true),
 		(a, b) => dependencies.changedPaths(a, b), async (a, b, paths, excluded) => {
 			const [left, right] = await allCompleted([store.loadManifest(a, { immutable: true }), store.loadManifest(b, { immutable: true })] as const);
 			return manualObservationConflicts(restore, left, right, paths, excluded);
 		}, (signal, paths) => controller!.beforeFileTool(signal, paths), trackWorktrees
-			? (run, a, b, unknown, sibling) => verifyWorktreeMerge(discovery, store, ownership, run, a, b, toolTopologies.get(a), toolTopologies.get(b), unknown, sibling)
-			: undefined, trackWorktrees ? discovery : undefined, trackWorktrees ? {
+			? (run, a, b, unknown, sibling) => verifyWorktreeMerge(trackWorktrees, store, ownership, run, a, b, toolTopologies.get(a), toolTopologies.get(b), unknown, sibling)
+			: undefined, trackWorktrees, trackWorktrees ? {
 			path: join(privateRoot, "worktree-receipts", checksum(canonicalJson(sessionIdentity)) + ".json"),
 			active: (id) => typeof id === "string" && controller?.listCheckpoints().at(-1)?.checkpointId === id,
 		} : undefined, manifest => toolTopologies.get(manifest)?.excludedWorktrees ?? [], progress?.save.bind(progress));
@@ -203,8 +207,8 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 	const discoverCapture = async (scopePaths: readonly string[] | undefined, observing: boolean) => {
 		await ownership.checkIdentity();
 		const actual = await discovery.discover(context.cwd);
-		const topology = rememberTopology(backend === "git" && useFileScope() && (observing || scopePaths?.length)
-			? await discovery.mainWorktreeTopology(actual, scopePaths) : actual);
+		const topology = rememberTopology(repositories && useFileScope() && (observing || scopePaths?.length)
+			? await repositories.mainWorktreeTopology(actual, scopePaths) : actual);
 		if (topology.workspaceIdentity !== initialTopology.workspaceIdentity) {
 			throw new Error("workspace_identity_changed: workspace root canonical path changed; run /undo-recover");
 		}
@@ -274,7 +278,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		const scope = onWorkspaceObserved ? undefined : baseline.scopePaths;
 		home?.assertScope(scope);
 		// 结算即使复用了旧的恢复基线，也不能绕开本轮临时库直接写入正式历史。
-		if (backend === "git" && useFileScope()) topology = await discovery.mainWorktreeTopology(topology, scope);
+		if (repositories && useFileScope()) topology = await repositories.mainWorktreeTopology(topology, scope);
 		rememberTopology(topology);
 		const captureOptions = {
 			onWorkspaceObserved, captureStats, topologyAlreadyValidated: true, recordScope: true,
@@ -321,7 +325,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 				const owner = await recordedSnapshotBackend(privateRoot, pending.descriptor.sessionIdentity) ?? "git";
 				recoveryBackups.push(await preserveStaleTransaction(pending, journal, async () => {
 					await persistRecoveryBoundary(privateRoot, sessionIdentity, session.getEntries().at(-1)?.id ?? null);
-				}, owner === "files" && process.platform !== "win32"));
+				}, owner !== "git" && process.platform !== "win32"));
 				preservedCurrent = true;
 			},
 		} : {}),
@@ -417,7 +421,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		...(options.recoverForeignSessions === true ? {
 			recoverForeignTransaction: async (pending) => {
 				const owner = await recordedSnapshotBackend(privateRoot, pending.descriptor.sessionIdentity) ?? "git";
-				if (owner !== backend) return {
+				if (owner !== profile) return {
 					kind: "locked" as const, operations: 0, reason: "foreign_snapshot_backend_mismatch", opId: pending.descriptor.opId,
 				};
 				return recoverForeignJournal(pending, recoveryDependencies, journal, (path) => recoveryBackups.push(path), store.exactFileModes);
@@ -928,7 +932,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (sessionless) await sessionless.flush();
 			if (customType === "pi-undo:start" || customType === "pi-undo:barrier") await progress?.clear().catch(() => {});
 			const id = await appendControlEntry(pi, session, customType,
-				backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: backend } : data);
+				backend === "files" && customType === "pi-undo:start" && isRecord(data) ? { ...data, snapshotBackend: profile } : data);
 			if (sessionless) await sessionless.flush();
 			// 只在检查点已发布后保存旁置证据；私有缓存缺失时不得凭目录名称推断来源。
 			if (id && customType === "pi-undo:checkpoint" && isRecord(data) && typeof data.checkpointId === "string") {
@@ -973,7 +977,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 		captureIncremental: async (before, scopePaths, cursor) => {
 			const paths = new Set(scopePaths);
 			const verifyChanges = async () => {
-				const changes = filterIgnoredChanges(await discovery.changesSince(context.cwd, cursor));
+				const changes = filterIgnoredChanges(await repositories?.changesSince(context.cwd, cursor));
 				if (changes?.trusted !== true || changes.instance !== cursor.instance || changes.sequence < cursor.sequence ||
 					changesNeedFullCapture([...changes.files, ...changes.directories]) ||
 					[...changes.files, ...changes.directories].some((path) => !paths.has(path))) {
@@ -990,9 +994,9 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			});
 		},
 		persistMaterializedAfter: (checkpoint, manifest) => afterIndex.save(checkpoint, manifest),
-		changeCursor: () => discovery.changeCursor(),
-		probeChanges: async (cursor) => filterIgnoredChanges(await discovery.changesSince(context.cwd, cursor)),
-		keepAlive: () => discovery.keepAlive(),
+		changeCursor: () => repositories?.changeCursor(),
+		probeChanges: async (cursor) => filterIgnoredChanges(await repositories?.changesSince(context.cwd, cursor)),
+		keepAlive: () => repositories?.keepAlive(),
 		captureSafety: async (referenceManifestId, targetManifestId, scopePaths) => {
 			home?.assertScope(scopePaths);
 			const [reference, target] = await allCompleted([
@@ -1090,7 +1094,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (totalMs < 1_000 && (result.code === "ok" || result.code === "noop")) return;
 			await writeJsonAtomic(join(privateRoot, "diagnostics", `${manager.getSessionId()}-latest.json`), {
 				schemaVersion: 1, opId, action, code: result.code, totalMs, phases, restoreTimings,
-				backend, changedFiles: result.changedFiles, retainedFiles: result.retainedFiles ?? 0,
+				backend: profile, changedFiles: result.changedFiles, retainedFiles: result.retainedFiles ?? 0,
 				history: controller?.history(), historyPaused: controller?.isHistoryPaused(),
 				operationTimings: result.timings ?? [], settlement: result.settlement ?? null, processes: diagnostics,
 			});
@@ -1119,7 +1123,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			const recovered = Object.values(settlement.captureStats ?? {}).some(s => s.firstFailures > 0);
 			if (!recovered && settlement.outcome === "ok" && !settlement.failureCode && settlement.durationMs < 1_000 && settlement.fastPath === undefined) return;
 			await writeJsonAtomic(join(privateRoot, "diagnostics", `${manager.getSessionId()}-settlement-diagnostic.json`), {
-				schemaVersion: 1, backend,
+				schemaVersion: 1, backend: profile,
 				settlement,
 			});
 		},
@@ -1211,7 +1215,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 					if (await realpath(privateRoot) !== originRoot || await prospectiveCanonicalPath(expected) !== expected) {
 						throw new Error("快照目录已变化");
 					}
-					return backend + " · " + await store.sweepObjects(ownership.workspace, action === "collect", deadline, mode);
+					return profile + " · " + await store.sweepObjects(ownership.workspace, action === "collect", deadline, mode);
 				} finally {
 					if (operationHasUnconfirmedExit()) activeController.markRecoveryRequired("maintenance_process_exit_unconfirmed");
 					else await lease?.release();

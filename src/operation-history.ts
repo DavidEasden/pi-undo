@@ -1,13 +1,14 @@
 import { dirname } from "node:path/posix";
 
-import { canonicalJson, checksum } from "./encoding.ts";
+import { assertManifest, canonicalJson, checksum } from "./encoding.ts";
 import { decodeFileVersions } from "./file-history-index.ts";
 import { LARGE_BLOB } from "./git-object-analysis.ts";
-import type { ManifestId, SnapshotManifest } from "./model.ts";
+import { FILES_IGNORE_POLICY, type ManifestId, type SnapshotManifest } from "./model.ts";
 import { checkOperation } from "./operation-context.ts";
-import { changeType, checkImage, makeDelta, MAX_DELTA_FILE, replay, validImage, type Delta, type Image } from "./operation-delta.ts";
+import { changeType, checkImage, makeDelta, MAX_DELTA_FILE, replay, validImage, type Delta, type Image, type ImageFormat } from "./operation-delta.ts";
 
 export const OPERATIONS = "pi-undo:operations-v1";
+export const FILE_OPERATIONS = "pi-undo:files-operations-v1";
 export const MAX_DEPTH = 8;
 export interface Step {
 	path: string;
@@ -35,18 +36,18 @@ function image(entry: Image): Image {
 }
 
 /** 只配对一进一出的同一内容；有歧义就独立记增删，不把复制推断成移动。 */
-export function classify(paths: readonly string[], left: Images, right: Images) {
+export function classify(paths: readonly string[], left: Images, right: Images, format: ImageFormat = "git") {
 	const removed = new Map<string, string | null>(), added = new Set<string>(), multiple = new Set<string>();
 	const steps: Step[] = [];
 	for (const path of paths) {
 		const a = left.get(path), b = right.get(path);
-		if ((a && !validImage(a)) || (b && !validImage(b))) throw new Error("操作只接受常规文件");
+		if ((a && !validImage(a, format)) || (b && !validImage(b, format))) throw new Error("操作只接受常规文件");
 		if (a && !b) removed.set(a.objectId, removed.has(a.objectId) ? null : path);
 		if (!a && b) {
 			if (added.has(b.objectId)) multiple.add(b.objectId);
 			added.add(b.objectId);
 		}
-		steps.push({ path, kind: a && b ? changeType(a, b) : a ? "delete" : b ? "create" : "keep",
+		steps.push({ path, kind: a && b ? changeType(a, b, format) : a ? "delete" : b ? "create" : "keep",
 			...(a && { before: image(a) }), ...(b && { after: image(b) }) });
 	}
 	for (const step of steps) {
@@ -72,16 +73,17 @@ export function needsReplay(step: Step | undefined): boolean {
 export async function encodeOperations(base: ManifestId, target: SnapshotManifest, left: Images, right: Images,
 	read: ReadImage, depth: number, virtual: (path: string) => boolean, allowDeferred = false) {
 	const { scopePaths, ...metadata } = target;
+	const format = target.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY ? "files" : "git";
 	if (!scopePaths?.length || depth > MAX_DEPTH || base === target.manifestId ||
-		[left, right].some(files => [...files.values()].some(e => !validImage(e)))) return;
-	const steps = classify(scopePaths, left, right);
+		[left, right].some(files => [...files.values()].some(e => !validImage(e, format)))) return;
+	const steps = classify(scopePaths, left, right, format);
 	// 起点与上一轮终点可能只有清单 ID 不同。沿用已有补丁，不复制中间正文或再次写入补丁。
 	for (const step of steps) {
 		if (step.before && (step.kind === "keep" || step.kind === "chmod") && virtual(step.path)) step.reuse = true;
 	}
 	if (steps.every(step => step.kind === "keep" && !step.reuse)) return;
 	let budget = 64 * 1024 ** 2, remaining = 128, space = 4 * 1024 ** 2;
-	if (allowDeferred && canDefer(steps)) steps[0]!.deferred = true;
+	if (format === "git" && allowDeferred && canDefer(steps)) steps[0]!.deferred = true;
 	for (const step of steps) {
 		checkOperation();
 		if (step.kind !== "rewrite" || remaining <= 0 || space <= 0) continue;
@@ -90,15 +92,15 @@ export async function encodeOperations(base: ManifestId, target: SnapshotManifes
 		budget -= a.size + b.size;
 		remaining--;
 		const left = Buffer.from(await read(path, a, false)), right = Buffer.from(await read(path, b, true));
-		checkImage(a, left); checkImage(b, right);
-		const delta = makeDelta(left, right);
+		checkImage(a, left, format); checkImage(b, right, format);
+		const delta = makeDelta(left, right, format);
 		if (!delta || delta.data.length > space) continue;
-		if (!replay(delta, a, b, left).equals(right) || !replay(delta, a, b, right, true).equals(left)) throw new Error("增量回放不一致");
+		if (!replay(delta, a, b, left, false, format).equals(right) || !replay(delta, a, b, right, true, format).equals(left)) throw new Error("增量回放不一致");
 		step.kind = delta.kind;
 		step.delta = delta;
 		space -= delta.data.length;
 	}
-	const body = { format: OPERATIONS, metadata, base, depth, steps };
+	const body = { format: format === "files" ? FILE_OPERATIONS : OPERATIONS, metadata, base, depth, steps };
 	const bytes = Buffer.from(canonicalJson({ ...body, digest: checksum(canonicalJson(body)) }));
 	return { bytes, steps };
 }
@@ -107,20 +109,24 @@ export async function encodeOperations(base: ManifestId, target: SnapshotManifes
 export function decodeOperations(value: { format: string; metadata: SnapshotManifest; base: ManifestId; depth: number; steps: Step[]; digest: string }) {
 	const { digest, ...body } = value;
 	const { metadata, base, depth, steps } = body;
-	if (body.format !== OPERATIONS || !Array.isArray(steps) || !steps.length || typeof base !== "string" || !/^[a-f0-9]{64}$/.test(base) ||
+	const files = body.format === FILE_OPERATIONS;
+	if (files !== (metadata.roots[0]?.ignorePolicy === FILES_IGNORE_POLICY) || (!files && body.format !== OPERATIONS) ||
+		!Array.isArray(steps) || !steps.length || typeof base !== "string" || !/^[a-f0-9]{64}$/.test(base) ||
 		base === metadata.manifestId || !Number.isInteger(depth) || depth < 1 || depth > MAX_DEPTH ||
 		checksum(canonicalJson(body)) !== digest) throw new Error("操作日志校验失败");
 	const left = new Map<string, Image>(), right = new Map<string, Image>();
-	const decoded = decodeFileVersions({ metadata, versions: steps.map(({ path, before, after }) => {
+	const versions = steps.map(({ path, before, after }): [string] | [string, number, string, number] => {
 		if (before) left.set(path, before);
 		if (!after) return [path];
 		right.set(path, after);
 		return [path, after.mode, after.objectId, after.size];
-	}) });
-	const expected = classify(decoded.value.scopePaths!, left, right);
+	});
+	// files 仍保留实体树，按其规范编码核对每条操作，不能使用 Git 的树 ID 或模式归一化。
+	const decoded = files ? decodeFileTree(metadata, steps) : decodeFileVersions({ metadata, versions });
+	const expected = classify(decoded.value.scopePaths!, left, right, files ? "files" : "git");
 	for (const [i, step] of steps.entries()) {
 		const item = expected[i]!;
-		if (step.deferred && canDefer(expected)) item.deferred = true;
+		if (!files && step.deferred && canDefer(expected)) item.deferred = true;
 		if (step.reuse && item.before && (item.kind === "keep" || item.kind === "chmod")) item.reuse = true;
 		if (step.delta && item.kind === "rewrite" && ["append", "insert", "replace", "remove", "binary"].includes(step.delta.kind)) {
 			item.kind = step.delta.kind;
@@ -130,4 +136,13 @@ export function decodeOperations(value: { format: string; metadata: SnapshotMani
 	}
 	const operations: Operations = { base, depth, steps: new Map(steps.map(s => [s.path, s])) };
 	return { ...decoded, operations };
+}
+
+function decodeFileTree(metadata: SnapshotManifest, steps: Step[]) {
+	const value = assertManifest({ ...metadata, scopePaths: steps.map(s => s.path) });
+	const leaves = steps.flatMap(({ path, after }) => after ? [{ relativePath: path, kind: "file", mode: after.mode,
+		blobId: after.objectId, size: after.size }] : []);
+	if (metadata.scopePaths !== undefined || value.roots.length !== 1 || value.roots[0]!.ignoredPresentPaths.length ||
+		value.roots[0]!.treeId !== checksum(canonicalJson(leaves))) throw new Error("操作与文件树不匹配");
+	return { value, index: undefined, stamps: undefined };
 }

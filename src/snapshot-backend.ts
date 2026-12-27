@@ -11,9 +11,11 @@ import type { SessionEntry } from "./session-state.ts";
 import { isWithin, prospectiveCanonicalPath } from "./snapshot-store.ts";
 
 export type SnapshotBackend = "git" | "files";
+/** 会话标记同时固定内容格式和可见性规则，不能在重启后悄悄扩大范围。 */
+export type SnapshotProfile = SnapshotBackend | "files-git";
 
-function parse(value: unknown): SnapshotBackend {
-	if (value !== "files" && value !== "git") throw new Error("未知快照后端，历史格式仅支持 git 或 files，新会话也可指定 auto");
+function parse(value: unknown): SnapshotProfile {
+	if (value !== "files" && value !== "git" && value !== "files-git") throw new Error("未知快照后端，仅支持 git、files 或 files-git，新会话也可指定 auto");
 	return value;
 }
 
@@ -62,13 +64,13 @@ function markerName(identity: SessionFileIdentity): string {
 	return `snapshot-backends/${checksum(canonicalJson(identity))}`;
 }
 
-export async function recordedSnapshotBackend(privateRoot: string, identity: SessionFileIdentity): Promise<SnapshotBackend | undefined> {
+export async function recordedSnapshotBackend(privateRoot: string, identity: SessionFileIdentity): Promise<SnapshotProfile | undefined> {
 	const name = markerName(identity);
 	await assertNoSymlinkEscape(privateRoot, name);
 	const path = join(privateRoot, name);
 	try {
 		const metadata = await lstat(path);
-		if (!metadata.isFile() || metadata.size > 8) throw new Error("会话快照后端标记无效");
+		if (!metadata.isFile() || metadata.size > 9) throw new Error("会话快照后端标记无效");
 		return parse(await readFile(path, "utf8"));
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -120,13 +122,13 @@ export async function sessionPrivateRoot(sessionFile: string | undefined, sessio
 /** 会话固定一种格式。标记与首个 start 分别防止并发选择和重启时把旧历史猜成另一种格式。 */
 export async function bindSnapshotBackend(privateRoot: string, workspace: string, identity: SessionFileIdentity,
 	entries: readonly Pick<SessionEntry, "type" | "customType" | "data">[], requested = process.env.PI_UNDO_SNAPSHOT_BACKEND,
-	home?: HomeWorkspace, onAutoFiles?: () => void): Promise<SnapshotBackend> {
+	home?: HomeWorkspace, onAutoFiles?: () => void): Promise<SnapshotProfile> {
 	const explicit = requested === undefined || requested === "auto" ? undefined : parse(requested);
 	const base = await prospectiveCanonicalPath(privateRoot);
 	const root = await realpath(workspace);
 	if (isWithin(root, base) && !home?.allows(root, base)) throw new Error("私有 store 不能位于 workspace 内");
 	const recorded = await recordedSnapshotBackend(base, identity);
-	const kinds = new Set<SnapshotBackend>();
+	const kinds = new Set<SnapshotProfile>();
 	let hasHistory = false;
 	for (const entry of entries) {
 		if (entry.type !== "custom" || typeof entry.customType !== "string" || !entry.customType.startsWith("pi-undo:")) continue;
@@ -142,6 +144,10 @@ export async function bindSnapshotBackend(privateRoot: string, workspace: string
 	const auto = kinds.size === 0 && requested === "auto";
 	const backend = kinds.values().next().value ?? (auto ? await autoBackend(root, !!home) : "git");
 	if (recorded === undefined) {
+		if (backend === "files-git" && !hasHistory) {
+			const marker = await lstat(join(root, ".git")).catch(() => undefined);
+			if (!marker?.isDirectory() && !marker?.isFile()) throw new Error("files-git 需要从 Git 工作树根目录启动");
+		}
 		// 原子硬链接只允许一个选择获胜；不能覆盖另一进程刚刚建立的历史格式。
 		await writeContentAddressed(join(base, markerName(identity)), Buffer.from(backend), 0o600);
 		await fsyncDirectory(base);

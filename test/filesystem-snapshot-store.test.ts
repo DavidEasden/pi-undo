@@ -4,17 +4,20 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as atomic from "../src/atomic-fs.ts";
-import { checksum } from "../src/encoding.ts";
+import { canonicalJson, checksum } from "../src/encoding.ts";
 import { FilesystemSnapshotStore } from "../src/filesystem-snapshot-store.ts";
-import { captureWorkspaceLeaves, FilesystemDiscovery } from "../src/filesystem-workspace.ts";
+import { captureWorkspaceLeaves, FileScope, FilesystemDiscovery } from "../src/filesystem-workspace.ts";
+import { gitFileVisibility } from "../src/git-file-visibility.ts";
 import { GitRunError, GitRunner } from "../src/git-runner.ts";
+import type { SnapshotManifest } from "../src/model.ts";
 import { NativeSmallObjectPublisher } from "../src/native-small-objects.ts";
 import { createOperationScope, runWithOperationContext } from "../src/operation-context.ts";
+import { FILE_OPERATIONS, MAX_DEPTH } from "../src/operation-history.ts";
 import { RestoreEngine } from "../src/restore-engine.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { bindSnapshotBackend, recordedSnapshotBackend, sessionPrivateRoot } from "../src/snapshot-backend.ts";
 import { isWithin, SnapshotStore } from "../src/snapshot-store.ts";
-import { createNestedRepo, writeFile as fixtureFile } from "./fixtures.ts";
+import { createGitRepo, createNestedRepo, runGit, writeFile as fixtureFile } from "./fixtures.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -529,6 +532,140 @@ describe("文件快照后端", () => {
 		await expect(reopened.loadManifest(m.manifestId)).rejects.toMatchObject({ code: "manifest_not_found" });
 		expect((await reopened.loadManifest(kept.manifestId)).scopePaths).toEqual(["a"]);
 		expect(Buffer.from(await reopened.readBlob(kept.manifestId, ".", checksum("原文"), "a")).toString()).toBe("原文");
+	});
+
+	it("文件增量按路径校验两端，保留权限，损坏的补丁或基线不能靠缓存通过", async () => {
+		const { cwd, privateRoot, discovery, store, topology } = await fixture();
+		const path = join(cwd, "a"), scope = ["a", "b"], body = Buffer.alloc(128 * 1024, 0xff);
+		const changed = Buffer.from(body);
+		changed[1721] = 1;
+		await writeFile(path, body, { mode: 0o600 });
+		await writeFile(join(cwd, "b"), "b");
+		const base = await store.capture(topology, scope, { recordScope: true });
+		await writeFile(path, changed);
+		if (process.platform !== "win32") await chmod(path, 0o640);
+		const target = await store.persistObservation(await store.observe(topology, scope, {}), scope, { base });
+		await store.discardObservations();
+		const stores = join(privateRoot, "files-v1", "stores"), dir = join(stores, (await readdir(stores))[0]!);
+		const file = join(dir, "manifests", target.manifestId + ".json"), original = await readFile(file);
+		const log = JSON.parse(original.toString());
+		expect(log).toMatchObject({ format: FILE_OPERATIONS, depth: 1, steps: [{ kind: "binary" }, { kind: "keep" }] });
+		if (process.platform !== "win32") expect(log.steps[0]).toMatchObject({ before: { mode: 0o100600 }, after: { mode: 0o100640 } });
+		expect(await readdir(join(dir, "blobs"))).not.toContain(checksum(changed));
+		const reopened = new FilesystemSnapshotStore(privateRoot, discovery);
+		const read = async () => Buffer.from(await reopened.readBlob(target.manifestId, ".", checksum(changed), "a"));
+		expect((await read()).equals(changed)).toBe(true);
+		const { digest: _, ...broken } = log;
+		broken.steps[0].delta.data = "";
+		await writeFile(file, canonicalJson({ ...broken, digest: checksum(canonicalJson(broken)) }));
+		await expect(read()).rejects.toThrow();
+		await expect(reopened.assertComplete(target.manifestId)).rejects.toThrow();
+		await writeFile(file, original);
+		await writeFile(join(dir, "blobs", checksum(body)), Buffer.alloc(body.length));
+		await expect(reopened.assertComplete(target.manifestId)).rejects.toThrow("摘要");
+		await writeFile(join(dir, "blobs", checksum(body)), body);
+		const overlay = await reopened.patchFileImages(topology, target, new Map([["b", null]]));
+		await reopened.assertComplete(overlay.manifestId);
+		expect(reopened.isOperation(overlay)).toBe(false);
+	});
+
+	it("相同目标内容仍逐路径核验补丁，临时观察不能成为正式基线", async () => {
+		const { cwd, store, topology, privateRoot } = await fixture();
+		const paths = ["a", "b"], content = "v".repeat(8192);
+		for (const p of paths) await fixtureFile(cwd, p, content + p);
+		const observed = await store.observe(topology, paths, {});
+		const base = await store.persistObservation(observed, paths, { reuse: observed.manifestId });
+		await store.discardObservations();
+		await store.assertComplete(base.manifestId);
+		for (const p of paths) await fixtureFile(cwd, p, content);
+		const after = await store.persistObservation(await store.observe(topology, paths, {}), paths, { base });
+		await store.discardObservations();
+		const requests = paths.map(relativePath => ({ rootPath: ".", relativePath, blobId: checksum(content) }));
+		expect(await SnapshotStore.readBlobs(store, after.manifestId, requests)).toHaveLength(2);
+		const stores = join(privateRoot, "files-v1", "stores");
+		await rm(join(stores, (await readdir(stores))[0]!, "blobs", checksum(content + "a")));
+		await expect(SnapshotStore.readBlobs(store, after.manifestId, requests)).rejects.toThrow();
+		await store.assertComplete(after.manifestId, ["b"]);
+	});
+
+	it("文件增量达到深度上限后重新锚定，回收后两条链均可独立读取", async () => {
+		const { cwd, privateRoot, discovery, store, topology } = await fixture();
+		const path = join(cwd, "a"), scope = ["a"], body = "a".repeat(8192);
+		await writeFile(path, body);
+		const versions: SnapshotManifest[] = [];
+		for (let i = 0; i <= MAX_DEPTH; i++) {
+			const prior = versions.at(-1);
+			const base = await store.persistObservation(await store.observe(topology, scope, {}), scope, { reuse: prior?.manifestId });
+			if (prior) expect(base.manifestId === prior.manifestId).toBe(i < MAX_DEPTH);
+			await writeFile(path, body + "b".repeat(i + 1));
+			versions.push(await store.persistObservation(await store.observe(topology, scope, {}), scope, { base }));
+			await store.discardObservations();
+		}
+		await store.sweepObjects(cwd, true, Date.now() + 10_000);
+		const reopened = new FilesystemSnapshotStore(privateRoot, discovery);
+		for (const [i, version] of versions.entries()) {
+			const expected = body + "b".repeat(i + 1);
+			expect(Buffer.from(await reopened.readBlob(version.manifestId, ".", checksum(expected), "a")).toString()).toBe(expected);
+		}
+		const stores = join(privateRoot, "files-v1", "stores");
+		expect(await readdir(join(stores, (await readdir(stores))[0]!, "blobs"))).toHaveLength(2);
+	});
+
+	it("files-git 使用真实索引和仓库忽略规则，嵌套根、未检出的子模块及新忽略目标不可接管", async () => {
+		const { cwd, root, privateRoot } = await fixture();
+		await createGitRepo(cwd);
+		await createNestedRepo(cwd, "nested");
+		await fixtureFile(cwd, ".gitignore", "vendor/\n*.tmp\n!allowed.tmp\n");
+		await fixtureFile(cwd, ".git/info/exclude", "private\n");
+		await fixtureFile(root, "global", "*.secret\n");
+		await runGit(cwd, ["config", "core.excludesFile", join(root, "global")]);
+		for (const path of ["vendor/a", "vendor/b", "private", "x.secret", "allowed.tmp", "x.tmp"]) await fixtureFile(cwd, path, path);
+		await runGit(cwd, ["add", "-f", "vendor/a"]);
+		await runGit(cwd, ["update-index", "--add", "--cacheinfo", "160000", (await runGit(cwd, ["rev-parse", "HEAD"])).trim(), "module"]);
+		const discovery = new FilesystemDiscovery(gitFileVisibility);
+		const topology = await discovery.discover(cwd), store = new FilesystemSnapshotStore(privateRoot, discovery);
+		const snapshot = await store.capture(topology);
+		expect(await store.listVisibleLeafPaths(topology)).toEqual([".gitignore", "README.md", "allowed.tmp", "vendor/a"]);
+		expect(snapshot.roots[0]!.ignoredPresentPaths).toEqual(["nested", "private", "vendor/b", "x.secret", "x.tmp"]);
+		const mutate = (path: string, directory = false) => store.assertMutablePaths(topology, [{ path, directory, removing: false, fileModes: [] }]);
+		await mutate("vendor/a");
+		await expect(mutate("nested/new-dir", true)).rejects.toThrow("忽略");
+		for (const path of ["vendor/b", "nested/README.md", "module/file", "future.secret"]) await expect(mutate(path)).rejects.toThrow("忽略");
+		const scan = await discovery.scan(cwd, new FileScope(cwd, ["allowed.tmp"]), new Set(), true, new Set());
+		await fixtureFile(cwd, ".gitignore", "*.tmp\n");
+		await expect(scan.verify()).rejects.toThrow("忽略规则发生变化");
+		const git = vi.spyOn(GitRunner.prototype, "run").mockRejectedValue(new Error("Git 不可用"));
+		await expect(store.capture(topology)).rejects.toThrow();
+		expect(git).toHaveBeenCalled();
+		git.mockClear();
+		await store.assertComplete(snapshot.manifestId);
+		expect(git).not.toHaveBeenCalled();
+	});
+
+	it("files-git 同层目录共用一次忽略查询，不能与 files 混用恢复计划", async () => {
+		const { cwd, privateRoot, store, topology, engine } = await fixture();
+		await createGitRepo(cwd);
+		for (let i = 0; i < 20; i++) await fixtureFile(cwd, "dir-" + i + "/a", "a");
+		const plain = await store.capture(topology);
+		const discovery = new FilesystemDiscovery(gitFileVisibility);
+		const aware = new FilesystemSnapshotStore(privateRoot, discovery);
+		const git = vi.spyOn(GitRunner.prototype, "run");
+		const snapshot = await aware.capture(await discovery.discover(cwd));
+		expect(git.mock.calls.filter(([args]) => args.includes("ls-files"))).toHaveLength(2);
+		expect(git.mock.calls.filter(([args]) => args.includes("check-ignore"))).toHaveLength(3);
+		await expect(engine.plan(plain, snapshot)).rejects.toThrow("可见性");
+	});
+
+	it("files-git 标记和会话记录均固定可见性，不能用普通 files 恢复", async () => {
+		const { cwd, privateRoot } = await fixture();
+		const identity = { path: join(privateRoot, "session"), headerChecksum: checksum("test") };
+		await expect(bindSnapshotBackend(privateRoot, cwd, identity, [], "files-git")).rejects.toThrow("工作树根");
+		await createGitRepo(cwd);
+		expect(await bindSnapshotBackend(privateRoot, cwd, identity, [], "files-git")).toBe("files-git");
+		expect(await bindSnapshotBackend(privateRoot, cwd, identity, [], "auto")).toBe("files-git");
+		await expect(bindSnapshotBackend(privateRoot, cwd, identity, [], "files")).rejects.toThrow("不同格式");
+		const start = { type: "custom", customType: "pi-undo:start", data: { snapshotBackend: "files-git" } };
+		await expect(bindSnapshotBackend(privateRoot, cwd, { ...identity, path: "other" }, [start], "files")).rejects.toThrow("不同格式");
 	});
 
 	it("Git 与文件清单不串库，旧会话不能通过环境变量改写历史格式", async () => {

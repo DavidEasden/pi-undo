@@ -3,9 +3,11 @@ import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { checksum } from "../src/encoding.ts";
+import { FILE_OPERATIONS } from "../src/operation-history.ts";
 import { GitRunner } from "../src/git-runner.ts";
 import { JournalStore } from "../src/journal.ts";
-import { createGitRepo, createNestedRepo, readGitMetadata, writeFile } from "./fixtures.ts";
+import { createGitRepo, createNestedRepo, readGitMetadata, runGit, writeFile } from "./fixtures.ts";
 import { closeHarness, createHarness, createTempRoot, readValue, setUpRun, waitForRecoveryDrain } from "./pi-sdk.fixture.ts";
 
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
@@ -99,6 +101,57 @@ describe("无 Git 的真实 Pi SDK 撤销", () => {
 			await h.session.prompt("/redo");
 			expect(await readValue(workspace)).toBe("after\n");
 			expect(git.mock.calls.map(([args]) => args)).toEqual(marker ? [["--version"]] : []);
+		} finally { await closeHarness(h, sessionDir); }
+	});
+
+	it.each(["files", "files-git"])("%s 连续小改动只存一份正文，重启跨轮撤销重做，不用 Git 存取历史", async profile => {
+		const { workspace, agentDir, sessionDir } = await createTempRoot();
+		const body = "0123456789abcdef".repeat(512) + "\n";
+		await writeFile(workspace, "value.txt", body);
+		if (profile === "files-git") {
+			await createGitRepo(workspace);
+			await writeFile(workspace, ".gitignore", "value.txt\n");
+			await runGit(workspace, ["add", "-f", "value.txt"]);
+		}
+		const metadata = profile === "files-git" && await readGitMetadata(workspace);
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", profile);
+		vi.stubEnv("PI_UNDO_FULL_CAPTURE", "0");
+		const git = vi.spyOn(GitRunner.prototype, "run");
+		let h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.create(workspace, sessionDir) });
+		try {
+			for (const suffix of ["甲", "甲乙"]) {
+				setUpRun(h.faux, "value.txt", body + suffix, "完成");
+				await h.session.prompt("修改");
+			}
+			const checkpoints = h.runtime().controller.listCheckpoints();
+			expect(checkpoints, JSON.stringify(h.notices).slice(-400)).toHaveLength(2);
+			expect(checkpoints[1]!.beforeManifestId).toBe(checkpoints[0]!.afterManifestId);
+			const root = join(sessionDir, ".pi-undo"), stores = join(root, "files-v1", "stores");
+			const dir = join(stores, (await readdir(stores))[0]!);
+			expect(await readdir(root)).not.toContain("stores");
+			expect(await readdir(dir)).not.toContain("roots");
+			expect(await readdir(join(dir, "blobs"))).toEqual([checksum(body)]);
+			const bytes = await readFile(join(dir, "manifests", checkpoints[1]!.afterManifestId + ".json"));
+			expect(JSON.parse(bytes.toString())).toMatchObject({ format: FILE_OPERATIONS, depth: 2, steps: [{ kind: "append" }] });
+			expect(bytes.length).toBeLessThan(4096);
+			const file = h.session.sessionFile!;
+			await closeHarness(h, sessionDir);
+			delete process.env.PI_UNDO_SNAPSHOT_BACKEND;
+			h = await createHarness({ workspace, agentDir, sessionManager: SessionManager.open(file) });
+			const beforeDiff = git.mock.calls.length;
+			await h.session.prompt("/diff");
+			expect(git).toHaveBeenCalledTimes(beforeDiff);
+			for (const [cmd, suffix] of [["/undo", "甲"], ["/undo", ""], ["/redo", "甲"], ["/redo", "甲乙"]]) {
+				await h.session.prompt(cmd);
+				expect((await readValue(workspace)) === body + suffix, JSON.stringify(h.notices).slice(-400)).toBe(true);
+			}
+			if (profile === "files") expect(git).not.toHaveBeenCalled();
+			else {
+				expect(git).toHaveBeenCalled();
+				expect(git.mock.calls.every(([args, options]) => options?.cwd === workspace &&
+					(args.includes("ls-files") || args.includes("check-ignore")))).toBe(true);
+				expect(await readGitMetadata(workspace)).toEqual(metadata);
+			}
 		} finally { await closeHarness(h, sessionDir); }
 	});
 

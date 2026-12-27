@@ -95,11 +95,14 @@ export class RootDiscoveryError extends Error {
 	}
 }
 
-export interface RootDiscovery {
+/** 恢复只依赖工作区身份；仅多根工作区需要额外核验旁置工作树。 */
+export interface WorkspaceDiscovery {
 	discover(workspaceRoot: string, reason?: RootDiscoveryReason): Promise<RootTopology>;
+	mainWorktreeTopology?(topology: RootTopology, paths?: readonly string[]): Promise<RootTopology>;
+	dispose(): Promise<void>;
 }
 
-export class RootDiscovery {
+export class RootDiscovery implements WorkspaceDiscovery {
 	private readonly git: GitRunner;
 	private readonly useGitBatch: boolean;
 	private lastDirectoryCount: number | undefined;
@@ -879,7 +882,7 @@ async function directoryTreeContainsFile(directory: string): Promise<boolean> {
 	return false;
 }
 
-function cleanGitEnvironment(): Readonly<Record<string, string | undefined>> {
+export function cleanGitEnvironment(): Readonly<Record<string, string | undefined>> {
 	return {
 		GIT_DIR: undefined,
 		GIT_WORK_TREE: undefined,
