@@ -8,8 +8,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { systemExternalCandidatePaths } from "../src/external-directory.ts";
 import { GitRunner } from "../src/git-runner.ts";
 import { JournalStore } from "../src/journal.ts";
+import { checkOperation, currentOperationContext } from "../src/operation-context.ts";
 import { RootDiscovery } from "../src/root-discovery.ts";
 import { SnapshotStore } from "../src/snapshot-store.ts";
+import { createGitRepo } from "./fixtures.ts";
 import {
 	closeHarness,
 	createFreshHarness,
@@ -278,6 +280,49 @@ describe("真实 Pi SDK", () => {
 			await closeHarness(harness, temp.sessionDir);
 		}
 	});
+
+	it.for(["files", "files-git", "git"])("%s 首次写入前撤销会取消慢扫描，不会撤回上一轮文件", async (backend, { onTestFinished }) => {
+		vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);
+		onTestFinished(() => { vi.unstubAllEnvs(); });
+		const temp = await createTempRoot();
+		if (backend === "files-git") await createGitRepo(temp.workspace);
+		const h = await createHarness({ ...temp, sessionManager: SessionManager.create(temp.workspace, temp.sessionDir), mode: "tui" });
+		let release!: () => void, entered!: (signal: AbortSignal) => void;
+		const gate = new Promise<void>(r => { release = r; });
+		const ready = new Promise<AbortSignal>(r => { entered = r; });
+		let run: Promise<void> | undefined, undo: Promise<void> | undefined;
+		try {
+			setUpRun(h.faux, "value.txt", "上一轮", "完成");
+			await h.session.prompt("第一轮");
+			await h.runtime().controller.agentSettled();
+			// 模拟等到取消才退出的扫描；测试本身不依赖磁盘速度。
+			using scan = vi.spyOn(SnapshotStore.prototype, "observe").mockImplementationOnce(async () => {
+				const signal = currentOperationContext()!.signal;
+				signal.addEventListener("abort", release, { once: true });
+				entered(signal);
+				await gate;
+				checkOperation();
+				throw new Error("扫描未收到取消信号");
+			});
+			setUpRun(h.faux, "value.txt", "不能写入", "完成");
+			run = h.session.prompt("中断第二轮");
+			const signal = await ready;
+			if (backend === "git") await h.session.abort();
+			undo = h.session.prompt("/undo");
+			await vi.waitFor(() => expect(signal.aborted).toBe(true), { timeout: 3_000 });
+			await Promise.all([run, undo]);
+			expect(h.notices.at(-1)?.text).toContain("ok files:0");
+			expect(h.runtime().controller.captureFailed()).toBe(false);
+			expect(h.runtime().controller.history()).toEqual({ undoCount: 1, redoCount: 1, locked: false });
+			expect(await readValue(temp.workspace)).toBe("上一轮");
+			await h.session.prompt("/redo");
+			expect(h.runtime().controller.listCheckpoints().at(-1)).toMatchObject({ rawPrompt: "中断第二轮", changedPaths: [] });
+			expect(await readValue(temp.workspace)).toBe("上一轮");
+		} finally {
+			release(); await Promise.allSettled([run, undo]); await closeHarness(h, temp.sessionDir);
+		}
+	});
+
 	describe.each(["files", "git"])("%s 重做后的逻辑历史", (backend) => {
 		it.for(["重启", "/undo-recover"])("连续两轮重做后%s仍可撤回到最初状态", async (mode, { onTestFinished }) => {
 			vi.stubEnv("PI_UNDO_SNAPSHOT_BACKEND", backend);

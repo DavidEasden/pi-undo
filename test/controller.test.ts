@@ -960,6 +960,81 @@ describe("UndoController", () => {
 		await controller.dispose();
 	});
 
+	it.each([false, true])("取消首个预检仍等在途读取释放锁，空清单失败也不误撤上一轮（失败=%s）", async (failEmpty) => {
+		let release!: () => void, entered!: (signal: AbortSignal) => void;
+		const gate = new Promise<void>(r => { release = r; });
+		const ready = new Promise<AbortSignal>(r => { entered = r; });
+		const unlock = vi.fn(async () => {});
+		const empty = vi.fn(async () => {
+			if (failEmpty) throw new Error("空清单无法落盘");
+			return manifest("e");
+		});
+		const deps = dependencies({
+			requiresToolProof: () => true, captureSessionOnly: empty,
+			takeToolWrites: async () => ({ files: new Map(), versions: new Map(), opaque: false }),
+			acquireWorkspaceLock: async () => ({ release: unlock }),
+			captureObservedInput: async () => {
+				entered(currentOperationContext()!.signal);
+				await gate;
+				return manifest("a");
+			},
+		});
+		const controller = new UndoControllerImpl(deps, { undoStack: [checkpointWithPaths([])] });
+		try {
+			controller.beginInput("不应跳过本轮", { streaming: false });
+			await controller.commitInput();
+			const tool = new AbortController();
+			const waiting = controller.beforeFileTool(tool.signal);
+			const signal = await ready;
+			tool.abort(); await waiting;
+			expect(signal.aborted).toBe(false);
+			const undo = controller.undo(), settled = controller.agentSettled();
+			await vi.waitFor(() => expect(signal.aborted).toBe(true));
+			expect(unlock).not.toHaveBeenCalled();
+			expect(empty).not.toHaveBeenCalled();
+			expect(deps.calls).not.toContain("navigate");
+			release(); await settled;
+			expect(await undo).toMatchObject(failEmpty ? { code: "capture_failed" } : { code: "ok", refillPrompt: "不应跳过本轮" });
+			expect(unlock.mock.invocationCallOrder[0]).toBeLessThan(empty.mock.invocationCallOrder[0]!);
+			expect(controller.history()).toEqual({ undoCount: 1, redoCount: failEmpty ? 0 : 1, locked: false });
+		} finally { release(); await controller.dispose(); }
+	});
+
+	it.each(["已放行", "有未核验项", "版本发布中"])("首个预检%s时，结算不能取消共享的文件基线", async (state) => {
+		let release!: () => void, entered!: (signal: AbortSignal) => void;
+		const gate = new Promise<void>(r => { release = r; });
+		const ready = new Promise<AbortSignal>(r => { entered = r; });
+		const empty = vi.fn(async () => manifest("e"));
+		const controller = new UndoControllerImpl(dependencies({
+			requiresToolProof: () => true, captureSessionOnly: empty,
+			takeToolWrites: async () => ({ files: new Map(), versions: new Map(), opaque: false,
+				...(state === "有未核验项" ? { unverified: new Set(["a"]) } : {}),
+				...(state === "版本发布中" ? { versionsReady: gate } : {}),
+			}),
+			captureObservedInput: async (_, observed) => {
+				if (state === "已放行") observed();
+				entered(currentOperationContext()!.signal);
+				await gate;
+				return manifest("a");
+			},
+		}));
+		try {
+			controller.beginInput("不能放弃基线", { streaming: false });
+			await controller.commitInput();
+			const tool = new AbortController();
+			const waiting = controller.beforeFileTool(tool.signal);
+			const signal = await ready;
+			if (state !== "已放行") tool.abort();
+			await waiting;
+			const settled = controller.agentSettled();
+			await new Promise<void>(r => setImmediate(r));
+			expect(signal.aborted).toBe(false);
+			release(); await settled;
+			expect(empty).not.toHaveBeenCalled();
+			expect(controller.listCheckpoints().at(-1)?.beforeManifestId).toBe(manifest("a").manifestId);
+		} finally { release(); await controller.dispose(); }
+	});
+
 	it.each([false, true])("取消输入后立即返回，后台结算保留本轮归属（失败=%s）", async (failLateCapture) => {
 		let release!: () => void;
 		let entered!: () => void;

@@ -384,6 +384,7 @@ export class UndoControllerImpl implements UndoController {
 		readonly promise: Promise<void>;
 		readonly observed?: Promise<void>;
 		readonly paths?: readonly string[];
+		preflight?: AbortController;
 	} | undefined;
 	private readonly inputRun: InputRun;
 	private deferAgentStartUntilMessageEnd = false;
@@ -647,11 +648,19 @@ export class UndoControllerImpl implements UndoController {
 	private startInputCapture(text: string, paths?: readonly string[], previous?: SnapshotManifest): void {
 		this.inputRun.startKeepAlive();
 		const token = Symbol("input-capture");
+		// 只有首个工具尚未放行的预检可以取消。扩展范围时，已有工具可能依赖原基线。
+		const preflight = !previous && this.runCompletion?.receiptInput !== undefined ? new AbortController() : undefined;
 		let notifyObserved: (() => void) | undefined;
 		const observed = !previous && this.dependencies.captureObservedInput && this.dependencies.requiresToolProof?.()
-			? new Promise<void>((resolve) => { notifyObserved = resolve; }) : undefined;
-		const promise = this.runBackground(() => this.captureInputForToken(text, token, notifyObserved, paths, previous), true);
-		this.pendingInputCapture = { token, promise, observed, paths };
+			? new Promise<void>((resolve) => {
+				notifyObserved = () => {
+					if (preflight?.signal.aborted) return;
+					if (this.pendingInputCapture?.token === token) delete this.pendingInputCapture.preflight;
+					resolve();
+				};
+			}) : undefined;
+		const promise = this.runBackground(() => this.captureInputForToken(text, token, notifyObserved, paths, previous), true, preflight?.signal);
+		this.pendingInputCapture = { token, promise, observed, paths, preflight };
 		void promise.then(() => {
 			if (this.pendingInputCapture?.token === token) this.pendingInputCapture = undefined;
 		});
@@ -823,10 +832,12 @@ export class UndoControllerImpl implements UndoController {
 				return;
 			}
 			const captured = await this.captureInputBaseline(onObserved, paths);
-			if (this.pendingInputCapture?.token !== token) return;
+			if (this.pendingInputCapture?.token !== token || this.pendingInputCapture.preflight?.signal.aborted) return;
 			this.stageInput(text, captured.manifest, captured.changeCursor);
 		} catch (error) {
 			if (this.pendingInputCapture?.token !== token) return;
+			if (this.pendingInputCapture.preflight?.signal.aborted && !isUnconfirmedExit(error) &&
+				(operationFailure(error) === "operation_cancelled" || (error instanceof Error && error.name === "AbortError"))) return;
 			// 只能用独立回执重建，不能将工具执行后的现场当作输入基线。
 			if (this.runCompletion && (operationFailure(error) || isUnconfirmedExit(error) || error instanceof WorkspaceLockError)) {
 				delete this.runCompletion.receiptInput;
@@ -903,10 +914,34 @@ export class UndoControllerImpl implements UndoController {
 		return this.settling;
 	}
 
+	private noWorkspaceWrites(toolWrites: RunWrites | undefined): boolean {
+		return this.dependencies.requiresToolProof?.() === true && toolWrites !== undefined &&
+			!toolWrites.opaque && toolWrites.failure === undefined && toolWrites.captureFailure === undefined &&
+			!toolWrites.aliasedWrite && toolWrites.files.size === 0 && toolWrites.versions.size === 0 &&
+			(toolWrites.handoffs?.size ?? 0) === 0 && (toolWrites.unverified?.size ?? 0) === 0 &&
+			(toolWrites.uncaptured ?? 0) === 0 && (toolWrites.manualExcludedRoots?.length ?? 0) === 0 &&
+			(toolWrites.witnesses === undefined || (toolWrites.witnesses !== null && toolWrites.witnesses.size === 0));
+	}
+
 	private async settleRun(run: RunCompletion | undefined, toolWrites: RunWrites | undefined, startedAt: number): Promise<void> {
 		let recovered: Awaited<ReturnType<NonNullable<ControllerDependencies["receiptSnapshots"]>>> | undefined;
 		if (run?.inputBoundary !== undefined) {
-			if (run.deferredInput !== undefined) {
+			let sessionInput = run.deferredInput;
+			const pending = this.pendingInputCapture;
+			if (pending?.preflight && run.receiptInput !== undefined && !toolWrites?.versionsReady &&
+				!toolWrites?.incompleteWitnesses && this.noWorkspaceWrites(toolWrites)) {
+				// 结算已收齐整轮回执，不能由单个并行工具的取消信号决定。等扫描退出并交还锁后再写空清单。
+				sessionInput = run.receiptInput;
+				delete run.receiptInput;
+				pending.preflight.abort();
+				await pending.promise;
+				if (this.disposed || this.runCompletion !== run || this.locked) return;
+				if (this.lastCaptureFailed) {
+					this.reportInputFailure(run, startedAt);
+					return;
+				}
+			}
+			if (sessionInput !== undefined) {
 				try {
 					if (!toolWrites || toolWrites.failure || toolWrites.opaque || toolWrites.files.size || toolWrites.versions.size) {
 						throw new Error("缺少无文件写入的工具凭据");
@@ -914,7 +949,7 @@ export class UndoControllerImpl implements UndoController {
 					await this.materializePendingBeforeCapture();
 					const empty = await withCaptureRetry(() => this.withCaptureLock(() => this.dependencies.captureSessionOnly!()),
 						{ phase: "settled", stats: run.captureStats });
-					if (!this.disposed && this.runCompletion === run) this.stageInput(run.deferredInput, empty);
+					if (!this.disposed && this.runCompletion === run) this.stageInput(sessionInput, empty);
 				} catch (error) { this.recordCaptureFailure(error); }
 			} else await this.pendingInputCapture?.promise;
 			if (this.disposed || this.runCompletion !== run || this.locked) return;
@@ -930,13 +965,7 @@ export class UndoControllerImpl implements UndoController {
 				// 已启用写入回执且本轮没有任何工作区写入时，输入基线失败只影响
 				// 当前轮，不能把上一轮可用历史清空。若存在不透明写入、版本或
 				// 取证错误，仍必须暂停历史，避免 /undo 越过未知文件状态。
-				const noWorkspaceWrites = this.dependencies.requiresToolProof?.() === true && toolWrites !== undefined &&
-					!toolWrites.opaque && toolWrites.failure === undefined && toolWrites.captureFailure === undefined &&
-					!toolWrites.aliasedWrite && toolWrites.files.size === 0 && toolWrites.versions.size === 0 &&
-					(toolWrites.handoffs?.size ?? 0) === 0 && (toolWrites.unverified?.size ?? 0) === 0 &&
-					(toolWrites.uncaptured ?? 0) === 0 && (toolWrites.manualExcludedRoots?.length ?? 0) === 0 &&
-					(toolWrites.witnesses === undefined || (toolWrites.witnesses !== null && toolWrites.witnesses.size === 0));
-				if (noWorkspaceWrites) {
+				if (this.noWorkspaceWrites(toolWrites)) {
 					this.reportInputFailure(run, startedAt);
 					return;
 				}
@@ -1587,6 +1616,10 @@ export class UndoControllerImpl implements UndoController {
 				return done({ code: "idle_timeout", changedFiles: 0 });
 			}
 			if (this.locked) return done(this.recoveryResult());
+			// 本次命令等的是刚结束的输入；即使无写入、旧栈仍可用，也不能在空清单失败时改撤上一轮。
+			if (!this.historyPaused && settlement?.failureStage === "settled.input") {
+				return done({ code: "capture_failed", changedFiles: 0 });
+			}
 			if (this.historyPaused && action === "undo" && !this.disposed && this.dependencies.resumeToolCheckpoint) {
 				let stack: readonly CheckpointRecord[] | undefined;
 				try {
