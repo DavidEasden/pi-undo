@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import { writeJsonAtomic } from "./atomic-fs.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
+
 import type { CheckpointRecord, ManifestId, SnapshotManifest } from "./model.ts";
 import { rethrowOperationFailure } from "./operation-context.ts";
 import type { SnapshotStore } from "./snapshot-store.ts";
