@@ -145,6 +145,64 @@ describe.skipIf(process.platform === "win32" || process.env.PI_UNDO_DISABLE_NATI
 		} finally { await batch.dispose(); await direct.dispose(); }
 	});
 
+	it.skipIf(process.platform !== "darwin")("同仓批读只共享无条件配置，排除子根前重新核对主分支、工作树锁、指针与主索引", async ctx => {
+		const workspace = await root();
+		await createGitRepo(workspace);
+		const home = await root();
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("XDG_CONFIG_HOME", home);
+		ctx.onTestFinished(() => { vi.unstubAllEnvs(); });
+		const paths = Array.from({ length: 8 }, (_, i) => ".worktree/组/树-" + i);
+		for (const [i, path] of paths.entries()) await runGit(workspace, ["worktree", "add", "-b", "topic-" + i, path]);
+		await Promise.all(Array.from({ length: 64 }, (_, i) => mkdir(join(workspace, "dir" + i))));
+		const scanner = new NativeDirectoryScanner(), batch = new RootDiscovery(undefined, scanner);
+		const direct = new RootDiscovery(new GitRunner(), { scan: async () => undefined });
+		const reads = vi.spyOn(scanner, "readGitBatch");
+		try {
+			await scanner.scan(workspace);
+			if (!await scanner.canBatchWorktrees(workspace)) return ctx.skip();
+			const initial = await batch.discover(workspace, "restore-pre");
+			expect((await batch.mainWorktreeTopology(initial)).excludedWorktrees).toEqual(paths);
+			expect(reads.mock.calls.map(args => args[2])).toEqual(["branches", "gitlinks", "branches"]);
+			const path = paths[0]!, child = join(workspace, path);
+			await runGit(workspace, ["worktree", "lock", path]);
+			expect(await batch.mainWorktreeTopology(initial)).toBe(initial);
+			await runGit(workspace, ["worktree", "unlock", path]);
+			await runGit(workspace, ["add", "-f", "--", path]);
+			expect(await batch.mainWorktreeTopology(initial)).toBe(initial);
+			await runGit(workspace, ["reset", "--", path]);
+			await runGit(workspace, ["commit", "--allow-empty", "-m", "主分支移动"]);
+			expect(await batch.mainWorktreeTopology(initial)).toBe(initial);
+			const updated = await batch.discover(workspace);
+			await runGit(child, ["commit", "--allow-empty", "-m", "子分支移动"]);
+			expect(await batch.mainWorktreeTopology(updated)).toBe(updated);
+			const included = join(await root(), "local.cfg");
+			await writeFile(included, '[remote "origin"]\n url = https://example.invalid/only-topic\n');
+			await runGit(workspace, ["config", "includeIf.onbranch:topic-0.path", included]);
+			const withInclude = await batch.discover(workspace, "restore-post");
+			expect(withInclude.roots).toEqual((await direct.discover(workspace)).roots);
+			expect(withInclude.roots.find(r => r.relativeRoot === path)?.sourceIdentity).toBe("https://example.invalid/only-topic");
+			await runGit(workspace, ["config", "--unset", "includeIf.onbranch:topic-0.path"]);
+			await runGit(workspace, ["config", "extensions.worktreeConfig", "true"]);
+			reads.mockClear();
+			const enabled = await batch.discover(workspace);
+			expect(enabled.roots).toEqual((await direct.discover(workspace)).roots);
+			expect(reads.mock.calls.map(args => args[2])).toEqual(["branches", "gitlinks"]);
+			await runGit(workspace, ["config", "--worktree", "remote.origin.url", "https://example.invalid/main"]);
+			expect((await batch.discover(workspace)).roots).toEqual((await direct.discover(workspace)).roots);
+			await rm(join(workspace, ".git/config.worktree"));
+			await runGit(child, ["config", "--worktree", "remote.origin.url", "https://example.invalid/local"]);
+			const privateConfig = await batch.discover(workspace);
+			expect(privateConfig.roots).toEqual((await direct.discover(workspace)).roots);
+			expect(privateConfig.roots.find(r => r.relativeRoot === path)?.sourceIdentity).toBe("https://example.invalid/local");
+			const gitDir = (await runGit(child, ["rev-parse", "--absolute-git-dir"])).trim();
+			await rm(join(gitDir, "config.worktree"));
+			expect((await scanner.readGitBatch(workspace, paths, "branches", cleanGitEnvironment()))?.has(path)).toBe(true);
+			await writeFile(join(gitDir, "commondir"), join(workspace, ".git") + "\n");
+			expect((await scanner.readGitBatch(workspace, paths, "branches", cleanGitEnvironment()))?.has(path)).toBe(false);
+		} finally { reads.mockRestore(); await batch.dispose(); await direct.dispose(); }
+	});
+
 	it.skipIf(process.platform !== "darwin").for(["旧协议", "非工作树路径", "错误标记"])("拒绝越界的工作树批读回执：%s", async (fault, ctx) => {
 		const ws = await root(), v2 = fault !== "旧协议";
 		const value = await helper(`
@@ -502,6 +560,35 @@ createInterface({ input: process.stdin }).on("line", () => {
 			await expect(client.scan()).resolves.toBeUndefined();
 			await expect(client.scan()).resolves.toEqual({ ok: true, restarted: true });
 		} finally { await client.close(); }
+	});
+
+	it("只延长最近发布文件检查点的常驻扫描，不心跳、不拉起已退出的进程", async () => {
+		const value = await helper(`
+import { createInterface } from "node:readline";
+let first = true, count = 0;
+createInterface({ input: process.stdin }).on("line", () => {
+ if (first) {
+  first = false;
+  console.log(JSON.stringify({ ok: true, ready: true }));
+  console.log(JSON.stringify({ ok: true, undoIdleMs: 30000 }));
+ } else console.log(JSON.stringify({ ok: true, pid: process.pid, count: ++count }));
+});`);
+		const a = new ResidentScanClient(value.path, value.directory, 5_000, undefined, 40);
+		const b = new ResidentScanClient(value.path, value.directory, 5_000, undefined, 40);
+		try {
+			const first = await a.scan();
+			a.retainForUndo();
+			const second = await b.scan();
+			await new Promise(resolve => setTimeout(resolve, 120));
+			expect(await a.scan()).toMatchObject({ pid: first!.pid, count: 2 });
+			b.retainForUndo();
+			const restarted = await b.scan();
+			expect(restarted!.pid).not.toBe(second!.pid);
+			b.retainForUndo();
+			await new Promise(resolve => setTimeout(resolve, 120));
+			expect(await b.scan()).toMatchObject({ pid: restarted!.pid, count: 2 });
+			expect((await a.scan())!.pid).not.toBe(first!.pid);
+		} finally { await a.close(); await b.close(); }
 	});
 
 	it("闲置回收 serve 子进程后，下一次扫描按需重启", async () => {

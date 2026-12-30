@@ -942,6 +942,7 @@ async function initializePiUndoRuntime(context: ExtensionContext, pi: ExtensionA
 			if (sessionless) await sessionless.flush();
 			// 只在检查点已发布后保存旁置证据；私有缓存缺失时不得凭目录名称推断来源。
 			if (id && customType === "pi-undo:checkpoint" && isRecord(data) && typeof data.checkpointId === "string") {
+				if (Array.isArray(data.changedPaths) && data.changedPaths.length) repositories?.retainForUndo();
 				await writes.saveSibling(data.checkpointId).catch(rethrowOperationFailure);
 				await progress?.clear().catch(() => {});
 			}

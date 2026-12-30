@@ -98,6 +98,11 @@ fn marker(workspace: &Path, root: &Path, linked: bool) -> Option<Marker> {
     })
 }
 
+// 即使只开启了 worktreeConfig，也必须逐处证明私有配置不存在；符号链接和读取错误均回退。
+fn no_private_config(dir: &Path) -> bool {
+    matches!(fs::symlink_metadata(dir.join("config.worktree")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn read_root(workspace: &Path, path: &str, kind: &str, v2: bool) -> Option<Vec<String>> {
     let root = if path == "." {
         workspace.to_owned()
@@ -110,7 +115,27 @@ fn read_root(workspace: &Path, path: &str, kind: &str, v2: bool) -> Option<Vec<S
     let linked = v2 && (path.starts_with(".worktree/") || path.starts_with(".worktrees/"));
     let root_id = directory_id(&root)?;
     let binding = marker(workspace, &root, linked)?;
-    let values = if kind == "identity" {
+    let values = if kind == "branches" {
+        // 登记表提供提交号；这里从检出反查分支。只接受标准共享目录和直接指向本地分支的 HEAD。
+        let Marker::Worktree { git_dir, .. } = &binding else {
+            return None;
+        };
+        if !no_private_config(&workspace.join(".git"))
+            || !no_private_config(git_dir)
+            || read_pointer(&git_dir.join("commondir"))?.0 != "../.."
+        {
+            return None;
+        }
+        let (head, _) = read_pointer(&git_dir.join("HEAD"))?;
+        let branch = head.strip_prefix("ref: refs/heads/")?;
+        if branch.is_empty()
+            || branch.bytes().any(|b| b <= 32 || b == 127)
+            || branch.contains('\u{fffd}')
+        {
+            return None;
+        }
+        vec![branch.to_owned()]
+    } else if kind == "identity" {
         let (code, bytes) = read_git(
             &root,
             &[
@@ -196,7 +221,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, v2: bool) -> Result<()
     let workspace = Path::new(&base);
     let roots: Vec<_> = args.collect();
     let mut seen = HashSet::new();
-    if !matches!(kind.as_str(), "identity" | "gitlinks")
+    if !(matches!(kind.as_str(), "identity" | "gitlinks") || (v2 && kind == "branches"))
         || !workspace.is_absolute()
         || fs::canonicalize(workspace).map_err(|e| e.to_string())? != workspace
         || !(1..=ROOTS).contains(&roots.len())

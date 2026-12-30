@@ -22,9 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const SERVE_PROTOCOL_VERSION: u32 = 1;
-/// 闲置超时：无请求持续该时长后自杀，由调用方按需重启。
-/// 空闲 10 秒后退出；客户端按需重新握手并复用持久目录缓存。
-const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 只有大型工作区允许客户端在发布文件检查点后延迟回收，实际驻留取两端较早的期限。
+const SERVE_IDLE_SECS: u64 = 10;
+const UNDO_IDLE_SECS: u64 = 180;
 /// 单次 drain 最多保留的精确变更项；超限时要求调用方退回完整捕获。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MAX_CHANGED_ENTRIES: usize = 8192;
@@ -289,7 +289,8 @@ fn main_loop(
     mut input: BufReader<impl std::io::Read>,
     mut output: impl std::io::Write,
 ) -> Result<(), String> {
-    // 闲置自杀看门狗：无请求持续 SERVE_IDLE_TIMEOUT 后进程退出，由调用方按需重启。
+    // 闲置看门狗：无请求持续超过上限后进程退出，由调用方按需重启。
+    let idle_secs = Arc::new(AtomicU64::new(SERVE_IDLE_SECS));
     // busy 标志在请求处理期间置 1，处理结束归 0；扫描长操作不受影响（最长操作时间远小于超时也成立：
     // 看门狗只看 busy，不看总时长）。
     let busy = Arc::new(AtomicBool::new(true));
@@ -299,6 +300,7 @@ fn main_loop(
     {
         let busy_flag = busy.clone();
         let activity_flag = activity.clone();
+        let timeout = idle_secs.clone();
         std::thread::spawn(move || {
             let mut idle_start: Option<Instant> = None;
             let mut observed_activity = activity_flag.load(Ordering::Relaxed);
@@ -310,7 +312,7 @@ fn main_loop(
                     idle_start = None;
                 } else {
                     let since = *idle_start.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= SERVE_IDLE_TIMEOUT {
+                    if since.elapsed().as_secs() >= timeout.load(Ordering::Relaxed) {
                         std::process::exit(0);
                     }
                 }
@@ -395,8 +397,13 @@ fn main_loop(
             state.directories.clone(),
         );
     }
+    let retain = cfg!(target_os = "macos") && initial_directories >= 10_000;
+    if retain {
+        idle_secs.store(UNDO_IDLE_SECS + 1, Ordering::Relaxed);
+    }
     let initial = serde_json::json!({
         "ok": true,
+        "undoIdleMs": if retain { UNDO_IDLE_SECS * 1_000 } else { 0 },
         "directories": initial_directories,
         "cacheHits": false,
         "repositories": initial_repositories,

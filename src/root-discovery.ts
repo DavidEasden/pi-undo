@@ -151,6 +151,10 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		this.nativeScan.keepAlive?.();
 	}
 
+	retainForUndo(): void {
+		this.nativeScan.retainForUndo?.();
+	}
+
 	/** 关闭 native 常驻扫描客户端。 */
 	async dispose(): Promise<void> {
 		await this.nativeScan.dispose?.();
@@ -169,11 +173,12 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		}
 		const activeRoots = new Map<string, DiscoveredRoot>();
 		const nestedRoots = new Map<string, DiscoveredRoot>();
-		// 子目录扫描不读取外层仓库信息；两项都结束后仍按外层优先的顺序解析 gitlink。
+		// 主仓探测和目录扫描并行；同仓工作树可使用本次主仓探测结果，最后按外层优先解析 gitlink。
+		const outer = this.inspectRepository(workspaceIdentity, workspaceIdentity);
 		const [outerRepository] = await allCompleted([
-			this.inspectRepository(workspaceIdentity, workspaceIdentity),
+			outer,
 			// 主目录只检查根本身；不能为了一个文件枚举所有子项目或建立递归监听。
-			this.rootOnly ? Promise.resolve() : this.scanDirectory(workspaceIdentity, workspaceIdentity, nestedRoots),
+			this.rootOnly ? Promise.resolve() : this.scanDirectory(workspaceIdentity, workspaceIdentity, nestedRoots, outer),
 		] as const);
 		if (outerRepository.kind === "active") {
 			activeRoots.set(
@@ -254,6 +259,7 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		workspaceIdentity: string,
 		directory: string,
 		activeRoots: Map<string, DiscoveredRoot>,
+		outer: Promise<RepositoryInspection>,
 	): Promise<void> {
 		let level: Array<{ readonly path: string; readonly inspect: boolean }> = [{ path: directory, inspect: false }];
 		let scanned = 0;
@@ -266,10 +272,11 @@ export class RootDiscovery implements WorkspaceDiscovery {
 			: { sequence: native.changeSequence, instance: native.changeInstance };
 		if (native !== undefined) {
 			this.lastDirectoryCount = native.directories;
+			const shared = await this.sharedWorktrees(workspaceIdentity, native.repositories.map(r => r.path), outer, native.repositories);
 			for (let index = 0; index < native.repositories.length; index += DIRECTORY_SCAN_CONCURRENCY) {
 				const batch = native.repositories.slice(index, index + DIRECTORY_SCAN_CONCURRENCY);
-				await allCompleted(batch.map((candidate) => assertNativeCandidate(join(workspaceIdentity, candidate.path), candidate)));
-				const identities = await this.readGitBatch(workspaceIdentity, batch.map((c) => c.path), "identity");
+				if (!shared) await allCompleted(batch.map((candidate) => assertNativeCandidate(join(workspaceIdentity, candidate.path), candidate)));
+				const identities = shared?.identities ?? await this.readGitBatch(workspaceIdentity, batch.map((c) => c.path), "identity");
 				await allCompleted(batch.map(async (candidate) => {
 					checkOperation();
 					const path = join(workspaceIdentity, candidate.path);
@@ -338,6 +345,39 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		} else if (inspection.kind === "stale") {
 			activeRoots.set(inspection.absoluteRoot, staleWorktreeRoot(workspaceIdentity, inspection.absoluteRoot));
 		}
+	}
+
+	/** 只对标准同仓工作树共享一次现场配置和登记表。各自的 index 仍由 Git 独立解析。 */
+	private async sharedWorktrees(cwd: string, paths: readonly string[], outer?: Promise<RepositoryInspection>,
+		candidates?: readonly NativeRepositoryCandidate[]) {
+		if (!this.useGitBatch || paths.length < MIN_GIT_BATCH_ROOTS || paths.length > MAX_MANUAL_PATHS ||
+			!paths.every(path => localWorktree(cwd, join(cwd, path))) || process.env.GIT_CONFIG !== undefined ||
+			!await this.nativeScan.canBatchWorktrees?.(cwd)) return;
+		if (candidates) {
+			for (let i = 0; i < candidates.length; i += DIRECTORY_SCAN_CONCURRENCY) {
+				await allCompleted(candidates.slice(i, i + DIRECTORY_SCAN_CONCURRENCY).map(c => assertNativeCandidate(join(cwd, c.path), c)));
+			}
+		}
+		const [main, keys, records, branches] = await allCompleted([
+			outer ?? this.inspectRepository(cwd, cwd),
+			this.gitOutput(["-C", cwd, "config", "--null", "--name-only", "--list", "--includes"], 256 * 1024),
+			this.registeredWorktrees(cwd),
+			this.nativeScan.readGitBatch?.(cwd, paths, "branches", cleanGitEnvironment()),
+		] as const);
+		// 条件引入和工作树私有配置会使同仓的远端或检出位置不同，不能从主仓推断。
+		if (main.kind !== "active" || main.repository.commonGitDir !== join(cwd, ".git") || !main.repository.treeId ||
+			!keys?.endsWith("\0") || keys.includes("\ufffd") || keys.split("\0").some(key =>
+				key.toLowerCase() !== "extensions.worktreeconfig" && /^(?:include(?:if)?\.|extensions\.|core\.worktree$)/i.test(key)) ||
+			!records || branches?.size !== paths.length) return;
+		const base = worktreeEntry(records.get(cwd));
+		if (!base || base.head !== main.repository.treeId) return;
+		const identities = new Map<string, readonly string[]>();
+		for (const path of paths) {
+			const entry = worktreeEntry(records.get(join(cwd, path)));
+			if (!entry || entry.branch === base.branch || entry.branch !== branches.get(path)?.[0]) return;
+			identities.set(path, [entry.head, main.repository.sourceIdentity, "worktree"]);
+		}
+		return { identities, mainHead: base.head };
 	}
 
 	private async readGitBatch(workspace: string, paths: readonly string[], kind: "identity" | "gitlinks") {
@@ -508,6 +548,13 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		try {
 			if (paths && pathSetsOverlap(paths.map(fold), excludedWorktrees.map(fold))) return topology;
 			// 多工作树只读一次主索引和登记表，分批限流核验各自的 HEAD、目录身份和反向指针。
+			// 拓扑对象可能已过期。重新核对登记、分支和指针，不能拿发现阶段的证据直接排除子根。
+			const shared = outer.commonGitDir === join(cwd, ".git") && await this.sharedWorktrees(cwd, excludedWorktrees);
+			if (shared) {
+				if (shared.mainHead !== outer.treeId || others.some(r => shared.identities.get(r.relativeRoot)?.[0] !== r.treeId) ||
+					!await this.untrackedWorktrees(cwd, excludedWorktrees)) return topology;
+				return { ...topology, roots: [outer], fingerprint: topologyFingerprint(cwd, [outer]), excludedWorktrees };
+			}
 			const lookup = await this.checkoutReader(cwd, excludedWorktrees);
 			if (!lookup) return topology;
 			for (let i = 0; i < others.length; i += REPOSITORY_READ_CONCURRENCY) {
@@ -609,20 +656,17 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		return lookup?.(root);
 	}
 
-	private async checkoutReader(cwd: string, local: readonly string[]) {
+	private async untrackedWorktrees(cwd: string, local: readonly string[]) {
 		// 不能把主仓索引管理的内容（包括 gitlink）解释为可忽略的工作树。
-		if (local.length && await this.gitOutput(["--literal-pathspecs", "-C", cwd, "ls-files", "-z", "--", ...local], 16 * 1024) !== "") return;
+		return await this.gitOutput(["--literal-pathspecs", "-C", cwd, "ls-files", "-z", "--", ...local], 16 * 1024) === "";
+	}
+
+	private async checkoutReader(cwd: string, local: readonly string[]) {
+		if (local.length && !await this.untrackedWorktrees(cwd, local)) return;
 		const records = await this.registeredWorktrees(cwd);
 		if (!records) return;
 		const nativePath = (path: string) => sep === "/" ? path : path.replaceAll("/", sep);
-		const entry = (dir: string) => {
-			const fields = records.get(dir);
-			if (fields?.length !== 2) return;
-			const head = /^HEAD ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(fields[0]!)?.[1];
-			const branch = /^branch refs\/heads\/([^\x00-\x20\x7f]+)$/.exec(fields[1]!)?.[1];
-			return head && branch ? { head, branch } : undefined;
-		};
-		const main = entry(cwd);
+		const main = worktreeEntry(records.get(cwd));
 		if (!main) return;
 		const describe = async (dir: string) => (await this.gitOutput(["-C", dir, "rev-parse", "--path-format=absolute",
 			"--show-toplevel", "--absolute-git-dir", "--git-common-dir", "HEAD"], 16 * 1024))?.trimEnd().split(/\r?\n/).map(nativePath);
@@ -630,7 +674,7 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		if (a?.length !== 4 || a[0] !== cwd || a[3] !== main.head) return;
 		const mainDir = a[1]!, common = a[2]!;
 		return async (root: string): Promise<SiblingCheckout | undefined> => {
-			const source = entry(root);
+			const source = worktreeEntry(records.get(root));
 			if (!source || main.branch === source.branch || await realpath(root) !== root) return;
 			const marker = join(root, ".git"), pointer = await lstat(marker);
 			if (!pointer.isFile() || !pointer.size || pointer.size > GIT_POINTER_MAX_BYTES) return;
@@ -703,6 +747,13 @@ export class RootDiscovery implements WorkspaceDiscovery {
 			return null;
 		}
 	}
+}
+
+function worktreeEntry(fields: readonly string[] | undefined) {
+	if (fields?.length !== 2) return;
+	const head = /^HEAD ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(fields[0]!)?.[1];
+	const branch = /^branch refs\/heads\/([^\x00-\x20\x7f]+)$/.exec(fields[1]!)?.[1];
+	return head && branch && !/^0+$/.test(head) ? { head, branch } : undefined;
 }
 
 function topologyChangeSetIsStable(

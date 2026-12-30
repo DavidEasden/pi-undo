@@ -31,6 +31,8 @@ export class ResidentScanClient {
 	private waiter: LineWaiter | undefined;
 	private closed = false;
 	private idleTimer: ReturnType<typeof setTimeout> | undefined;
+	private undoIdleMs = 0;
+	private static retained: ResidentScanClient | undefined;
 
 	constructor(
 		private readonly executable: string,
@@ -148,6 +150,8 @@ export class ResidentScanClient {
 				this.invalidate(child);
 				return undefined;
 			}
+			this.undoIdleMs = typeof initial.undoIdleMs === "number" && Number.isSafeInteger(initial.undoIdleMs) &&
+				initial.undoIdleMs > this.idleTimeoutMs ? Math.min(initial.undoIdleMs, 180_000) : 0;
 			return child;
 		} catch {
 			this.invalidate(child);
@@ -224,6 +228,7 @@ export class ResidentScanClient {
 		if (this.child !== child) return;
 		const waiter = this.detachWaiter(child);
 		this.child = undefined;
+		this.releaseRetention();
 		this.buffer.clear();
 		waiter?.resolve(undefined);
 	}
@@ -232,17 +237,34 @@ export class ResidentScanClient {
 		const waiter = this.detachWaiter(child);
 		if (this.child === child) {
 			this.child = undefined;
+			this.releaseRetention();
 			this.buffer.clear();
 		}
 		if (child.exitCode === null) child.kill("SIGKILL");
 		waiter?.resolve(undefined);
 	}
 
+	/** 每个进程只为最近发布文件检查点的大工作区延长空闲期；既不启动进程，也不排入心跳。 */
+	retainForUndo(): void {
+		if (this.closed || !this.child || !this.undoIdleMs) return;
+		// 延长空闲期不能拖住命令行退出。每次读响应仍有独立的超时计时器维持事件循环。
+		for (const handle of [this.child, ...this.child.stdio]) process.unref(handle);
+		const previous = ResidentScanClient.retained;
+		ResidentScanClient.retained = this;
+		if (previous && previous !== this && !previous.pendingScans) previous.scheduleIdle();
+		if (!this.pendingScans) this.scheduleIdle();
+	}
+
+	private releaseRetention(): void {
+		if (ResidentScanClient.retained === this) ResidentScanClient.retained = undefined;
+		this.undoIdleMs = 0;
+	}
+
 	private scheduleIdle(): void {
 		if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
 		if (this.closed) return;
-		// 与 Rust 端 10s 看门狗对齐；持久目录缓存让之后的按需重启可复用扫描结果。
-		this.idleTimer = setTimeout(() => this.stopChild(), this.idleTimeoutMs);
+		const timeout = ResidentScanClient.retained === this ? this.undoIdleMs : this.idleTimeoutMs;
+		this.idleTimer = setTimeout(() => this.stopChild(), timeout);
 		this.idleTimer.unref?.();
 	}
 

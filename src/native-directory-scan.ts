@@ -39,12 +39,14 @@ export interface NativeChangeSet {
 	readonly instance: string;
 }
 
-export type GitReadKind = "identity" | "gitlinks";
+export type GitReadKind = "identity" | "gitlinks" | "branches";
 
 export interface NativeDirectoryScanPort {
 	scan(workspaceRoot: string): Promise<NativeDirectoryScan | undefined>;
 	canBatchGit?(workspace: string): Promise<boolean>;
-	/** 每次用现场 Git 读取；没有返回证据的根须走原有单仓查询。 */
+	canBatchWorktrees?(workspace: string): Promise<boolean>;
+	retainForUndo?(): void;
+	/** 每次读取现场 Git 信息；没有返回证据的根须走原有单仓查询。 */
 	readGitBatch?(workspace: string, paths: readonly string[], kind: GitReadKind,
 		env: Readonly<Record<string, string | undefined>>): Promise<ReadonlyMap<string, readonly string[]> | undefined>;
 	/** 重新排空事件并核验缓存后，返回指定子树的完整文件/符号链接名。 */
@@ -235,10 +237,17 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 			(await this.capabilities)?.has("git-read-batch-v1") === true && await allowsNativeLeafCache(workspace);
 	}
 
+	async canBatchWorktrees(workspace: string): Promise<boolean> {
+		const capabilities = await this.capabilities;
+		return capabilities?.has("git-worktree-branches-v1") === true && capabilities.has("git-read-batch-v2") &&
+			await this.canBatchGit(workspace);
+	}
+
 	async readGitBatch(workspace: string, paths: readonly string[], kind: GitReadKind,
 		env: Readonly<Record<string, string | undefined>>): Promise<ReadonlyMap<string, readonly string[]> | undefined> {
 		if (!this.executable || !await this.canBatchGit(workspace)) return undefined;
 		const v2 = (await this.capabilities)?.has("git-read-batch-v2") === true;
+		if (kind === "branches" && (!v2 || !(await this.capabilities)?.has("git-worktree-branches-v1"))) return undefined;
 		const rows = new Map<string, readonly string[]>();
 		for (let i = 0; i < paths.length; i += 32) {
 			const batch = paths.slice(i, i + 32);
@@ -261,11 +270,12 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 				if (!Array.isArray(row) || row.length !== 2 || row[0] !== batch[j]) throw new Error("Git 批读根不匹配");
 				const fields: unknown = row[1];
 				if (fields === null) continue;
-				const linked = v2 && Array.isArray(fields) && fields.length === 3 && fields[2] === "worktree" &&
-					LOCAL_WORKTREE_DIRS.some(dir => batch[j].startsWith(dir + "/"));
+				const local = v2 && LOCAL_WORKTREE_DIRS.some(dir => batch[j].startsWith(dir + "/"));
+				const linked = local && Array.isArray(fields) && fields.length === 3 && fields[2] === "worktree";
 				if (!Array.isArray(fields) || fields.some((v) => typeof v !== "string") ||
 					(kind === "identity" ? (!linked && fields.length !== 2) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fields[0]) :
-						fields.length !== 1 || !validGitlinkRecords(fields[0]))) throw new Error("Git 批读记录无效");
+						fields.length !== 1 || (kind === "branches" ? !local || !/^[^\x00-\x20\x7f\ufffd]+$/.test(fields[0]) :
+							!validGitlinkRecords(fields[0])))) throw new Error("Git 批读记录无效");
 				rows.set(row[0], fields);
 			}
 		}
@@ -362,6 +372,10 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 		resident.lastSequence = parsed.sequence;
 		resident.lastInstance = parsed.instance;
 		return parsed;
+	}
+
+	retainForUndo(): void {
+		this.resident?.client.retainForUndo();
 	}
 
 	keepAlive(): void {
