@@ -14,7 +14,7 @@ import {
 	type NativeRepositoryCandidate,
 } from "./native-directory-scan.ts";
 import { allCompleted, checkOperation, OperationError, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
-import { pathSetsOverlap } from "./path-safety.ts";
+import { LOCAL_WORKTREE_DIRS, pathSetsOverlap } from "./path-safety.ts";
 import { directoryJournal } from "./volume-capabilities.ts";
 
 const DIRECTORY_SCAN_CONCURRENCY = 16;
@@ -24,8 +24,9 @@ const NATIVE_SCAN_MIN_DIRECTORIES = 64;
 const GIT_POINTER_MAX_BYTES = 4096;
 
 export function localWorktree(cwd: string, root: string): boolean {
-	return resolve(root) === root && workspaceRelativePath(cwd, root).startsWith(".worktrees/") &&
-		!relative(cwd, root).split(sep).some(part => part.toLowerCase() === ".git");
+	const path = workspaceRelativePath(cwd, root);
+	return resolve(root) === root && LOCAL_WORKTREE_DIRS.some(dir => path.startsWith(dir + "/")) &&
+		!path.split("/").some(part => part.toLowerCase() === ".git");
 }
 
 interface RepositoryInfo {
@@ -272,7 +273,7 @@ export class RootDiscovery implements WorkspaceDiscovery {
 				await allCompleted(batch.map(async (candidate) => {
 					checkOperation();
 					const path = join(workspaceIdentity, candidate.path);
-					const inspection = this.batchIdentity(path, identities?.get(candidate.path)) ??
+					const inspection = this.batchIdentity(workspaceIdentity, path, identities?.get(candidate.path)) ??
 						await this.inspectRepository(path, workspaceIdentity);
 					await assertNativeCandidate(path, candidate);
 					this.recordInspection(workspaceIdentity, inspection, activeRoots);
@@ -344,10 +345,10 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		return undefined;
 	}
 
-	private batchIdentity(absoluteRoot: string, fields?: readonly string[]): RepositoryInspection | undefined {
+	private batchIdentity(workspace: string, absoluteRoot: string, fields?: readonly string[]): RepositoryInspection | undefined {
 		if (fields === undefined) return undefined;
-		// 助手只为现场确认为普通 .git 目录的仓库返回身份；指针、unborn 和其他布局使用原探测。
-		const commonGitDir = join(absoluteRoot, ".git");
+		// 仅 v2 双向核验的项目内检出与主仓共享 Git 目录，不从回执接受任意路径。
+		const commonGitDir = join(fields[2] === "worktree" ? workspace : absoluteRoot, ".git");
 		return { kind: "active", repository: { absoluteRoot, commonGitDir, sourceIdentity: fields[1]!.trim() ||
 			`git:${commonGitDir}`, treeId: fields[0]! } };
 	}
@@ -543,13 +544,19 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		const entries = await readdir(parent, { withFileTypes: true });
 		if (entries.length > MAX_MANUAL_PATHS * 16) return;
 		const roots = new Set(entries.map((entry) => join(parent, entry.name)));
-		const local = join(cwd, ".worktrees");
-		const dir = await lstat(local).catch(error => { if (!hasErrorCode(error, "ENOENT")) throw error; });
-		if (dir?.isDirectory() && await realpath(local) === local) {
+		const groups = await allCompleted(LOCAL_WORKTREE_DIRS.map(async name => {
+			const local = join(cwd, name);
+			const dir = await lstat(local).catch(error => { if (!hasErrorCode(error, "ENOENT")) throw error; });
+			if (!dir) return [];
+			if (!dir.isDirectory() || await realpath(local) !== local) return [local];
 			const names = await readdir(local);
 			if (names.length > MAX_MANUAL_PATHS * 16) return;
-			for (const name of names) roots.add(join(local, name));
-		} else if (dir) roots.add(local);
+			return names.map(child => join(local, child));
+		}));
+		for (const group of groups) {
+			if (!group) return;
+			for (const path of group) roots.add(path);
+		}
 		for (const path of records.keys()) roots.add(path);
 		return roots;
 	}
@@ -558,12 +565,14 @@ export class RootDiscovery implements WorkspaceDiscovery {
 	async newSibling(cwd: string, previous: ReadonlySet<string>) {
 		const records = await this.registeredWorktrees(cwd);
 		if (!records) return;
-		const local = join(cwd, ".worktrees");
 		const roots = [...records.keys()].filter(root => {
 			if (previous.has(root)) return false;
 			if (dirname(root) === dirname(cwd)) return true;
 			// 仅接受本轮新建的目录树，不能把原有分组里的普通目录当作本轮新来源。
-			return localWorktree(cwd, root) && !previous.has(local) && !previous.has(join(local, relative(local, root).split(sep)[0]!));
+			if (!localWorktree(cwd, root)) return false;
+			const [dir, group] = relative(cwd, root).split(sep);
+			const local = join(cwd, dir!);
+			return !previous.has(local) && !previous.has(join(local, group!));
 		});
 		if (roots.length !== 1) return;
 		const info = await this.siblingCheckout(cwd, roots[0]!);

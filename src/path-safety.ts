@@ -3,6 +3,9 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { windowsAlias } from "./platform-fs.ts";
 
+/** 仅用于定位项目内工作树候选，归属仍须用 Git 登记和现场指针核验。 */
+export const LOCAL_WORKTREE_DIRS = [".worktree", ".worktrees"] as const;
+
 export type PathSafetyErrorCode = "unsafe_path" | "symlink_escape";
 
 export class PathSafetyError extends Error {

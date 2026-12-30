@@ -1193,9 +1193,9 @@ it("多根完整观察按归属根保存文件，重启撤销和重做不复制�
 	} finally { await t.dispose(); }
 });
 
-it.each(["保留到撤销后", "合并时清理", "合并后外部删除"])("项目内工作树跨轮提交与快进，重启后只恢复主目录，不长期保存无关大文件：%s", async kind => {
+it.each(["保留到撤销后", "合并时清理", "合并后外部删除", "单数目录"])("项目内工作树跨轮提交与快进，重启后只恢复主目录，不长期保存无关大文件：%s", async kind => {
 	const t = await setup("git"), asset = randomBytes(4 * 1024 * 1024);
-	const child = kind === "合并后外部删除" ? ".worktrees/group/feature" : ".worktrees/feature";
+	const child = kind === "单数目录" ? ".worktree/group/feature" : kind === "合并后外部删除" ? ".worktrees/group/feature" : ".worktrees/feature";
 	try {
 		await createGitRepo(t.workspace);
 		await writeFile(join(t.workspace, "素材.zip"), asset);
@@ -1223,7 +1223,7 @@ it.each(["保留到撤销后", "合并时清理", "合并后外部删除"])("项
 		await h.session.prompt("/undo");
 		expect(await t.disk("README.md"), JSON.stringify(h.notices)).toBe("fixture\n");
 		await expect(t.disk("only.txt")).rejects.toMatchObject({ code: "ENOENT" });
-		if (kind === "保留到撤销后") {
+		if (kind === "保留到撤销后" || kind === "单数目录") {
 			expect(await t.disk(child + "/README.md")).toBe("工作树修改");
 			await runGit(t.workspace, remove);
 		}
@@ -1262,11 +1262,11 @@ it.each(["替换来源", "附加文件", "非快进"])("项目内工作树跨轮
 	} finally { await t.dispose(); }
 });
 
-it.each(["git", "auto"])("%s 既有被忽略的 linked worktree 内部变化不触发父工作区未归属告警", async backend => {
-	const t = await setup(backend), child = ".worktrees/direct-map-drawings/Landslides_System";
+it.each([["git", ".worktrees"], ["auto", ".worktrees"], ["auto", ".worktree"]])("%s 既有被忽略的 linked worktree 内部变化不触发父工作区未归属告警：%s", async (backend, dir) => {
+	const t = await setup(backend), child = dir + "/direct-map-drawings/Landslides_System";
 	try {
 		await createGitRepo(t.workspace);
-		await writeFile(join(t.workspace, ".gitignore"), ".worktrees/\n");
+		await writeFile(join(t.workspace, ".gitignore"), dir + "/\n");
 		await runGit(t.workspace, ["add", ".gitignore"]);
 		await runGit(t.workspace, ["commit", "-m", "忽略临时工作树"]);
 		await runGit(t.workspace, ["worktree", "add", "-b", "feature", child]);

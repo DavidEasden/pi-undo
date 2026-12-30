@@ -9,7 +9,7 @@ import { checksum } from "../src/encoding.ts";
 import { NativeDirectoryScanner } from "../src/native-directory-scan.ts";
 import { ResidentScanClient } from "../src/resident-scan-client.ts";
 import { createOperationScope, runWithOperationContext } from "../src/operation-context.ts";
-import { RootDiscovery } from "../src/root-discovery.ts";
+import { cleanGitEnvironment, RootDiscovery } from "../src/root-discovery.ts";
 import { GitRunner } from "../src/git-runner.ts";
 import { createGitRepo, createNestedRepo, readGitMetadata, runGit } from "./fixtures.ts";
 
@@ -107,6 +107,60 @@ describe.skipIf(process.platform === "win32" || process.env.PI_UNDO_DISABLE_NATI
 			await writeFile(join(primary, ".git/index"), "损坏");
 			await expect(batch.discover(workspace)).rejects.toMatchObject({ code: "discovery_failed" });
 		} finally { invoke.mockRestore(); await batch.dispose(); await direct.dispose(); }
+	});
+
+	it.skipIf(process.platform !== "darwin")("项目内工作树批读与逐仓拓扑一致，重读 HEAD 和索引，反向登记不匹配时逐根回退", async ctx => {
+		const workspace = await root();
+		await createGitRepo(workspace);
+		const paths = Array.from({ length: 8 }, (_, i) => (i % 2 ? ".worktrees/" : ".worktree/") + "分组/树 " + i);
+		for (const [i, path] of paths.entries()) await runGit(workspace, ["worktree", "add", "-b", "topic-" + i, path]);
+		await Promise.all(Array.from({ length: 64 }, (_, i) => mkdir(join(workspace, "dir" + i))));
+		const scanner = new NativeDirectoryScanner(), batch = new RootDiscovery(undefined, scanner);
+		const direct = new RootDiscovery(new GitRunner(), { scan: async () => undefined });
+		try {
+			await scanner.scan(workspace);
+			if (!await scanner.canBatchGit(workspace)) return ctx.skip();
+			const run = vi.spyOn(GitRunner.prototype, "run");
+			const initial = await batch.discover(workspace, "restore-pre").then(topology => {
+				expect(run.mock.calls.filter(([args]) => args.includes("rev-parse"))).toHaveLength(1);
+				expect(run.mock.calls.some(([args]) => args.includes("ls-files"))).toBe(false);
+				return topology;
+			}).finally(() => run.mockRestore());
+			expect(initial.roots).toEqual((await direct.discover(workspace)).roots);
+			expect((await batch.mainWorktreeTopology(initial, ["README.md"])).excludedWorktrees).toEqual([...paths].sort());
+			const child = join(workspace, paths[0]!);
+			await runGit(child, ["commit", "--allow-empty", "-m", "变更工作树 HEAD"]);
+			const oid = (await runGit(child, ["rev-parse", "HEAD"])).trim();
+			await runGit(child, ["update-index", "--add", "--cacheinfo", `160000,${oid},子模块`]);
+			const next = await batch.discover(workspace, "restore-post");
+			expect(next.roots).toEqual((await direct.discover(workspace)).roots);
+			expect(next.roots).toContainEqual(expect.objectContaining({ relativeRoot: paths[0], treeId: oid, commonGitDir: join(workspace, ".git") }));
+			expect(await batch.mainWorktreeTopology(next)).toBe(next);
+			const backlink = join((await runGit(child, ["rev-parse", "--absolute-git-dir"])).trim(), "gitdir");
+			await writeFile(backlink, join(workspace, paths[1]!, ".git") + "\n");
+			for (const kind of ["identity", "gitlinks"] as const) {
+				const results = await scanner.readGitBatch(workspace, paths, kind, cleanGitEnvironment());
+				expect([...results!.keys()]).toEqual(paths.slice(1));
+			}
+		} finally { await batch.dispose(); await direct.dispose(); }
+	});
+
+	it.skipIf(process.platform !== "darwin").for(["旧协议", "非工作树路径", "错误标记"])("拒绝越界的工作树批读回执：%s", async (fault, ctx) => {
+		const ws = await root(), v2 = fault !== "旧协议";
+		const value = await helper(`
+if (process.argv[2] === "--capabilities") console.log(JSON.stringify({ok:true,capabilities:["scan-directories-v1","git-read-batch-v1"${v2 ? ',"git-read-batch-v2"' : ''}]}));
+else if (process.argv[2] === "--scan-directories") console.log(JSON.stringify({ok:true,directories:1,repositories:[]}));
+else {
+ if(process.argv[2] !== "--git-read-batch-${v2 ? 'v2' : 'v1'}") process.exit(2);
+ console.log(JSON.stringify({ok:true,kind:"identity",rows:[[process.argv[5],["1".repeat(40),"","${fault === "错误标记" ? 'other' : 'worktree'}"]]]}));
+}`);
+		const scanner = new NativeDirectoryScanner(value.path);
+		try {
+			await scanner.scan(ws);
+			if (!await scanner.canBatchGit(ws)) return ctx.skip();
+			const path = fault === "非工作树路径" ? ".worktree-old/a" : ".worktree/a";
+			await expect(scanner.readGitBatch(ws, [path], "identity", {})).rejects.toThrow("Git 批读记录无效");
+		} finally { await scanner.dispose(); }
 	});
 
 	it.skipIf(process.platform !== "darwin").for(["缺行", "错根", "错类型", "坏 gitlink"])("Git 批读拒绝异常回执：%s", async (fault, ctx) => {

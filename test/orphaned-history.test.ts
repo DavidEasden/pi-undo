@@ -18,8 +18,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 afterEach(() => { fault.restore = ""; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-async function fixture(subdir = "", nested = false) {
-	const t = await createTempRoot(), source = nested ? join(t.workspace, ".worktrees", "group", "feature") : join(t.root, "side");
+async function fixture(subdir = "", nested?: string) {
+	const t = await createTempRoot(), source = nested ? join(t.workspace, nested, "group", "feature") : join(t.root, "side");
 	// 沙箱与其他测试、真实窗口不共享全局 Git 维护锁。
 	vi.stubEnv("TMPDIR", t.root);
 	vi.stubEnv("PI_CODING_AGENT_DIR", t.agentDir);
@@ -96,9 +96,9 @@ it("标准分叉的失效库预演后路径恢复、内容变化或关联日志�
 	expect((await lstat(t.store)).isDirectory()).toBe(true);
 });
 
-it("多级工作树的分组已清理时仍可核验，但保留已登记、祖先重定向及固定引用的库", async () => {
-	const t = await fixture("2026-09-18T13-23-12-784Z_12345678-1234-1234-1234-123456789abc/forks", true);
-	const local = join(t.workspace, ".worktrees"), group = join(local, "group");
+it.each([".worktree", ".worktrees"])("%s 多级工作树的分组已清理时仍可核验，但保留已登记、祖先重定向及固定引用的库", async dir => {
+	const t = await fixture("2026-09-18T13-23-12-784Z_12345678-1234-1234-1234-123456789abc/forks", dir);
+	const local = join(t.workspace, dir), group = join(local, "group");
 	await rm(group, { recursive: true, force: true });
 	const code = confirmation(await t.scan());
 	await symlink(t.workspace, group, "dir");

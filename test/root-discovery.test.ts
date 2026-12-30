@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -191,10 +191,10 @@ describe("RootDiscovery", () => {
 		expect([...states.values()]).not.toContain("broken");
 	});
 
-	it("主根轻量捕获必须登记同源且范围独立，不能按目录名跳过普通仓库、重叠路径或 Git 管理的内容", async () => {
+	it.each([".worktree", ".worktrees"])("%s 下主根轻量捕获必须登记同源且范围独立，不能按目录名跳过普通仓库、重叠路径或 Git 管理的内容", async dir => {
 		const outer = await createGitRepo();
 		temporaryRoots.push(outer.root);
-		const child = ".worktrees/live";
+		const child = dir + "/live";
 		await runGit(outer.root, ["worktree", "add", "-b", "live", child]);
 		const discovery = new RootDiscovery();
 		try {
@@ -203,13 +203,13 @@ describe("RootDiscovery", () => {
 			const main = await discovery.mainWorktreeTopology(topology, ["README.md"]);
 			expect(main.roots.map(r => r.relativeRoot)).toEqual(["."]);
 			expect(main.excludedWorktrees).toEqual([child]);
-			for (const scope of [".", ".worktrees", child, child + "/README.md", ".WORKTREES/LIVE/file"]) {
+			for (const scope of [".", dir, child, child + "/README.md", child.toUpperCase() + "/file"]) {
 				expect(await discovery.mainWorktreeTopology(topology, [scope])).toBe(topology);
 			}
 			await runGit(outer.root, ["add", "--force", "--", child]);
 			expect(await discovery.mainWorktreeTopology(topology)).toBe(topology);
 			await runGit(outer.root, ["reset", "--", child]);
-			await createGitRepo(join(outer.root, ".worktrees", "other"));
+			await createGitRepo(join(outer.root, dir, "other"));
 			const mixed = await discovery.discover(outer.root);
 			expect(await discovery.mainWorktreeTopology(mixed)).toBe(mixed);
 		} finally { await discovery.dispose(); }
@@ -218,7 +218,7 @@ describe("RootDiscovery", () => {
 	it("多级工作树一起核验，任一工作树被锁定则整组保持原拓扑", async () => {
 		const outer = await createGitRepo();
 		temporaryRoots.push(outer.root);
-		const children = [".worktrees/a", ".worktrees/group/feature"];
+		const children = [".worktree/a", ".worktrees/group/feature"];
 		for (const [i, root] of children.entries()) await runGit(outer.root, ["worktree", "add", "-b", "branch-" + i, root]);
 		const discovery = new RootDiscovery();
 		try {
@@ -227,6 +227,20 @@ describe("RootDiscovery", () => {
 			expect(await discovery.mainWorktreeTopology(topology, [".WORKTREES/group"])).toBe(topology);
 			await runGit(outer.root, ["worktree", "lock", children[1]!]);
 			expect(await discovery.mainWorktreeTopology(topology)).toBe(topology);
+		} finally { await discovery.dispose(); }
+	});
+
+	it("项目内两种目录分别记录已有分组，不把旧分组下新登记的检出认作本轮新来源", async () => {
+		const outer = await createGitRepo(await realpath(await temporaryRoot()));
+		const discovery = new RootDiscovery();
+		try {
+			await mkdir(join(outer.root, ".worktree/group"), { recursive: true });
+			const before = await discovery.siblingPathsAtStart(outer.root);
+			expect(before).toBeDefined();
+			await runGit(outer.root, ["worktree", "add", "-b", "old", ".worktree/group/old"]);
+			expect(await discovery.newSibling(outer.root, before!)).toBeUndefined();
+			await runGit(outer.root, ["worktree", "add", "-b", "fresh", ".worktrees/group/fresh"]);
+			expect((await discovery.newSibling(outer.root, before!))?.root).toBe(join(outer.root, ".worktrees/group/fresh"));
 		} finally { await discovery.dispose(); }
 	});
 

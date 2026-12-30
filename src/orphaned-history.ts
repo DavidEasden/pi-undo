@@ -7,6 +7,7 @@ import { sanitizeDisplayText } from "./diff-view.ts";
 import { canonicalJson, checksum } from "./encoding.ts";
 import { checkOperation, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { managedDigest, releaseSlots, type ManagedSlots } from "./object-pool.ts";
+import { LOCAL_WORKTREE_DIRS } from "./path-safety.ts";
 import { RootDiscovery } from "./root-discovery.ts";
 import { SlimReferences } from "./slim-references.ts";
 import { isWithin, SnapshotStore } from "./snapshot-store.ts";
@@ -28,9 +29,9 @@ async function missing(workspace: string, sessions: string) {
 	if (!isAbsolute(workspace) || resolve(workspace) !== workspace || isWithin(workspace, sessions) ||
 		isWithin(sessions, workspace) || workspace.includes("\0")) throw new Error("工作区路径不安全");
 	if (await stat(workspace)) return false;
-	const index = workspace.indexOf(sep + ".worktrees" + sep);
+	const index = Math.min(...LOCAL_WORKTREE_DIRS.map(dir => workspace.indexOf(sep + dir + sep)).filter(i => i >= 0));
 	let parent = dirname(workspace);
-	if (index !== -1) {
+	if (Number.isFinite(index)) {
 		const project = workspace.slice(0, index);
 		if (!isAbsolute(project) || dirname(project) === project) throw new Error("无法确认主仓路径");
 		await checkDirectory(join(project, ".git"));

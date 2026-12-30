@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const ROOTS: usize = 32;
@@ -37,17 +37,79 @@ fn directory_id(path: &Path) -> Option<(u64, u64)> {
     (info.is_dir() && info.ino() != 0).then(|| (info.dev(), info.ino()))
 }
 
-fn read_root(workspace: &Path, path: &str, kind: &str) -> Option<Vec<String>> {
+#[derive(PartialEq)]
+enum Marker {
+    Directory((u64, u64)),
+    Worktree {
+        git_dir: PathBuf,
+        common_id: (u64, u64),
+        git_id: (u64, u64),
+        pointer: (u64, u64),
+        backlink: (u64, u64),
+    },
+}
+
+fn read_pointer(path: &Path) -> Option<(String, (u64, u64))> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.ino() == 0 || !(1..=4096).contains(&info.len()) {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(info.len() + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 != info.len() || !text.ends_with('\n') {
+        return None;
+    }
+    text.pop();
+    Some((text, (info.dev(), info.ino())))
+}
+
+// 只加速标准绝对指针。相对指针、外仓、嵌套主仓和不完整的登记仍交回逐根探测。
+fn marker(workspace: &Path, root: &Path, linked: bool) -> Option<Marker> {
+    let path = root.join(".git");
+    let info = fs::symlink_metadata(&path).ok()?;
+    if info.is_dir() && info.ino() != 0 {
+        return Some(Marker::Directory((info.dev(), info.ino())));
+    }
+    if !linked || !info.is_file() {
+        return None;
+    }
+    let common = workspace.join(".git");
+    let (text, pointer) = read_pointer(&path)?;
+    let git_dir = PathBuf::from(text.strip_prefix("gitdir: ")?);
+    if git_dir.parent()? != common.join("worktrees") || fs::canonicalize(&git_dir).ok()? != git_dir
+    {
+        return None;
+    }
+    let (back, backlink) = read_pointer(&git_dir.join("gitdir"))?;
+    if back != path.to_str()? {
+        return None;
+    }
+    Some(Marker::Worktree {
+        common_id: directory_id(&common)?,
+        git_id: directory_id(&git_dir)?,
+        git_dir,
+        pointer,
+        backlink,
+    })
+}
+
+fn read_root(workspace: &Path, path: &str, kind: &str, v2: bool) -> Option<Vec<String>> {
     let root = if path == "." {
         workspace.to_owned()
     } else {
         workspace.join(path)
     };
-    let marker = root.join(".git");
-    let binding = (directory_id(&root)?, directory_id(&marker)?);
     if fs::canonicalize(&root).ok()? != root {
         return None;
     }
+    let linked = v2 && (path.starts_with(".worktree/") || path.starts_with(".worktrees/"));
+    let root_id = directory_id(&root)?;
+    let binding = marker(workspace, &root, linked)?;
     let values = if kind == "identity" {
         let (code, bytes) = read_git(
             &root,
@@ -68,8 +130,12 @@ fn read_root(workspace: &Path, path: &str, kind: &str) -> Option<Vec<String>> {
         if code != 0
             || lines.len() != 4
             || Path::new(lines[0]) != root
-            || lines[1] != ".git"
-            || lines[2] != ".git"
+            || match &binding {
+                Marker::Directory(_) => lines[1] != ".git" || lines[2] != ".git",
+                Marker::Worktree { git_dir, .. } => {
+                    lines[1] != git_dir.to_str()? || lines[2] != workspace.join(".git").to_str()?
+                }
+            }
             || !matches!(lines[3].len(), 40 | 64)
             || !lines[3]
                 .bytes()
@@ -87,7 +153,11 @@ fn read_root(workspace: &Path, path: &str, kind: &str) -> Option<Vec<String>> {
             1 if bytes.is_empty() => String::new(),
             _ => return None,
         };
-        vec![lines[3].into(), remote]
+        let mut fields = vec![lines[3].into(), remote];
+        if matches!(binding, Marker::Worktree { .. }) {
+            fields.push("worktree".into());
+        }
+        fields
     } else {
         let (code, bytes) = read_git(&root, &["ls-files", "--stage", "-z"], INDEX_BYTES)?;
         if code != 0 || (!bytes.is_empty() && bytes.last() != Some(&0)) {
@@ -112,14 +182,15 @@ fn read_root(workspace: &Path, path: &str, kind: &str) -> Option<Vec<String>> {
         vec![String::from_utf8(links).ok()?]
     };
     if fs::canonicalize(&root).ok()? != root
-        || binding != (directory_id(&root)?, directory_id(&marker)?)
+        || root_id != directory_id(&root)?
+        || binding != marker(workspace, &root, linked)?
     {
         return None;
     }
     Some(values)
 }
 
-pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+pub(crate) fn run(mut args: impl Iterator<Item = String>, v2: bool) -> Result<(), String> {
     let kind = args.next().ok_or("缺少 Git 读取类型")?;
     let base = args.next().ok_or("缺少工作区目录")?;
     let workspace = Path::new(&base);
@@ -152,7 +223,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
         let results = std::thread::scope(|scope| {
             let work: Vec<_> = chunk
                 .iter()
-                .map(|path| scope.spawn(move || (path, read_root(workspace, path, kind))))
+                .map(|path| scope.spawn(move || (path, read_root(workspace, path, kind, v2))))
                 .collect();
             work.into_iter()
                 .map(|w| w.join().map_err(|_| "Git 读取线程意外退出"))

@@ -8,6 +8,7 @@ import { DEFAULT_GIT_TIMEOUT_MS, GitRunError, runSupervisedProcess } from "./git
 import { allowsNativeLeafCache, allowsNativeMountFastPaths, probeNativeCapabilities } from "./native-capabilities.ts";
 import { nativeExecutable } from "./native-restore.ts";
 import { checkOperation, configuredTimeout, OperationError, operationProcessOptions } from "./operation-context.ts";
+import { LOCAL_WORKTREE_DIRS } from "./path-safety.ts";
 import { ResidentScanClient } from "./resident-scan-client.ts";
 
 export interface NativeRepositoryCandidate {
@@ -237,13 +238,14 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 	async readGitBatch(workspace: string, paths: readonly string[], kind: GitReadKind,
 		env: Readonly<Record<string, string | undefined>>): Promise<ReadonlyMap<string, readonly string[]> | undefined> {
 		if (!this.executable || !await this.canBatchGit(workspace)) return undefined;
+		const v2 = (await this.capabilities)?.has("git-read-batch-v2") === true;
 		const rows = new Map<string, readonly string[]>();
 		for (let i = 0; i < paths.length; i += 32) {
 			const batch = paths.slice(i, i + 32);
 			if (batch.reduce((n, p) => n + Buffer.byteLength(p), 0) > 32 * 1024 ||
 				batch.some((p) => p !== "." && p.split("/").some((s) => !s || s === "." || s === ".." || s.toLowerCase() === ".git"))) continue;
 			const result = await runSupervisedProcess({
-				command: this.executable, args: ["--git-read-batch-v1", kind, workspace, ...batch], env,
+				command: this.executable, args: [v2 ? "--git-read-batch-v2" : "--git-read-batch-v1", kind, workspace, ...batch], env,
 				...operationProcessOptions(configuredTimeout("PI_UNDO_GIT_TIMEOUT_MS", DEFAULT_GIT_TIMEOUT_MS)), diagnosticCommand: `native:git-${kind}`,
 				outputLimitBytes: 4 * 1024 * 1024, outputOverflow: "terminate", confirmExitGroup: true,
 			});
@@ -259,8 +261,10 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 				if (!Array.isArray(row) || row.length !== 2 || row[0] !== batch[j]) throw new Error("Git 批读根不匹配");
 				const fields: unknown = row[1];
 				if (fields === null) continue;
+				const linked = v2 && Array.isArray(fields) && fields.length === 3 && fields[2] === "worktree" &&
+					LOCAL_WORKTREE_DIRS.some(dir => batch[j].startsWith(dir + "/"));
 				if (!Array.isArray(fields) || fields.some((v) => typeof v !== "string") ||
-					(kind === "identity" ? fields.length !== 2 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fields[0]) :
+					(kind === "identity" ? (!linked && fields.length !== 2) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fields[0]) :
 						fields.length !== 1 || !validGitlinkRecords(fields[0]))) throw new Error("Git 批读记录无效");
 				rows.set(row[0], fields);
 			}
