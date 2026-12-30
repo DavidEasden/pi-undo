@@ -203,6 +203,108 @@ describe.skipIf(process.platform === "win32" || process.env.PI_UNDO_DISABLE_NATI
 		} finally { reads.mockRestore(); await batch.dispose(); await direct.dispose(); }
 	});
 
+	it.skipIf(process.platform !== "darwin")("无 gitlink 证明仅同次恢复消费一次，外部替换、分裂索引和新增子模块逐根重查", async ctx => {
+		const workspace = await root(), home = await root();
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("XDG_CONFIG_HOME", home);
+		ctx.onTestFinished(() => { vi.unstubAllEnvs(); });
+		await createGitRepo(workspace);
+		const paths = Array.from({ length: 8 }, (_, i) => (i % 2 ? ".worktrees/" : ".worktree/") + "组/工作树 " + i);
+		for (const [i, path] of paths.entries()) await runGit(workspace, ["worktree", "add", "-b", "proof-" + i, path]);
+		await Promise.all(Array.from({ length: 64 }, (_, i) => mkdir(join(workspace, "dir" + i))));
+		const scanner = new NativeDirectoryScanner(), batch = new RootDiscovery(undefined, scanner);
+		const direct = new RootDiscovery(new GitRunner(), { scan: async () => undefined });
+		const a = createOperationScope(), b = createOperationScope();
+		const discover = (reason: "restore-pre" | "restore-post", scope = a) =>
+			runWithOperationContext(scope.context, () => batch.discover(workspace, reason));
+		const reads = vi.spyOn(scanner, "readGitBatch"), git = vi.spyOn(GitRunner.prototype, "run");
+		const stages = () => git.mock.calls.filter(([args]) => args.includes("--stage")).map(([args]) => args[args.indexOf("-C") + 1]);
+		try {
+			await scanner.scan(workspace);
+			if (!await scanner.canBatchWorktrees(workspace)) return ctx.skip();
+			const initial = await discover("restore-pre");
+			expect((await discover("restore-post", b)).roots).toEqual(initial.roots);
+			expect((await discover("restore-post")).roots).toEqual(initial.roots);
+			expect(stages()).toEqual([workspace]);
+			await discover("restore-post");
+			expect(reads.mock.calls.filter(args => args[2] === "gitlinks").map(args => args[1].length)).toEqual([9, 9, 9]);
+
+			const [child, split, swapped, locked] = paths.map(p => join(workspace, p));
+			const index = async (root: string) => join((await runGit(root, ["rev-parse", "--absolute-git-dir"])).trim(), "index");
+			const swap = await index(swapped!), oid = (await runGit(child!, ["rev-parse", "HEAD"])).trim();
+			await runGit(split!, ["update-index", "--split-index"]);
+			const lock = await index(locked!) + ".lock";
+			await writeFile(lock, "");
+			await discover("restore-pre");
+			await runGit(child!, ["update-index", "--add", "--cacheinfo", `160000,${oid},新增子模块`]);
+			await writeFile(swap + ".new", await readFile(swap));
+			await rename(swap + ".new", swap);
+			git.mockClear();
+			const changed = await discover("restore-post");
+			expect(stages().sort()).toEqual([workspace, child, split, swapped, locked].sort());
+			await rm(lock);
+			expect(changed.roots).toEqual((await direct.discover(workspace)).roots);
+			expect(changed.roots).toContainEqual(expect.objectContaining({ relativeRoot: paths[0] + "/新增子模块", gitlinkOid: oid }));
+			await discover("restore-pre");
+			await runGit(child!, ["rm", "--cached", "--", "新增子模块"]);
+			expect((await discover("restore-post")).roots).toEqual(initial.roots);
+
+			await discover("restore-pre");
+			const broken = await index(child!), bytes = await readFile(broken);
+			bytes[0] = 0;
+			await writeFile(broken, bytes);
+			await expect(discover("restore-post")).rejects.toMatchObject({ code: "discovery_failed" });
+		} finally {
+			git.mockRestore(); reads.mockRestore(); a.dispose(); b.dispose();
+			await batch.dispose(); await direct.dispose();
+		}
+	});
+
+	it.skipIf(process.platform !== "darwin")("索引证明拒绝稀疏标记、超限大小、缺失索引与符号链接", async ctx => {
+		const workspace = await root(), path = ".worktree/feature";
+		await createGitRepo(workspace);
+		await runGit(workspace, ["worktree", "add", "-b", "feature", path]);
+		const dir = (await runGit(join(workspace, path), ["rev-parse", "--absolute-git-dir"])).trim();
+		const file = join(dir, "index"), original = await readFile(file);
+		const scanner = new NativeDirectoryScanner();
+		const probe = async () => (await scanner.readGitBatch(workspace, [path], "branches", cleanGitEnvironment(), true))?.get(path);
+		try {
+			await scanner.scan(workspace);
+			if (!await scanner.canBatchWorktrees(workspace)) return ctx.skip();
+			expect(await probe()).toEqual(["feature", expect.stringMatching(/^[a-f0-9]{64}$/)]);
+			for (const extra of [Buffer.from("sdir\0\0\0\0"), Buffer.alloc(512 * 1024)]) {
+				await writeFile(file, Buffer.concat([original, extra]));
+				expect(await probe()).toEqual(["feature"]);
+			}
+			await rm(file);
+			expect(await probe()).toEqual(["feature"]);
+			await symlink(join(workspace, ".git/index"), file);
+			expect(await probe()).toEqual(["feature"]);
+		} finally { await scanner.dispose(); }
+	});
+
+	it.skipIf(process.platform !== "darwin")("索引证明只接受已协商的空 gitlink 或工作树分支，不接受主仓、错误摘要和额外字段", async ctx => {
+		const ws = await root();
+		const value = await helper(`
+if (process.argv[2] === "--capabilities") console.log(JSON.stringify({ok:true,capabilities:["scan-directories-v1","git-read-batch-v1","git-read-batch-v2","git-worktree-branches-v1","git-index-proof-v1"]}));
+else if (process.argv[2] === "--scan-directories") console.log(JSON.stringify({ok:true,directories:1,repositories:[]}));
+else {
+ const kind = process.argv[3], path = process.argv[5];
+ const fields = [path.endsWith("link") ? "160000 " + "a".repeat(40) + " 0\\tmod\\0" : "", "f".repeat(path.endsWith("short") ? 63 : 64)];
+ if (path.endsWith("extra")) fields.push("bad");
+ console.log(JSON.stringify({ok:true,kind,rows:[[path,fields]]}));
+}`);
+		const scanner = new NativeDirectoryScanner(value.path);
+		try {
+			await scanner.scan(ws);
+			if (!await scanner.canBatchWorktrees(ws)) return ctx.skip();
+			for (const path of [".", ".worktree/link", ".worktree/short", ".worktree/extra"]) {
+				await expect(scanner.readGitBatch(ws, [path], "gitlinks", {}, true)).rejects.toThrow("Git 批读记录无效");
+			}
+			await expect(scanner.readGitBatch(ws, [".worktree/tree"], "gitlinks", {})).rejects.toThrow("Git 批读记录无效");
+		} finally { await scanner.dispose(); }
+	});
+
 	it.skipIf(process.platform !== "darwin").for(["旧协议", "非工作树路径", "错误标记"])("拒绝越界的工作树批读回执：%s", async (fault, ctx) => {
 		const ws = await root(), v2 = fault !== "旧协议";
 		const value = await helper(`

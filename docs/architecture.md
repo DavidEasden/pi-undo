@@ -20,7 +20,9 @@
 
 新会话默认自动选择后端：可核验的 Git 工作区优先用 `files-git`，确认无仓库的小目录用 `files`，无法确认仓库边界时保留 `git`。前两者直接读写私有文件对象，只有 `git` 使用私有 Git 对象库和临时 index。所有模式都不碰仓库的正常历史、`HEAD`、reflog 或 stash。
 
-`src/snapshot-backend.ts` 按会话固定存储和可见性规则。`files` 直接使用 `FilesystemDiscovery`；单根 `files-git` 给它注入 `src/git-file-visibility.ts`。多根 `files-git` 由 `GitFilesDiscovery` 复用 Git 根发现、子模块和关联工作树核验。会话标记和首条 `pi-undo:start` 同时区分单根、Git 外层多根和普通目录外层多根，原有会话不自动扩大范围。`files-git` 仅在单次扫描内复用索引结果：前后核对普通独立索引的文件身份、时间、长度和完整摘要。超过 8 MiB、分裂或稀疏索引及无法确认的布局仍由 Git 二次读取，忽略决策始终重新查询。
+`src/snapshot-backend.ts` 按会话固定存储和可见性规则。`files` 直接使用 `FilesystemDiscovery`；单根 `files-git` 给它注入 `src/git-file-visibility.ts`。多根 `files-git` 由 `GitFilesDiscovery` 复用 Git 根发现、子模块和关联工作树核验。会话标记和首条 `pi-undo:start` 同时区分单根、Git 外层多根和普通目录外层多根，原有会话不自动扩大范围。`files-git` 的文件可见性检查仅在单次扫描内复用索引结果：前后核对普通独立索引的文件身份、时间、长度和完整摘要。超过 8 MiB、分裂或稀疏索引及无法确认的布局仍由 Git 二次读取，忽略决策始终重新查询。
+
+根发现另有一项仅限单次恢复的优化：macOS 上，同仓工作树的独立索引不超过 512 KiB、Git 确认无子模块条目且索引完整摘要与绑定在恢复前后保持一致时，跳过该工作树第二次索引解析。主仓和未取得证明的工作树照常重读。详见[原生性能验证](native-performance.md)。
 
 多根文件快照对每个活动根独立查询索引和忽略规则，父树排除子根。清单记录每个根的局部文件树和忽略证明，未初始化根没有文件树。对象库按正文摘要共享内容；回执和可逆增量按工作区相对路径区分各根的同名文件，读取时校验最近的所属根。恢复前后重新发现拓扑；快进合并另用带对象头的 Git 摘要核对提交，不把原文摘要当成 Git 对象 ID。
 

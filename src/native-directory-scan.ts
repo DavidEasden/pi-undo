@@ -48,7 +48,7 @@ export interface NativeDirectoryScanPort {
 	retainForUndo?(): void;
 	/** 每次读取现场 Git 信息；没有返回证据的根须走原有单仓查询。 */
 	readGitBatch?(workspace: string, paths: readonly string[], kind: GitReadKind,
-		env: Readonly<Record<string, string | undefined>>): Promise<ReadonlyMap<string, readonly string[]> | undefined>;
+		env: Readonly<Record<string, string | undefined>>, proveIndex?: boolean): Promise<ReadonlyMap<string, readonly string[]> | undefined>;
 	/** 重新排空事件并核验缓存后，返回指定子树的完整文件/符号链接名。 */
 	scanLeaves?(workspaceRoot: string, roots: readonly string[]): Promise<string[] | undefined>;
 	canVerifyColdLeaves?(workspaceRoot: string): Promise<boolean>;
@@ -244,17 +244,19 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 	}
 
 	async readGitBatch(workspace: string, paths: readonly string[], kind: GitReadKind,
-		env: Readonly<Record<string, string | undefined>>): Promise<ReadonlyMap<string, readonly string[]> | undefined> {
+		env: Readonly<Record<string, string | undefined>>, proveIndex = false): Promise<ReadonlyMap<string, readonly string[]> | undefined> {
 		if (!this.executable || !await this.canBatchGit(workspace)) return undefined;
 		const v2 = (await this.capabilities)?.has("git-read-batch-v2") === true;
 		if (kind === "branches" && (!v2 || !(await this.capabilities)?.has("git-worktree-branches-v1"))) return undefined;
+		const proof = proveIndex && kind !== "identity" && v2 && (await this.capabilities)?.has("git-index-proof-v1");
+		const request = proof ? kind + "-proof" : kind;
 		const rows = new Map<string, readonly string[]>();
 		for (let i = 0; i < paths.length; i += 32) {
 			const batch = paths.slice(i, i + 32);
 			if (batch.reduce((n, p) => n + Buffer.byteLength(p), 0) > 32 * 1024 ||
 				batch.some((p) => p !== "." && p.split("/").some((s) => !s || s === "." || s === ".." || s.toLowerCase() === ".git"))) continue;
 			const result = await runSupervisedProcess({
-				command: this.executable, args: [v2 ? "--git-read-batch-v2" : "--git-read-batch-v1", kind, workspace, ...batch], env,
+				command: this.executable, args: [v2 ? "--git-read-batch-v2" : "--git-read-batch-v1", request, workspace, ...batch], env,
 				...operationProcessOptions(configuredTimeout("PI_UNDO_GIT_TIMEOUT_MS", DEFAULT_GIT_TIMEOUT_MS)), diagnosticCommand: `native:git-${kind}`,
 				outputLimitBytes: 4 * 1024 * 1024, outputOverflow: "terminate", confirmExitGroup: true,
 			});
@@ -264,18 +266,23 @@ export class NativeDirectoryScanner implements NativeDirectoryScanPort {
 			if (result.outcome === "cancelled") throw new OperationError("operation_cancelled", "Git 批读已取消");
 			if (result.outcome !== "exit" || result.code !== 0) throw new Error("Git 批读失败");
 			const value: unknown = JSON.parse(result.stdout.toString("utf8"));
-			if (!isRecord(value) || value.ok !== true || value.kind !== kind || !Array.isArray(value.rows) ||
+			if (!isRecord(value) || value.ok !== true || value.kind !== request || !Array.isArray(value.rows) ||
 				value.rows.length !== batch.length) throw new Error("Git 批读回执不完整");
 			for (const [j, row] of value.rows.entries()) {
 				if (!Array.isArray(row) || row.length !== 2 || row[0] !== batch[j]) throw new Error("Git 批读根不匹配");
 				const fields: unknown = row[1];
 				if (fields === null) continue;
 				const local = v2 && LOCAL_WORKTREE_DIRS.some(dir => batch[j].startsWith(dir + "/"));
-				const linked = local && Array.isArray(fields) && fields.length === 3 && fields[2] === "worktree";
-				if (!Array.isArray(fields) || fields.some((v) => typeof v !== "string") ||
-					(kind === "identity" ? (!linked && fields.length !== 2) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fields[0]) :
-						fields.length !== 1 || (kind === "branches" ? !local || !/^[^\x00-\x20\x7f\ufffd]+$/.test(fields[0]) :
-							!validGitlinkRecords(fields[0])))) throw new Error("Git 批读记录无效");
+				if (!Array.isArray(fields) || fields.some(v => typeof v !== "string")) throw new Error("Git 批读记录无效");
+				if (kind === "identity") {
+					const linked = local && fields.length === 3 && fields[2] === "worktree";
+					if ((!linked && fields.length !== 2) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fields[0])) throw new Error("Git 批读记录无效");
+				} else {
+					const proved = proof && local && fields.length === 2 && /^[0-9a-f]{64}$/.test(fields[1]) &&
+						(kind === "branches" || fields[0] === "");
+					if ((!proved && fields.length !== 1) || (kind === "branches" ? !local || !/^[^\x00-\x20\x7f\ufffd]+$/.test(fields[0]) :
+						!validGitlinkRecords(fields[0]))) throw new Error("Git 批读记录无效");
+				}
 				rows.set(row[0], fields);
 			}
 		}

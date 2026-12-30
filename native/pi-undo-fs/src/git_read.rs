@@ -8,6 +8,8 @@ use std::process::{Command, Stdio};
 const ROOTS: usize = 32;
 const WORKERS: usize = 12;
 const INDEX_BYTES: usize = 4 * 1024 * 1024;
+// 限制每个检出的附加读取成本，较大索引仍直接交给 Git。
+const PROOF_BYTES: u64 = 512 * 1024;
 const REPLY_BYTES: usize = 16 * 1024;
 
 // 子进程继承助手的受监督进程组和调用方清理过的 Git 环境。超限也先关闭管道并 wait。
@@ -103,6 +105,74 @@ fn no_private_config(dir: &Path) -> bool {
     matches!(fs::symlink_metadata(dir.join("config.worktree")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
+// 只证明标准关联检出的独立索引没有变化，不解析索引项。扩展名误中普通路径时回退 Git。
+fn index_proof(workspace: &Path, root_id: (u64, u64), binding: &Marker) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let Marker::Worktree {
+        git_dir,
+        common_id,
+        pointer,
+        backlink,
+        ..
+    } = binding
+    else {
+        return None;
+    };
+    let common = workspace.join(".git");
+    let path = git_dir.join("index");
+    let dir = fs::symlink_metadata(git_dir).ok()?;
+    if !dir.is_dir()
+        || !no_private_config(&common)
+        || !no_private_config(git_dir)
+        || read_pointer(&git_dir.join("commondir"))?.0 != "../.."
+        || !matches!(fs::symlink_metadata(git_dir.join("index.lock")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let before = file.metadata().ok()?;
+    if !before.is_file() || before.ino() == 0 || !(32..=PROOF_BYTES).contains(&before.len()) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(before.len() as usize);
+    file.take(before.len() + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != before.len()
+        || &bytes[..7] != b"DIRC\0\0\0"
+        || !matches!(bytes[7], 2..=4)
+        || bytes.windows(5).any(|w| w == b"link\0" || w == b"sdir\0")
+        || !crate::small_objects::unchanged(&before, &fs::symlink_metadata(path).ok()?)
+        || !crate::small_objects::unchanged(&dir, &fs::symlink_metadata(git_dir).ok()?)
+    {
+        return None;
+    }
+    let config = fs::symlink_metadata(common.join("config")).ok()?;
+    if !config.is_file() {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    for (dev, ino) in [&root_id, common_id, pointer, backlink] {
+        digest.update(dev.to_be_bytes());
+        digest.update(ino.to_be_bytes());
+    }
+    for stat in [&dir, &config, &before] {
+        digest.update(stat.dev().to_be_bytes());
+        digest.update(stat.ino().to_be_bytes());
+        digest.update(stat.mode().to_be_bytes());
+        digest.update(stat.len().to_be_bytes());
+        digest.update(stat.mtime().to_be_bytes());
+        digest.update(stat.mtime_nsec().to_be_bytes());
+        digest.update(stat.ctime().to_be_bytes());
+        digest.update(stat.ctime_nsec().to_be_bytes());
+    }
+    digest.update(bytes);
+    Some(hex::encode(digest.finalize()))
+}
+
 fn read_root(workspace: &Path, path: &str, kind: &str, v2: bool) -> Option<Vec<String>> {
     let root = if path == "." {
         workspace.to_owned()
@@ -115,7 +185,7 @@ fn read_root(workspace: &Path, path: &str, kind: &str, v2: bool) -> Option<Vec<S
     let linked = v2 && (path.starts_with(".worktree/") || path.starts_with(".worktrees/"));
     let root_id = directory_id(&root)?;
     let binding = marker(workspace, &root, linked)?;
-    let values = if kind == "branches" {
+    let values = if matches!(kind, "branches" | "branches-proof") {
         // 登记表提供提交号；这里从检出反查分支。只接受标准共享目录和直接指向本地分支的 HEAD。
         let Marker::Worktree { git_dir, .. } = &binding else {
             return None;
@@ -134,7 +204,11 @@ fn read_root(workspace: &Path, path: &str, kind: &str, v2: bool) -> Option<Vec<S
         {
             return None;
         }
-        vec![branch.to_owned()]
+        let mut fields = vec![branch.to_owned()];
+        if kind == "branches-proof" {
+            fields.extend(index_proof(workspace, root_id, &binding));
+        }
+        fields
     } else if kind == "identity" {
         let (code, bytes) = read_git(
             &root,
@@ -184,11 +258,16 @@ fn read_root(workspace: &Path, path: &str, kind: &str, v2: bool) -> Option<Vec<S
         }
         fields
     } else {
+        let proof = if kind == "gitlinks-proof" {
+            index_proof(workspace, root_id, &binding)
+        } else {
+            None
+        };
         let (code, bytes) = read_git(&root, &["ls-files", "--stage", "-z"], INDEX_BYTES)?;
         if code != 0 || (!bytes.is_empty() && bytes.last() != Some(&0)) {
             return None;
         }
-        // Git 已解析真实 index（含 split/sparse）；只压缩传输，不读或缓存二进制 index。
+        // 索引项始终由 Git 解析（含 split/sparse），只传输 gitlink 记录。
         let mut links = Vec::new();
         for record in bytes.split(|b| *b == 0).filter(|r| !r.is_empty()) {
             if record.starts_with(b"160000 ") {
@@ -204,7 +283,15 @@ fn read_root(workspace: &Path, path: &str, kind: &str, v2: bool) -> Option<Vec<S
                 return None;
             }
         }
-        vec![String::from_utf8(links).ok()?]
+        let mut fields = vec![String::from_utf8(links).ok()?];
+        // 只为 Git 已确认无子模块的检出提供证明，且 Git 命令前后须为同一份完整索引。
+        if fields[0].is_empty()
+            && proof.is_some()
+            && proof == index_proof(workspace, root_id, &binding)
+        {
+            fields.extend(proof);
+        }
+        fields
     };
     if fs::canonicalize(&root).ok()? != root
         || root_id != directory_id(&root)?
@@ -221,7 +308,12 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>, v2: bool) -> Result<()
     let workspace = Path::new(&base);
     let roots: Vec<_> = args.collect();
     let mut seen = HashSet::new();
-    if !(matches!(kind.as_str(), "identity" | "gitlinks") || (v2 && kind == "branches"))
+    if !(matches!(kind.as_str(), "identity" | "gitlinks")
+        || (v2
+            && matches!(
+                kind.as_str(),
+                "branches" | "branches-proof" | "gitlinks-proof"
+            )))
         || !workspace.is_absolute()
         || fs::canonicalize(workspace).map_err(|e| e.to_string())? != workspace
         || !(1..=ROOTS).contains(&roots.len())

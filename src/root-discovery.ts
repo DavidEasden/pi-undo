@@ -13,7 +13,7 @@ import {
 	type NativeDirectoryScanPort,
 	type NativeRepositoryCandidate,
 } from "./native-directory-scan.ts";
-import { allCompleted, checkOperation, OperationError, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
+import { allCompleted, checkOperation, currentOperationContext, type OperationContext, OperationError, reportOperationProgress, rethrowOperationFailure } from "./operation-context.ts";
 import { LOCAL_WORKTREE_DIRS, pathSetsOverlap } from "./path-safety.ts";
 import { directoryJournal } from "./volume-capabilities.ts";
 
@@ -72,7 +72,7 @@ export interface RootTopology {
 
 /**
  * discover 调用原因：区分安全快照、恢复前、可见路径枚举、恢复后与补偿路径。
- * 扫描行为不依赖该标签，它只作为调用方诊断与调用次数回归的归属标记。
+ * 同次操作的恢复前后可传递索引证明；标签本身不构成复用依据。
  */
 export type RootDiscoveryReason =
 	| "safety-snapshot"
@@ -111,6 +111,8 @@ export class RootDiscovery implements WorkspaceDiscovery {
 	/** 最近一次 discover 实际使用 native 扫描时的变更游标；TS 回退必须视为不可用。 */
 	private lastChangeCursor: NativeChangeCursor | undefined;
 	private lastTopology: RootTopology | undefined;
+	/** 只在同一操作的恢复前后传递一次，不进入拓扑、快照或跨操作缓存。 */
+	private readonly noGitlinkProofs = new WeakMap<OperationContext, ReadonlyMap<string, string>>();
 	/** 共享盘 TypeScript 扫描的目录项缓存；ignored 扫描与恢复前后发现复用同一份。 */
 	readonly listingCache = new DirectoryListingCache();
 
@@ -163,6 +165,9 @@ export class RootDiscovery implements WorkspaceDiscovery {
 	async discover(workspaceRoot: string, reason: RootDiscoveryReason = "unspecified"): Promise<RootTopology> {
 		checkOperation();
 		reportOperationProgress(`discover_roots:${reason}`);
+		const context = currentOperationContext();
+		const previous = context && reason === "restore-post" ? this.noGitlinkProofs.get(context) : undefined;
+		if (context) this.noGitlinkProofs.delete(context);
 		const workspaceIdentity = await canonicalWorkspaceRoot(workspaceRoot);
 		checkOperation();
 		// 多仓批读时直接重新扫描候选只需一次助手往返；逐根身份和 index 仍从现场读取。
@@ -175,10 +180,10 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		const nestedRoots = new Map<string, DiscoveredRoot>();
 		// 主仓探测和目录扫描并行；同仓工作树可使用本次主仓探测结果，最后按外层优先解析 gitlink。
 		const outer = this.inspectRepository(workspaceIdentity, workspaceIdentity);
-		const [outerRepository] = await allCompleted([
+		const [outerRepository, branches] = await allCompleted([
 			outer,
 			// 主目录只检查根本身；不能为了一个文件枚举所有子项目或建立递归监听。
-			this.rootOnly ? Promise.resolve() : this.scanDirectory(workspaceIdentity, workspaceIdentity, nestedRoots, outer),
+			this.rootOnly ? undefined : this.scanDirectory(workspaceIdentity, workspaceIdentity, nestedRoots, outer, !!previous),
 		] as const);
 		if (outerRepository.kind === "active") {
 			activeRoots.set(
@@ -194,7 +199,9 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		for (const [path, root] of nestedRoots) activeRoots.set(path, root);
 		checkOperation();
 		reportOperationProgress("discover_gitlinks");
-		const gitlinkRoots = this.rootOnly ? new Map<string, DiscoveredRoot>() : await this.discoverGitlinks(workspaceIdentity, activeRoots);
+		const proofs = context && reason === "restore-pre" && branches ? new Map<string, string>() : undefined;
+		const gitlinkRoots = this.rootOnly ? new Map<string, DiscoveredRoot>() :
+			await this.discoverGitlinks(workspaceIdentity, activeRoots, proofs, previous, branches);
 		checkOperation();
 		const roots = buildRoots([...activeRoots.values(), ...gitlinkRoots.values()]);
 		const topology: RootTopology = {
@@ -203,6 +210,7 @@ export class RootDiscovery implements WorkspaceDiscovery {
 			fingerprint: topologyFingerprint(workspaceIdentity, roots),
 			directoriesVisited: this.lastDirectoryCount ?? 0,
 		};
+		if (context && proofs?.size) this.noGitlinkProofs.set(context, proofs);
 		this.lastTopology = topology;
 		return topology;
 	}
@@ -260,7 +268,8 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		directory: string,
 		activeRoots: Map<string, DiscoveredRoot>,
 		outer: Promise<RepositoryInspection>,
-	): Promise<void> {
+		verifyIndexes: boolean,
+	) {
 		let level: Array<{ readonly path: string; readonly inspect: boolean }> = [{ path: directory, inspect: false }];
 		let scanned = 0;
 		reportOperationProgress("scan_directories");
@@ -272,7 +281,7 @@ export class RootDiscovery implements WorkspaceDiscovery {
 			: { sequence: native.changeSequence, instance: native.changeInstance };
 		if (native !== undefined) {
 			this.lastDirectoryCount = native.directories;
-			const shared = await this.sharedWorktrees(workspaceIdentity, native.repositories.map(r => r.path), outer, native.repositories);
+			const shared = await this.sharedWorktrees(workspaceIdentity, native.repositories.map(r => r.path), outer, native.repositories, verifyIndexes);
 			for (let index = 0; index < native.repositories.length; index += DIRECTORY_SCAN_CONCURRENCY) {
 				const batch = native.repositories.slice(index, index + DIRECTORY_SCAN_CONCURRENCY);
 				if (!shared) await allCompleted(batch.map((candidate) => assertNativeCandidate(join(workspaceIdentity, candidate.path), candidate)));
@@ -287,7 +296,7 @@ export class RootDiscovery implements WorkspaceDiscovery {
 				}));
 			}
 			reportOperationProgress(`scan_directories:${native.directories}`);
-			return;
+			return shared?.branches;
 		}
 		// 小目录树不额外启动进程。一个游标只对应本次扫描的工作区卷。
 		const journal = process.platform === "win32" && (this.lastDirectoryCount ?? 0) >= NATIVE_SCAN_MIN_DIRECTORIES
@@ -347,9 +356,9 @@ export class RootDiscovery implements WorkspaceDiscovery {
 		}
 	}
 
-	/** 只对标准同仓工作树共享一次现场配置和登记表。各自的 index 仍由 Git 独立解析。 */
+	/** 只对标准同仓工作树共享一次现场配置和登记表。索引证明也仅在整组核验通过后返回。 */
 	private async sharedWorktrees(cwd: string, paths: readonly string[], outer?: Promise<RepositoryInspection>,
-		candidates?: readonly NativeRepositoryCandidate[]) {
+		candidates?: readonly NativeRepositoryCandidate[], verifyIndexes = false) {
 		if (!this.useGitBatch || paths.length < MIN_GIT_BATCH_ROOTS || paths.length > MAX_MANUAL_PATHS ||
 			!paths.every(path => localWorktree(cwd, join(cwd, path))) || process.env.GIT_CONFIG !== undefined ||
 			!await this.nativeScan.canBatchWorktrees?.(cwd)) return;
@@ -362,7 +371,7 @@ export class RootDiscovery implements WorkspaceDiscovery {
 			outer ?? this.inspectRepository(cwd, cwd),
 			this.gitOutput(["-C", cwd, "config", "--null", "--name-only", "--list", "--includes"], 256 * 1024),
 			this.registeredWorktrees(cwd),
-			this.nativeScan.readGitBatch?.(cwd, paths, "branches", cleanGitEnvironment()),
+			this.nativeScan.readGitBatch?.(cwd, paths, "branches", cleanGitEnvironment(), verifyIndexes),
 		] as const);
 		// 条件引入和工作树私有配置会使同仓的远端或检出位置不同，不能从主仓推断。
 		if (main.kind !== "active" || main.repository.commonGitDir !== join(cwd, ".git") || !main.repository.treeId ||
@@ -377,11 +386,11 @@ export class RootDiscovery implements WorkspaceDiscovery {
 			if (!entry || entry.branch === base.branch || entry.branch !== branches.get(path)?.[0]) return;
 			identities.set(path, [entry.head, main.repository.sourceIdentity, "worktree"]);
 		}
-		return { identities, mainHead: base.head };
+		return { identities, mainHead: base.head, branches };
 	}
 
-	private async readGitBatch(workspace: string, paths: readonly string[], kind: "identity" | "gitlinks") {
-		if (this.useGitBatch && paths.length >= MIN_GIT_BATCH_ROOTS) return this.nativeScan.readGitBatch?.(workspace, paths, kind, cleanGitEnvironment());
+	private async readGitBatch(workspace: string, paths: readonly string[], kind: "identity" | "gitlinks", proveIndex = false) {
+		if (this.useGitBatch && paths.length >= MIN_GIT_BATCH_ROOTS) return this.nativeScan.readGitBatch?.(workspace, paths, kind, cleanGitEnvironment(), proveIndex);
 		return undefined;
 	}
 
@@ -490,10 +499,23 @@ export class RootDiscovery implements WorkspaceDiscovery {
 	private async discoverGitlinks(
 		workspaceIdentity: string,
 		activeRoots: Map<string, DiscoveredRoot>,
+		proofs?: Map<string, string>,
+		previous?: ReadonlyMap<string, string>,
+		branches?: ReadonlyMap<string, readonly string[]>,
 	): Promise<Map<string, DiscoveredRoot>> {
 		const result = new Map<string, DiscoveredRoot>();
-		const roots = [...activeRoots.values()].filter((root) => root.gitBacked && root.state === "active");
-		const indexes = await this.readGitBatch(workspaceIdentity, roots.map((r) => r.relativeRoot), "gitlinks");
+		// 仅跳过已证明仍无 gitlink 的关联检出。主仓、未核验和变更的索引始终由 Git 读取。
+		const roots = [...activeRoots.values()].filter(root => {
+			if (!root.gitBacked || root.state !== "active") return false;
+			const digest = previous?.get(root.absoluteRoot);
+			return !digest || digest !== branches?.get(root.relativeRoot)?.[1];
+		});
+		const indexes = await this.readGitBatch(workspaceIdentity, roots.map(r => r.relativeRoot), "gitlinks", !!proofs);
+		if (proofs && indexes) {
+			for (const [path, fields] of indexes) {
+				if (fields[0] === "" && fields[1]) proofs.set(join(workspaceIdentity, path), fields[1]);
+			}
+		}
 		for (let index = 0; index < roots.length; index += REPOSITORY_READ_CONCURRENCY) {
 			checkOperation();
 			// 独立 index 限量并行读取；全部结束后仍按原顺序合并 gitlink，失败也不能留下在途进程。
